@@ -246,7 +246,7 @@ struct IslandView: View {
             Spacer(minLength: m.notchWidth)
             HStack(spacing: 7) {
                 Marquee(text: p.artist, font: .systemFont(ofSize: 12), color: .gray,
-                        width: m.hoverWing - 10 - 20 - 7, alignRight: true, alwaysScroll: true)
+                        width: m.hoverWing - 10 - 20 - 7, alignRight: true, alwaysScroll: true, speed: 20)
                 MusicBars(color: m.artColor)
             }
             .frame(width: m.hoverWing - 10, alignment: .trailing)
@@ -588,10 +588,10 @@ struct Marquee: NSViewRepresentable {
     let width: CGFloat
     var alignRight = false
     var alwaysScroll = false               // scroll even when the text fits (used for the artist)
+    var speed: CGFloat = 30                // points per second
 
     private var height: CGFloat { ceil(font.ascender - font.descender) + 2 }
     private let gap: CGFloat = 28          // space between the end of the title and its next copy
-    private let speed: CGFloat = 30        // points per second
     private let fadeWidth: CGFloat = 10    // soft edge; scrolling text starts just inside it
 
     func makeNSView(context: Context) -> NSView {
