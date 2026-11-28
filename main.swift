@@ -91,6 +91,10 @@ final class IslandModel: ObservableObject {
 
     let wing: CGFloat = 54     // narrow enough to clear the menu bar items beside the notch
     let noticeWing: CGFloat = 100   // alerts (charging, AirPods…) widen the closed island briefly
+    let hoverWing: CGFloat = 130    // pointer resting on the island during music: room for the song name
+
+    /// Pointer resting on the closed island while music shows: reveal title and artist.
+    var showsSongPeek: Bool { lifted && primary == .music }
 
     /// Live activities shown beside the notch (currently just music).
     var activities: [Activity] {
@@ -113,7 +117,9 @@ final class IslandModel: ObservableObject {
         let lift: (CGFloat, CGFloat) = lifted ? (12, 4) : (0, 0)
         switch state {
         case .idle: return CGSize(width: notchWidth + lift.0, height: notchHeight + lift.1)
-        case .compact: return CGSize(width: notchWidth + wing * 2 + lift.0, height: notchHeight + lift.1)
+        case .compact:
+            if showsSongPeek { return CGSize(width: notchWidth + hoverWing * 2, height: notchHeight + lift.1) }
+            return CGSize(width: notchWidth + wing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded: return CGSize(width: 360, height: notchHeight + (nowPlaying == nil ? 72 : 126))
         case .search:
@@ -192,6 +198,7 @@ struct IslandView: View {
         .animation(springy, value: state)
         .animation(springy, value: m.notice)
         .animation(springy, value: m.lifted)
+        .animation(springy, value: m.showsSongPeek)
         .animation(springy, value: m.results.count)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundColor(.white)
@@ -211,7 +218,34 @@ struct IslandView: View {
 
     // MARK: Compact: left wing + notch gap + right wing
 
-    var compact: some View {
+    @ViewBuilder var compact: some View {
+        if m.showsSongPeek, let p = m.nowPlaying { songPeek(p) } else { compactActivity }
+    }
+
+    /// Hover peek: artwork + scrolling title left of the camera, artist + waveform right of it.
+    func songPeek(_ p: NowPlaying) -> some View {
+        HStack(spacing: 0) {
+            HStack(spacing: 7) {
+                artworkView(size: 20, corner: 5)
+                Marquee(text: p.title, font: .systemFont(ofSize: 12, weight: .semibold), color: .white,
+                        width: m.hoverWing - 10 - 20 - 7)
+            }
+            .frame(width: m.hoverWing - 10, alignment: .leading)
+            .padding(.leading, 10)
+            Spacer(minLength: m.notchWidth)
+            HStack(spacing: 7) {
+                Marquee(text: p.artist, font: .systemFont(ofSize: 12), color: .gray,
+                        width: m.hoverWing - 10 - 20 - 7, alignRight: true)
+                MusicBars(color: m.artColor)
+            }
+            .frame(width: m.hoverWing - 10, alignment: .trailing)
+            .padding(.trailing, 10)
+        }
+        .frame(height: m.notchHeight)
+        .transition(.opacity)
+    }
+
+    var compactActivity: some View {
         HStack(spacing: 0) {
             compactLeft(m.primary).frame(width: m.wing - 10, alignment: .leading).padding(.leading, 10)
             Spacer(minLength: m.notchWidth)
@@ -530,6 +564,82 @@ struct MusicBars: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
         CGSize(width: Self.width, height: Self.height)
+    }
+}
+
+/// Single line of text that gently scrolls back and forth when it's too long to fit, with soft
+/// faded edges. Pure Core Animation, so scrolling costs the app no CPU.
+struct Marquee: NSViewRepresentable {
+    let text: String
+    let font: NSFont
+    let color: NSColor
+    let width: CGFloat
+    var alignRight = false
+
+    private var height: CGFloat { ceil(font.ascender - font.descender) + 2 }
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        v.wantsLayer = true
+        v.layer?.masksToBounds = true
+        let t = CATextLayer()
+        t.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        t.truncationMode = .none
+        v.layer?.addSublayer(t)
+        configure(v)
+        return v
+    }
+
+    func updateNSView(_ v: NSView, context: Context) { configure(v) }
+
+    private func configure(_ v: NSView) {
+        guard let t = v.layer?.sublayers?.first as? CATextLayer else { return }
+        let attributed = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+        if (t.string as? NSAttributedString)?.isEqual(to: attributed) == true { return }   // unchanged
+        t.removeAllAnimations()
+        t.string = attributed
+        let textWidth = ceil(attributed.size().width)
+        let overflow = textWidth - width
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let x: CGFloat = overflow > 0 ? 0 : (alignRight ? width - textWidth : 0)
+        t.frame = CGRect(x: x, y: (height - attributed.size().height) / 2 - 1,
+                         width: textWidth, height: attributed.size().height + 2)
+        CATransaction.commit()
+
+        // Soft fade at the edges only when the text scrolls.
+        if overflow > 0 {
+            let fade = CAGradientLayer()
+            fade.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            fade.startPoint = CGPoint(x: 0, y: 0.5)
+            fade.endPoint = CGPoint(x: 1, y: 0.5)
+            let edge = NSNumber(value: Double(min(10 / width, 0.2)))
+            fade.colors = [NSColor.clear.cgColor, NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
+            fade.locations = [0, edge, NSNumber(value: 1 - edge.doubleValue), 1]
+            v.layer?.mask = fade
+
+            // Pause, glide to the end, pause, glide back (about 30 pt/s).
+            let travel = Double(overflow) / 30
+            let total = 1.4 + travel + 1.2 + travel
+            let a = CAKeyframeAnimation(keyPath: "transform.translation.x")
+            a.values = [0, 0, -overflow, -overflow, 0]
+            a.keyTimes = [0, NSNumber(value: 1.4 / total), NSNumber(value: (1.4 + travel) / total),
+                          NSNumber(value: (2.6 + travel) / total), 1]
+            a.timingFunctions = [CAMediaTimingFunction(name: .linear),
+                                 CAMediaTimingFunction(name: .easeInEaseOut),
+                                 CAMediaTimingFunction(name: .linear),
+                                 CAMediaTimingFunction(name: .easeInEaseOut)]
+            a.duration = total
+            a.repeatCount = .infinity
+            a.isRemovedOnCompletion = false
+            t.add(a, forKey: "marquee")
+        } else {
+            v.layer?.mask = nil
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        CGSize(width: width, height: height)
     }
 }
 

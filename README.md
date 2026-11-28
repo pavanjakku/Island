@@ -7,7 +7,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | State | When | What you see |
 |---|---|---|
 | **Idle** | nothing going on | just the black notch; it lifts slightly when the pointer is on it |
-| **Compact** | music playing | wings beside the notch: artwork + iPhone-style waveform that moves with the music (bass in the middle bars), tinted with the album colour |
+| **Compact** | music playing | wings beside the notch: artwork + iPhone-style waveform that moves with the music (bass in the middle bars), tinted with the album colour. Rest the pointer on it to peek: the island widens to show the song title (left) and artist (right), scrolling if long |
 | **Notice** | charger in/out · fully charged · low battery 20/10/5% · Bluetooth headphones connected (with battery) | shown in the closed island for a few seconds, iPhone-style: icon + label left of the camera, % right of it |
 | **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title and live waveform on top, progress below, then shuffle · ⏮ ⏯ ⏭ · output device (AirPods, speakers… click to switch). Closes when the pointer leaves |
 | **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes |
