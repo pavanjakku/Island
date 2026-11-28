@@ -423,12 +423,12 @@ struct IslandView: View {
                     Spacer(minLength: 0)
                     if p.isPlaying { MusicBars(color: m.artColor) }   // live waveform, like iPhone
                 }
-                // iPhone layout: elapsed · bar · remaining on one line, bar shorter than the panel.
+                // elapsed · bar · total length on one line, bar shorter than the panel.
                 HStack(spacing: 10) {
                     Text(timeText(pos)).frame(width: 34, alignment: .trailing)
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
                                  tint: Color(nsColor: m.artColor), playing: p.isPlaying)
-                    Text("-" + timeText(p.duration - pos)).frame(width: 38, alignment: .leading)
+                    Text(timeText(p.duration)).frame(width: 38, alignment: .leading)   // total length
                 }
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundColor(.white.opacity(0.78))

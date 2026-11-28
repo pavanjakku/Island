@@ -11,7 +11,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | **Download** | a file downloading in Brave/Chrome/Safari/Firefox (in ~/Downloads) | closed island: blue progress ring + %; open island: a row with name and progress bar; "Downloaded ✓" when done |
 | **Your activity** | `island show "Title" 45` from Terminal or a Shortcut | closed island: ring + %; open island: a row with progress; `island done "…"` shows ✓ and removes it |
 | **Notice** | charger in/out · fully charged · low battery 20/10/5% · Low Power Mode on/off · Bluetooth headphones connected (with battery) · music paused because headphones disconnected | shown in the closed island for a few seconds, iPhone-style: icon + label left of the camera, % right of it |
-| **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title and live waveform on top, progress below, then shuffle · ⏮ ⏯ ⏭ · output device (AirPods, speakers… click to switch). Closes when the pointer leaves |
+| **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title, artist and live bars; `elapsed ━━●── total` progress line (slim bar in the artwork colour with a soft light sweep and breathing playhead); shuffle · ⏮ ⏯ ⏭ · output device (AirPods, speakers… click to switch). Closes when the pointer leaves |
 | **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes |
 
 Right-click the island: **Live Music Bars (listens to audio)** and **Turn Off Dynamic Island**. Turning Live Music Bars off stops all audio listening (bars loop an idle animation instead).
@@ -73,9 +73,9 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 Installed copy: `~/Library/Application Support/Island.noindex/Island.app` (`.noindex` keeps it out of Spotlight, like a system component)
 Service: `~/Library/LaunchAgents/local.island.notch.plist`
 
-## Final test (2026-11-28)
+## Final test (2026-11-28, v2.0)
 
-All passed on a 14" MacBook Pro (M4), macOS 27.2: live bars follow Spotify; 1 s hover delay then title/artist peek with right-to-left scrolling; bars keep moving after rapid open/close and hover (stress test); listener self-repairs within ~14 s when pointed at a silent source; downloads (%, size-only, finished, stalled file ignored); `island` show/done/clear and priority over downloads and music; open island with activity rows, search, Siri, player; all alerts; search (apps, web); reopening no longer snaps shut; permissions kept across rebuilds.
+All passed on a 14" MacBook Pro (M4), macOS 27.2: live bars (Apple-style) follow Spotify and keep moving after rapid open/close; hover peek after 1 s with scrolling title/artist; open island with inline `elapsed · bar · total` progress; alerts (charging, low battery, AirPods, Low Power); `island` show/done; downloads; search (maths, apps, web); Live Music Bars off/on; auto-pause on real disconnect only (switching to speakers keeps playing); permissions kept across rebuilds. CPU ~3.7%, ~120 MB.
 
 ## Signing
 
