@@ -18,6 +18,8 @@ Right-click the island: **Live Music Bars (listens to audio)** and **Turn Off Dy
 
 **Auto-pause (always on):** when Bluetooth headphones disconnect while Spotify/Apple Music plays (e.g. AirPods move to the iPhone) and macOS falls back to the speakers, the music pauses, like iPhone. Switching output yourself (Control Centre, Sound settings or the island’s output button) doesn’t pause — it only pauses when the headphones are no longer connected to the Mac.
 
+**Pause for other sound (always on):** when another app starts playing sound (Stremio, a video in Brave/Chrome/Safari, QuickTime, IINA, VLC, a call…) for more than 1.5 s, Spotify/Apple Music pauses, like iPhone, and the island shows "Paused · Stremio". It never starts the music again by itself; press play when you want it back (it won't pause again for the same video). Short alert sounds don't count. Island only asks macOS *which* apps are making sound — it doesn't listen to them. Turn off with `defaults write local.island.notch pauseForOtherAudio -bool false`.
+
 ## What Apple's version does that this can't
 
 - **Answer phone calls** and **accept incoming AirDrop requests**: macOS keeps these private to Apple's apps.
@@ -65,7 +67,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely
-./test.sh <state>   # expand, collapse, search, query:<text>, close, status, stall, lowpower, headphonesgone, play, liveoff, liveon,
+./test.sh <state>   # expand, collapse, search, query:<text>, close, status, audioapps, stall, lowpower, headphonesgone, play, liveoff, liveon,
                     # download, downloadunknown, nodownload,
                     # charging, unplug, low, full, headphones, reset
 ```
@@ -73,7 +75,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 Installed copy: `~/Library/Application Support/Island.noindex/Island.app` (`.noindex` keeps it out of Spotlight, like a system component)
 Service: `~/Library/LaunchAgents/local.island.notch.plist`
 
-## Final test (2026-11-28, v2.0)
+## Final test (2026-11-28, v2.0; v2.1 adds pause-for-other-sound, tested with QuickTime)
 
 All passed on a 14" MacBook Pro (M4), macOS 27.2: live bars (Apple-style) follow Spotify and keep moving after rapid open/close; hover peek after 1 s with scrolling title/artist; open island with inline `elapsed · bar · total` progress; alerts (charging, low battery, AirPods, Low Power); `island` show/done; downloads; search (maths, apps, web); Live Music Bars off/on; auto-pause on real disconnect only (switching to speakers keeps playing); permissions kept across rebuilds. CPU ~3.7%, ~120 MB.
 

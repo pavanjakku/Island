@@ -1644,6 +1644,61 @@ final class IslandHostingView<V: View>: NSHostingView<V> {
 
 // MARK: - App
 
+// MARK: - Other apps' sound
+
+/// Which apps are sending sound out right now, read from Core Audio's process list.
+/// Only a yes/no per app: nothing is listened to or recorded, and no permission is needed.
+enum OtherAudio {
+    struct Source { let id: AudioObjectID; let bundle: String; let pid: pid_t }
+
+    /// Apple apps whose sound counts as "watching or listening to something else".
+    private static let appleApps = ["com.apple.Safari", "com.apple.WebKit", "com.apple.QuickTimePlayerX",
+                                    "com.apple.TV", "com.apple.podcasts", "com.apple.FaceTime",
+                                    "com.apple.Photos", "com.apple.iBooksX", "com.apple.mobilephone"]
+    /// The music players themselves, and Island.
+    private static let ownMusic = ["com.spotify.client", "com.apple.Music", "local.island"]
+
+    static func playing() -> [Source] {
+        var addr = prop(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(sys, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(sys, &addr, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.compactMap { id in
+            var running: UInt32 = 0
+            var sz = UInt32(MemoryLayout<UInt32>.size)
+            var a = prop(kAudioProcessPropertyIsRunningOutput)
+            guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &running) == noErr, running != 0 else { return nil }
+            var name: Unmanaged<CFString>?
+            sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            a = prop(kAudioProcessPropertyBundleID)
+            guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &name) == noErr, let n = name else { return nil }
+            let bundle = n.takeRetainedValue() as String
+            if bundle.isEmpty || ownMusic.contains(where: { bundle.hasPrefix($0) }) { return nil }
+            if bundle.hasPrefix("com.apple."), !appleApps.contains(where: { bundle.hasPrefix($0) }) { return nil }
+            var pid: pid_t = 0
+            sz = UInt32(MemoryLayout<pid_t>.size)
+            a = prop(kAudioProcessPropertyPID)
+            AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &pid)
+            return Source(id: id, bundle: bundle, pid: pid)
+        }
+    }
+
+    /// A readable app name ("Stremio", "Google Chrome"), not the helper process's.
+    static func name(of s: Source) -> String {
+        var n = NSRunningApplication(processIdentifier: s.pid)?.localizedName ?? s.bundle
+        if let r = n.range(of: " Helper") { n = String(n[..<r.lowerBound]) }
+        if s.bundle.hasPrefix("com.apple.WebKit") { n = "Safari" }
+        return n
+    }
+
+    private static func prop(_ sel: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = IslandModel()
     private var panel: IslandPanel!
@@ -1668,6 +1723,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var userPickedOutputAt = Date.distantPast
     /// Pause music when headphones disconnect, like iPhone (right-click setting).
     private var pauseOnDisconnect: Bool { UserDefaults.standard.object(forKey: "pauseOnDisconnect") as? Bool ?? true }
+    private var pauseForOtherAudio: Bool { UserDefaults.standard.object(forKey: "pauseForOtherAudio") as? Bool ?? true }
+    /// When each other app's sound started, and which starts were already handled.
+    private var otherAudioSince: [AudioObjectID: Date] = [:]
+    private var otherAudioHandled: Set<AudioObjectID> = []
     /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
     private var liveBars: Bool { UserDefaults.standard.object(forKey: "liveBars") as? Bool ?? true }
     private var leftSince: Date?
@@ -1725,6 +1784,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Clock + timer + music, once a second.
         let tick = Timer(timeInterval: 1, target: self, selector: #selector(everySecond), userInfo: nil, repeats: true)
+        let audioTick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkOtherAudio(now: Date()) }
+        audioTick.tolerance = 0.1
+        RunLoop.main.add(audioTick, forMode: .common)
         RunLoop.main.add(tick, forMode: .common)
 
         startBatteryWatch()
@@ -2246,6 +2308,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
     }
 
+    /// Like iPhone: when another app (Stremio, a browser video…) starts making sound, pause the music.
+    /// Only on the moment it starts, held 1.5 s so alert sounds don't count. Never resumes by itself,
+    /// and pressing play again while the video runs is left alone.
+    private func checkOtherAudio(now: Date) {
+        guard pauseForOtherAudio else { return }
+        let sources = OtherAudio.playing()
+        let ids = Set(sources.map(\.id))
+        otherAudioSince = otherAudioSince.filter { ids.contains($0.key) }
+        otherAudioHandled.formIntersection(ids)
+        for src in sources {
+            let since = otherAudioSince[src.id] ?? now
+            otherAudioSince[src.id] = since
+            guard now.timeIntervalSince(since) >= 1.5, !otherAudioHandled.contains(src.id) else { continue }
+            otherAudioHandled.insert(src.id)
+            guard let np = model.nowPlaying, np.isPlaying else { continue }
+            media.command("pause", app: np.app)
+            show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "",
+                        trailing: OtherAudio.name(of: src), trailingTint: .gray), for: 3)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
+        }
+    }
+
     // MARK: Settings (right-click)
 
     private func showSettings(_ event: NSEvent) {
@@ -2314,6 +2398,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "status":
             let text = "refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
+            let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
+            try? text.write(to: url, atomically: true, encoding: .utf8)
+        case "audioapps":
+            let text = OtherAudio.playing().map { "\($0.bundle) \(OtherAudio.name(of: $0))" }.joined(separator: "\n") + "\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
         case "reset": model.expanded = false
