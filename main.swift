@@ -489,9 +489,9 @@ struct MusicBars: NSViewRepresentable {
     var color: NSColor
 
     static let count = 6
-    private static let barWidth: CGFloat = 2.6
-    private static let gap: CGFloat = 2.2
-    private static let height: CGFloat = 15
+    private static let barWidth: CGFloat = 2.0
+    private static let gap: CGFloat = 1.8
+    private static let height: CGFloat = 11
     private static var width: CGFloat { CGFloat(count) * barWidth + CGFloat(count - 1) * gap }
 
     // Each bar gets its own looping sequence of heights (fractions of full height), so the
