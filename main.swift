@@ -146,7 +146,7 @@ final class IslandModel: ObservableObject {
             return CGSize(width: notchWidth + activeWing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
-            let musicHeight: CGFloat = showMusic ? (nowPlaying == nil ? 72 : 126) : 30
+            let musicHeight: CGFloat = showMusic ? (nowPlaying == nil ? 72 : 112) : 30
             let rows = CGFloat((custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
             return CGSize(width: 360, height: notchHeight + musicHeight + rows * 34)
         case .search:
@@ -423,17 +423,16 @@ struct IslandView: View {
                     Spacer(minLength: 0)
                     if p.isPlaying { MusicBars(color: m.artColor) }   // live waveform, like iPhone
                 }
-                VStack(spacing: 7) {
+                // iPhone layout: elapsed · bar · remaining on one line, bar shorter than the panel.
+                HStack(spacing: 10) {
+                    Text(timeText(pos)).frame(width: 34, alignment: .trailing)
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
                                  tint: Color(nsColor: m.artColor), playing: p.isPlaying)
-                    HStack {
-                        Text(timeText(pos))
-                        Spacer()
-                        Text("-" + timeText(p.duration - pos))
-                    }
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundColor(.white.opacity(0.78))
+                    Text("-" + timeText(p.duration - pos)).frame(width: 38, alignment: .leading)
                 }
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundColor(.white.opacity(0.78))
+                .padding(.vertical, 2)
                 HStack(spacing: 0) {
                     // Left: shuffle (lit when on)
                     IconButton(symbol: "shuffle", size: 13) { actions.toggleShuffle() }
@@ -580,31 +579,46 @@ struct PressFade: ButtonStyle {
     }
 }
 
-/// Song progress: soft gradient in the artwork's colour flowing into white, a gentle glow and a
-/// small handle at the playhead; glides smoothly between the once-a-second updates.
+/// Song progress: slim bar with a gradient in the artwork's colour flowing into white. While the
+/// song plays a soft light sweeps along the filled part and the handle gently breathes. Runs only
+/// while the island is open, so it costs nothing the rest of the time.
 struct SongProgress: View {
     let fraction: Double
     let tint: Color
     let playing: Bool
     var body: some View {
-        GeometryReader { g in
-            let f = min(max(fraction, 0), 1)
-            let w = max(g.size.width * f, 5)
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.14))
-                Capsule()
-                    .fill(LinearGradient(colors: [tint.opacity(0.9), .white], startPoint: .leading, endPoint: .trailing))
-                    .frame(width: w)
-                    .shadow(color: tint.opacity(0.55), radius: 4)
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 9, height: 9)
-                    .shadow(color: tint.opacity(0.8), radius: 3)
-                    .offset(x: w - 4.5)
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !playing)) { tl in
+            let t = tl.date.timeIntervalSinceReferenceDate
+            GeometryReader { g in
+                let f = min(max(fraction, 0), 1)
+                let w = max(g.size.width * f, 4)
+                let sweep = (t.truncatingRemainder(dividingBy: 2.4)) / 2.4      // 0…1 every 2.4 s
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.13))
+                    Capsule()
+                        .fill(LinearGradient(colors: [tint.opacity(0.85), .white.opacity(0.95)],
+                                             startPoint: .leading, endPoint: .trailing))
+                        .frame(width: w)
+                        .overlay(alignment: .leading) {
+                            // moving highlight, clipped to the filled part
+                            LinearGradient(colors: [.clear, .white.opacity(playing ? 0.7 : 0), .clear],
+                                           startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 36)
+                                .offset(x: CGFloat(sweep) * (w + 36) - 36)
+                        }
+                        .clipShape(Capsule())
+                        .shadow(color: tint.opacity(0.45), radius: 3)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 7, height: 7)
+                        .scaleEffect(playing ? 1 + 0.12 * sin(t * 3.2) : 1)            // gentle breathing
+                        .shadow(color: tint.opacity(0.9), radius: playing ? 3 + 1.5 * sin(t * 3.2) : 2)
+                        .offset(x: w - 3.5)
+                }
+                .animation(playing ? .linear(duration: 1) : .easeOut(duration: 0.25), value: f)
             }
-            .animation(playing ? .linear(duration: 1) : .easeOut(duration: 0.25), value: f)
         }
-        .frame(height: 5)
+        .frame(height: 3)
     }
 }
 
@@ -1954,7 +1968,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMusic()
     }
 
+    private var musicRefreshes = 0
     private func refreshMusic() {
+        musicRefreshes += 1
         guard model.showMusic else { model.nowPlaying = nil; return }
         media.poll { [weak self] np, art in
             guard let self else { return }
@@ -2287,7 +2303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "stall":   // simulate a stuck listener: point it at a running but silent process
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "status":
-            let text = "tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = "refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
