@@ -14,6 +14,8 @@ import Cocoa
 import SwiftUI
 import IOKit.ps
 import CoreAudio
+import AudioToolbox
+import Accelerate
 import EventKit
 import Carbon
 
@@ -559,13 +561,13 @@ struct ProgressBar: View {
     }
 }
 
-/// iPhone-style waveform: six thin rounded bars that grow from the centre with an uneven,
-/// organic rhythm, tinted with the album artwork's colour. Built from Core Animation layers so
-/// the animation runs in macOS's compositor (no per-frame work in the app).
+/// iPhone-style waveform: six thin rounded bars that grow from the centre, tinted with the album
+/// artwork's colour. When Island may hear system audio they follow the music (WaveformDriver);
+/// otherwise they loop an uneven idle rhythm in Core Animation.
 struct MusicBars: NSViewRepresentable {
     var color: NSColor
 
-    private static let count = 6
+    static let count = 6
     private static let barWidth: CGFloat = 2.6
     private static let gap: CGFloat = 2.2
     private static let height: CGFloat = 15
@@ -573,7 +575,7 @@ struct MusicBars: NSViewRepresentable {
 
     // Each bar gets its own looping sequence of heights (fractions of full height), so the
     // waveform never looks like it repeats in step. Middle bars move more, like on iPhone.
-    private static let patterns: [[Double]] = [
+    static let patterns: [[Double]] = [
         [0.30, 0.55, 0.35, 0.70, 0.40, 0.30],
         [0.45, 0.85, 0.50, 0.95, 0.60, 0.45],
         [0.60, 1.00, 0.70, 0.80, 1.00, 0.60],
@@ -581,7 +583,7 @@ struct MusicBars: NSViewRepresentable {
         [0.40, 0.90, 0.55, 0.80, 0.50, 0.40],
         [0.30, 0.45, 0.65, 0.35, 0.55, 0.30],
     ]
-    private static let durations: [Double] = [1.9, 1.6, 1.4, 1.5, 1.7, 2.0]
+    static let durations: [Double] = [1.9, 1.6, 1.4, 1.5, 1.7, 2.0]
 
     func makeNSView(context: Context) -> NSView {
         let v = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: Self.height))
@@ -593,17 +595,22 @@ struct MusicBars: NSViewRepresentable {
             bar.frame = CGRect(x: CGFloat(i) * (Self.barWidth + Self.gap), y: 0,
                                width: Self.barWidth, height: Self.height)
             bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)   // grows up and down from the middle
-            let a = CAKeyframeAnimation(keyPath: "transform.scale.y")
-            a.values = Self.patterns[i]
-            a.duration = Self.durations[i]
-            a.repeatCount = .infinity
-            a.calculationMode = .cubic                   // smooth curves between heights
-            a.timeOffset = Double(i) * 0.37
-            a.isRemovedOnCompletion = false
-            bar.add(a, forKey: "wave")
             v.layer?.addSublayer(bar)
         }
+        WaveformDriver.shared.attach(v.layer?.sublayers ?? [])
         return v
+    }
+
+    /// Looping idle rhythm for one bar (used when live audio levels aren't available).
+    static func idleAnimation(_ i: Int) -> CAAnimation {
+        let a = CAKeyframeAnimation(keyPath: "transform.scale.y")
+        a.values = patterns[i]
+        a.duration = durations[i]
+        a.repeatCount = .infinity
+        a.calculationMode = .cubic                   // smooth curves between heights
+        a.timeOffset = Double(i) * 0.37
+        a.isRemovedOnCompletion = false
+        return a
     }
 
     func updateNSView(_ v: NSView, context: Context) {
@@ -615,6 +622,262 @@ struct MusicBars: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
         CGSize(width: Self.width, height: Self.height)
+    }
+}
+
+/// Moves the waveform bars: live from audio levels when available, idle loop otherwise.
+final class WaveformDriver {
+    static let shared = WaveformDriver()
+    private var bars: [CALayer] = []
+    private(set) var live = false
+
+    func attach(_ layers: [CALayer]) {
+        bars = layers
+        apply()
+    }
+
+    func setLive(_ on: Bool) {
+        guard on != live else { return }
+        live = on
+        apply()
+    }
+
+    private func apply() {
+        for (i, bar) in bars.enumerated() {
+            if live {
+                bar.removeAnimation(forKey: "wave")
+            } else if bar.animation(forKey: "wave") == nil {
+                bar.add(MusicBars.idleAnimation(i), forKey: "wave")
+            }
+        }
+    }
+
+    /// Levels 0…1 for each bar, ~30 times a second.
+    func show(_ levels: [Float]) {
+        guard live, !bars.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.07)      // glide between readings
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        for (i, bar) in bars.enumerated() where i < levels.count {
+            let scale = CGFloat(0.18 + 0.82 * min(max(levels[i], 0), 1))
+            bar.transform = CATransform3DMakeScale(1, scale, 1)
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Listens to the music app's audio (macOS Core Audio process tap; asks once for permission),
+/// splits it into 6 frequency bands with an FFT, and reports smoothed levels. Nothing is recorded:
+/// each block of samples is measured and thrown away.
+final class AudioLevelTap {
+    var onLevels: (([Float]) -> Void)?
+
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var aggregateID = AudioObjectID(kAudioObjectUnknown)
+    private var procID: AudioDeviceIOProcID?
+    private let queue = DispatchQueue(label: "island.audiotap", qos: .userInteractive)
+    private(set) var bundleID: String?
+
+    // Analysis state (touched only on `queue`)
+    private let n = 1024
+    private let log2n: vDSP_Length = 10
+    private lazy var fft = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
+    private lazy var window: [Float] = {
+        var w = [Float](repeating: 0, count: n)
+        vDSP_hann_window(&w, vDSP_Length(n), Int32(vDSP_HANN_NORM))
+        return w
+    }()
+    private var samples: [Float] = []
+    private var sampleRate: Double = 48_000
+    private var peaks = [Float](repeating: 1e-4, count: 6)
+    private var smoothed = [Float](repeating: 0, count: 6)
+    private var lastSent = Date.distantPast
+
+    var isRunning: Bool { procID != nil }
+    // Diagnostics for `./test.sh status`
+    private(set) var callbacks = 0
+    private(set) var lastShape = ""
+    private(set) var startLog = ""
+
+    @discardableResult
+    func start(bundleID: String) -> Bool {
+        if isRunning && self.bundleID == bundleID { return true }
+        stop()
+        self.bundleID = bundleID
+
+        // Tap only the music app's own processes (e.g. Spotify + its helpers), so system
+        // sounds don't move the bars. Fall back to all audio if they can't be found.
+        let processes = audioProcesses(bundlePrefix: bundleID)
+        startLog = "procs=\(processes.count)"
+        let desc = processes.isEmpty
+            ? CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+            : CATapDescription(stereoMixdownOfProcesses: processes)
+        desc.uuid = UUID()
+        desc.muteBehavior = .unmuted
+        desc.isPrivate = true
+        var tap = AudioObjectID(kAudioObjectUnknown)
+        let tapStatus = AudioHardwareCreateProcessTap(desc, &tap)
+        startLog += " tap=\(tapStatus)"
+        guard tapStatus == noErr else { return false }
+        tapID = tap
+
+        guard let outputUID = defaultOutputUID() else { stop(); return false }
+        let aggregate: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "Island Level Meter",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
+                                               kAudioSubTapUIDKey: desc.uuid.uuidString]],
+        ]
+        var agg = AudioObjectID(kAudioObjectUnknown)
+        let aggStatus = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &agg)
+        startLog += " agg=\(aggStatus)"
+        guard aggStatus == noErr else { stop(); return false }
+        aggregateID = agg
+
+        var rate = Float64(48_000)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        if AudioObjectGetPropertyData(agg, &addr, 0, nil, &size, &rate) == noErr { sampleRate = rate }
+
+        var proc: AudioDeviceIOProcID?
+        let status = AudioDeviceCreateIOProcIDWithBlock(&proc, agg, queue) { [weak self] _, input, _, _, _ in
+            self?.consume(input)
+        }
+        guard status == noErr, let proc else { stop(); return false }
+        procID = proc
+        let startStatus = AudioDeviceStart(agg, proc)
+        startLog += " start=\(startStatus)"
+        guard startStatus == noErr else { stop(); return false }
+        return true
+    }
+
+    func stop() {
+        if let procID, aggregateID != kAudioObjectUnknown {
+            AudioDeviceStop(aggregateID, procID)
+            AudioDeviceDestroyIOProcID(aggregateID, procID)
+        }
+        procID = nil
+        if aggregateID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggregateID) }
+        aggregateID = AudioObjectID(kAudioObjectUnknown)
+        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
+        tapID = AudioObjectID(kAudioObjectUnknown)
+        bundleID = nil
+        queue.async { self.samples.removeAll(); self.smoothed = [Float](repeating: 0, count: 6) }
+    }
+
+    // MARK: Audio thread
+
+    private func consume(_ input: UnsafePointer<AudioBufferList>) {
+        let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        callbacks += 1
+        if callbacks % 200 == 1 {
+            lastShape = "buffers=\(list.count) " + list.map { "ch\($0.mNumberChannels)/\($0.mDataByteSize)B" }.joined(separator: ",")
+        }
+        guard let buf = list.first, let data = buf.mData else { return }
+        let channels = max(Int(buf.mNumberChannels), 1)
+        let frames = Int(buf.mDataByteSize) / MemoryLayout<Float>.size / channels
+        let ptr = data.assumingMemoryBound(to: Float.self)
+        for f in 0..<frames {
+            var v: Float = 0
+            for c in 0..<channels { v += ptr[f * channels + c] }
+            samples.append(v / Float(channels))
+        }
+        while samples.count >= n {
+            analyze(Array(samples.prefix(n)))
+            samples.removeFirst(n / 2)        // 50% overlap → ~90 analyses/s at 48 kHz
+        }
+    }
+
+    private func analyze(_ block: [Float]) {
+        guard let fft else { return }
+        var windowed = [Float](repeating: 0, count: n)
+        vDSP_vmul(block, 1, window, 1, &windowed, 1, vDSP_Length(n))
+        var real = [Float](repeating: 0, count: n / 2)
+        var imag = [Float](repeating: 0, count: n / 2)
+        var mags = [Float](repeating: 0, count: n / 2)
+        real.withUnsafeMutableBufferPointer { rp in
+            imag.withUnsafeMutableBufferPointer { ip in
+                var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                windowed.withUnsafeBufferPointer { wp in
+                    wp.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: n / 2) {
+                        vDSP_ctoz($0, 2, &split, 1, vDSP_Length(n / 2))
+                    }
+                }
+                vDSP_fft_zrip(fft, &split, 1, log2n, FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, &mags, 1, vDSP_Length(n / 2))
+            }
+        }
+
+        // Six bands, low → high, spaced like hearing (bass, low-mid, mid, upper-mid, presence, air).
+        let edges: [Double] = [40, 120, 300, 800, 2_000, 5_000, 12_000]
+        let binHz = sampleRate / Double(n)
+        var levels = [Float](repeating: 0, count: 6)
+        for b in 0..<6 {
+            let lo = max(1, Int(edges[b] / binHz)), hi = min(n / 2 - 1, max(lo + 1, Int(edges[b + 1] / binHz)))
+            var sum: Float = 0
+            vDSP_sve(Array(mags[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
+            let energy = sqrt(sum / Float(hi - lo))
+            // Auto-gain per band: compare with a slowly falling recent peak (like iPhone's meter).
+            peaks[b] = max(energy, peaks[b] * 0.9985, 1e-4)
+            let level = energy / peaks[b]
+            // Fast rise, gentle fall.
+            smoothed[b] = level > smoothed[b] ? smoothed[b] + (level - smoothed[b]) * 0.6
+                                              : smoothed[b] * 0.82
+            levels[b] = smoothed[b]
+        }
+
+        let now = Date()
+        guard now.timeIntervalSince(lastSent) >= 1.0 / 30 else { return }   // UI at ~30 fps
+        lastSent = now
+        // iPhone-like layout: loudest bands in the middle bars.
+        let order = [4, 2, 0, 1, 3, 5]
+        let display = order.map { levels[$0] }
+        DispatchQueue.main.async { self.onLevels?(display) }
+    }
+
+    // MARK: Helpers
+
+    private func audioProcesses(bundlePrefix: String) -> [AudioObjectID] {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr
+        else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr
+        else { return [] }
+        return ids.filter { id in
+            var a = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyBundleID,
+                                               mScope: kAudioObjectPropertyScopeGlobal,
+                                               mElement: kAudioObjectPropertyElementMain)
+            var name: Unmanaged<CFString>?
+            var sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &name) == noErr, let n = name else { return false }
+            return (n.takeRetainedValue() as String).hasPrefix(bundlePrefix)
+        }
+    }
+
+    private func defaultOutputUID() -> String? {
+        var id = AudioObjectID(0)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id) == noErr
+        else { return nil }
+        var uid: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        addr.mSelector = kAudioDevicePropertyDeviceUID
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &uid) == noErr, let u = uid else { return nil }
+        return u.takeRetainedValue() as String
     }
 }
 
@@ -998,6 +1261,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: IslandPanel!
     private var host: IslandHostingView<IslandView>!
     private let media = MediaWatcher()
+    private let audioTap = AudioLevelTap()
+    private var silentSince: Date?
+    private var lastLevels: [Float] = []
     private let searchEngine = SearchEngine()
     private let events = EKEventStore()
     private var calendarAllowed = false
@@ -1071,6 +1337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startBatteryWatch()
         startHeadphoneWatch()
         startCalendar()
+        audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
         startMusicWatch()
         registerHotKey()
 
@@ -1330,10 +1597,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         media.poll { [weak self] np, art in
             guard let self else { return }
             if self.model.nowPlaying != np { self.model.nowPlaying = np }
+            self.updateAudioTap()
             if let art {
                 self.model.artwork = art
                 self.model.artColor = waveformColor(for: art)
             }
+        }
+    }
+
+    /// Run the level meter only while music is playing in the island.
+    private func updateAudioTap() {
+        guard model.showMusic, let np = model.nowPlaying, np.isPlaying else {
+            if audioTap.isRunning { audioTap.stop() }
+            WaveformDriver.shared.setLive(false)
+            return
+        }
+        let bundle = np.app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
+        if !audioTap.start(bundleID: bundle) { WaveformDriver.shared.setLive(false) }
+    }
+
+    /// Live bars once real sound arrives; back to the idle loop if the tap hears only silence
+    /// (e.g. audio permission declined).
+    private func levelsArrived(_ levels: [Float]) {
+        lastLevels = levels
+        if levels.contains(where: { $0 > 0.02 }) {
+            silentSince = nil
+            WaveformDriver.shared.setLive(true)
+            WaveformDriver.shared.show(levels)
+        } else {
+            if silentSince == nil { silentSince = Date() }
+            if Date().timeIntervalSince(silentSince!) > 2 { WaveformDriver.shared.setLive(false) }
+            else { WaveformDriver.shared.show(levels) }
         }
     }
 
@@ -1406,6 +1700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func outputChanged() {
+        if audioTap.isRunning, let b = audioTap.bundleID { audioTap.stop(); audioTap.start(bundleID: b) }
         guard let dev = defaultOutputDevice(), dev.name != lastOutput else { return }
         lastOutput = dev.name
         guard dev.bluetooth else { return }
@@ -1523,6 +1818,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        subtitle: "Connected", trailing: "L 84%  R 80%", trailingTint: .green), for: 4)
         case "done": model.timerTotal = 60; model.timerEnd = Date().addingTimeInterval(-1); everySecond()
         case "close": closeSearch(restoreFocus: false)
+        case "status":
+            let text = "tap=\(audioTap.isRunning) [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+                "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
+            let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island/status.txt")
+            try? text.write(to: url, atomically: true, encoding: .utf8)
         case "reset": model.timerEnd = nil; refreshEvents(); model.expanded = false; model.dropping = false
             closeSearch(restoreFocus: false)
         default:

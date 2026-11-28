@@ -22,6 +22,8 @@
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>Island shows the song playing in Spotify or Apple Music and lets you play, pause and skip from the notch.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Island measures how loud the music is so the bars in the notch move with it. Nothing is recorded or saved.</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>Island shows your next calendar event in the notch.</string>
     <key>NSCalendarsUsageDescription</key>
