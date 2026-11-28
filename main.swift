@@ -116,7 +116,7 @@ final class IslandModel: ObservableObject {
         case .idle: return CGSize(width: notchWidth + lift.0, height: notchHeight + lift.1)
         case .compact: return CGSize(width: notchWidth + wing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: max(notchWidth + 190, 380), height: notchHeight + 58)
-        case .expanded: return CGSize(width: 420, height: notchHeight + (nowPlaying == nil ? 84 : 148))
+        case .expanded: return CGSize(width: 360, height: notchHeight + (nowPlaying == nil ? 72 : 126))
         case .search:
             let rows = CGFloat(min(results.count, 6))
             return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
@@ -277,7 +277,7 @@ struct IslandView: View {
     // MARK: Expanded
 
     var expanded: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 8) {
             // Top band beside the notch: search on the left, Siri on the right.
             HStack {
                 IconButton(symbol: "magnifyingglass", size: 14) { actions.openSearch() }
@@ -289,8 +289,8 @@ struct IslandView: View {
 
             if m.showMusic { music } else { Spacer().frame(height: 4) }
         }
-        .padding(.horizontal, 20)
-        .padding(.bottom, 14)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
     }
 
     @ViewBuilder func artworkView(size: CGFloat, corner: CGFloat) -> some View {
@@ -308,12 +308,12 @@ struct IslandView: View {
         if let p = m.nowPlaying {
             let pos = p.livePosition(at: m.now)
             // iPhone layout: artwork + title on top, progress below, controls centred at the bottom.
-            VStack(spacing: 8) {
-                HStack(spacing: 14) {
-                    artworkView(size: 52, corner: 11)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(p.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                        Text(p.artist).font(.system(size: 12)).foregroundColor(.gray).lineLimit(1)
+            VStack(spacing: 6) {
+                HStack(spacing: 11) {
+                    artworkView(size: 42, corner: 9)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(p.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                        Text(p.artist).font(.system(size: 11)).foregroundColor(.gray).lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
@@ -326,18 +326,18 @@ struct IslandView: View {
                     }
                     .font(.system(size: 10).monospacedDigit()).foregroundColor(.gray)
                 }
-                HStack(spacing: 34) {
-                    IconButton(symbol: "backward.fill", size: 18) { actions.previous() }
-                    IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 24) { actions.playPause() }
-                    IconButton(symbol: "forward.fill", size: 18) { actions.next() }
+                HStack(spacing: 28) {
+                    IconButton(symbol: "backward.fill", size: 15) { actions.previous() }
+                    IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 20) { actions.playPause() }
+                    IconButton(symbol: "forward.fill", size: 15) { actions.next() }
                 }
             }
         } else {
-            HStack(spacing: 14) {
-                artworkView(size: 58, corner: 12)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Not Playing").font(.system(size: 14, weight: .semibold))
-                    Text("Spotify or Apple Music").font(.system(size: 12)).foregroundColor(.gray)
+            HStack(spacing: 11) {
+                artworkView(size: 42, corner: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Not Playing").font(.system(size: 13, weight: .semibold))
+                    Text("Spotify or Apple Music").font(.system(size: 11)).foregroundColor(.gray)
                 }
                 Spacer()
             }
