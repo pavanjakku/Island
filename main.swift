@@ -15,6 +15,8 @@ import CoreAudio
 import AudioToolbox
 import Accelerate
 import Carbon
+import ScreenCaptureKit
+import CoreMedia
 
 // MARK: - Model
 
@@ -830,7 +832,14 @@ final class AudioLevelTap {
     private var smoothed = [Float](repeating: 0, count: 6)
     private var lastSent = Date.distantPast
 
-    var isRunning: Bool { procID != nil }
+    var isRunning: Bool { procID != nil || sckStream != nil }
+
+    // ScreenCaptureKit path (default): hears the music app through the screen-capture system
+    // instead of a Core Audio tap, which kept AirPods from switching to the iPhone.
+    private var sckStream: SCStream?
+    private var sckOutput: SCKAudioOutput?
+    /// "sck" (default) or "tap" — `defaults write local.island.notch audioMethod tap` to compare.
+    private var method: String { UserDefaults.standard.string(forKey: "audioMethod") ?? "sck" }
     // Diagnostics for `./test.sh status`
     private(set) var callbacks = 0
     private(set) var lastShape = ""
@@ -841,6 +850,7 @@ final class AudioLevelTap {
         if isRunning && self.bundleID == bundleID { return true }
         stop()
         self.bundleID = bundleID
+        if method == "sck" { startSCK(bundleID: bundleID); return true }
 
         // Tap only the music app's own processes (e.g. Spotify + its helpers), so system
         // sounds don't move the bars. Fall back to all audio if they can't be found.
@@ -899,7 +909,56 @@ final class AudioLevelTap {
         return true
     }
 
+    /// Capture only the music app's audio via ScreenCaptureKit (asks once for Screen & System
+    /// Audio Recording). A 2×2-pixel, 1 fps video stream is required by the API; it's discarded.
+    private func startSCK(bundleID: String) {
+        startLog = "method=sck"
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, error in
+            DispatchQueue.main.async {
+                guard let self, self.bundleID == bundleID else { return }
+                guard let content, let display = content.displays.first else {
+                    self.startLog = "method=sck error=\(error?.localizedDescription ?? "no content")"
+                    return
+                }
+                let apps = content.applications.filter { $0.bundleIdentifier.hasPrefix(bundleID) }
+                guard !apps.isEmpty else { self.startLog = "method=sck error=app not found"; return }
+                let filter = SCContentFilter(display: display, including: apps, exceptingWindows: [])
+                let config = SCStreamConfiguration()
+                config.capturesAudio = true
+                config.excludesCurrentProcessAudio = true
+                config.sampleRate = 48_000
+                config.channelCount = 2
+                config.width = 2
+                config.height = 2
+                config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+                config.showsCursor = false
+                let output = SCKAudioOutput { [weak self] sb in self?.consume(sampleBuffer: sb) }
+                let stream = SCStream(filter: filter, configuration: config, delegate: output)
+                do {
+                    try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: self.queue)
+                } catch {
+                    self.startLog = "method=sck error=\(error.localizedDescription)"; return
+                }
+                self.sckOutput = output
+                self.sckStream = stream
+                stream.startCapture { [weak self] error in
+                    DispatchQueue.main.async {
+                        if let error {
+                            self?.startLog = "method=sck error=\(error.localizedDescription)"
+                            self?.sckStream = nil
+                        } else {
+                            self?.startLog = "method=sck ok apps=\(apps.count)"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func stop() {
+        if let s = sckStream { s.stopCapture { _ in } }
+        sckStream = nil
+        sckOutput = nil
         if let procID, aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, procID)
             AudioDeviceDestroyIOProcID(aggregateID, procID)
@@ -919,21 +978,36 @@ final class AudioLevelTap {
 
     // MARK: Audio thread
 
+    private func consume(sampleBuffer sb: CMSampleBuffer) {
+        guard sb.isValid, let fmt = sb.formatDescription,
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee else { return }
+        sampleRate = asbd.mSampleRate
+        try? sb.withAudioBufferList { list, _ in feed(list) }
+    }
+
     private func consume(_ input: UnsafePointer<AudioBufferList>) {
-        let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        feed(UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input)))
+    }
+
+    /// Mixes any buffer layout (interleaved, or one buffer per channel) down to mono and analyses it.
+    private func feed(_ list: UnsafeMutableAudioBufferListPointer) {
         callbacks += 1
         if callbacks % 200 == 1 {
             lastShape = "buffers=\(list.count) " + list.map { "ch\($0.mNumberChannels)/\($0.mDataByteSize)B" }.joined(separator: ",")
         }
-        guard let buf = list.first, let data = buf.mData else { return }
-        let channels = max(Int(buf.mNumberChannels), 1)
-        let frames = Int(buf.mDataByteSize) / MemoryLayout<Float>.size / channels
-        let ptr = data.assumingMemoryBound(to: Float.self)
-        for f in 0..<frames {
-            var v: Float = 0
-            for c in 0..<channels { v += ptr[f * channels + c] }
-            samples.append(v / Float(channels))
+        guard let first = list.first, first.mData != nil else { return }
+        let frames = Int(first.mDataByteSize) / MemoryLayout<Float>.size / max(Int(first.mNumberChannels), 1)
+        var total = 0
+        var mix = [Float](repeating: 0, count: frames)
+        for buf in list {
+            guard let data = buf.mData else { continue }
+            let ch = max(Int(buf.mNumberChannels), 1)
+            let ptr = data.assumingMemoryBound(to: Float.self)
+            for f in 0..<frames { for c in 0..<ch { mix[f] += ptr[f * ch + c] } }
+            total += ch
         }
+        if total > 1 { for f in 0..<frames { mix[f] /= Float(total) } }
+        samples.append(contentsOf: mix)
         while samples.count >= n {
             analyze(Array(samples.prefix(n)))
             samples.removeFirst(n / 2)        // 50% overlap → ~90 analyses/s at 48 kHz
@@ -1052,6 +1126,15 @@ final class AudioLevelTap {
         addr.mSelector = kAudioDevicePropertyDeviceUID
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &uid) == noErr, let u = uid else { return nil }
         return u.takeRetainedValue() as String
+    }
+}
+
+/// Receives ScreenCaptureKit audio buffers (and reports errors) for AudioLevelTap.
+final class SCKAudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let handler: (CMSampleBuffer) -> Void
+    init(_ handler: @escaping (CMSampleBuffer) -> Void) { self.handler = handler }
+    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio { handler(sb) }
     }
 }
 
