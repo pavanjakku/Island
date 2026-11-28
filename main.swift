@@ -116,7 +116,7 @@ final class IslandModel: ObservableObject {
         case .idle: return CGSize(width: notchWidth + lift.0, height: notchHeight + lift.1)
         case .compact: return CGSize(width: notchWidth + wing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: max(notchWidth + 190, 380), height: notchHeight + 58)
-        case .expanded: return CGSize(width: 480, height: notchHeight + 84)
+        case .expanded: return CGSize(width: 420, height: notchHeight + (nowPlaying == nil ? 84 : 148))
         case .search:
             let rows = CGFloat(min(results.count, 6))
             return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
@@ -307,11 +307,17 @@ struct IslandView: View {
     @ViewBuilder var music: some View {
         if let p = m.nowPlaying {
             let pos = p.livePosition(at: m.now)
-            HStack(spacing: 14) {
-                artworkView(size: 58, corner: 12)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(p.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                    Text(p.artist).font(.system(size: 12)).foregroundColor(.gray).lineLimit(1)
+            // iPhone layout: artwork + title on top, progress below, controls centred at the bottom.
+            VStack(spacing: 8) {
+                HStack(spacing: 14) {
+                    artworkView(size: 52, corner: 11)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(p.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                        Text(p.artist).font(.system(size: 12)).foregroundColor(.gray).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                VStack(spacing: 3) {
                     ProgressBar(fraction: p.duration > 0 ? pos / p.duration : 0)
                     HStack {
                         Text(timeText(pos))
@@ -320,10 +326,10 @@ struct IslandView: View {
                     }
                     .font(.system(size: 10).monospacedDigit()).foregroundColor(.gray)
                 }
-                HStack(spacing: 16) {
-                    IconButton(symbol: "backward.fill", size: 16) { actions.previous() }
-                    IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 22) { actions.playPause() }
-                    IconButton(symbol: "forward.fill", size: 16) { actions.next() }
+                HStack(spacing: 34) {
+                    IconButton(symbol: "backward.fill", size: 18) { actions.previous() }
+                    IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 24) { actions.playPause() }
+                    IconButton(symbol: "forward.fill", size: 18) { actions.next() }
                 }
             }
         } else {
