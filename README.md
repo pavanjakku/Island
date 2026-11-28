@@ -14,7 +14,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title and live waveform on top, progress below, then shuffle · ⏮ ⏯ ⏭ · output device (AirPods, speakers… click to switch). Closes when the pointer leaves |
 | **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes |
 
-Right-click the island: **Search…**, **Show Music**, **Pause When Headphones Disconnect**, **Turn Off Dynamic Island**.
+Right-click the island: **Search…**, **Show Music**, **Live Music Bars (listens to audio)**, **Pause When Headphones Disconnect**, **Turn Off Dynamic Island**. Turning Live Music Bars off stops all audio listening (bars loop an idle animation instead).
 
 **Auto-pause (on by default):** when Bluetooth headphones disconnect while Spotify/Apple Music plays (e.g. AirPods move to the iPhone) and macOS falls back to the speakers, the music pauses, like iPhone. Switching output yourself with the island's output button doesn't pause.
 
@@ -64,7 +64,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely
-./test.sh <state>   # expand, collapse, search, query:<text>, close, status, stall, lowpower, headphonesgone, play,
+./test.sh <state>   # expand, collapse, search, query:<text>, close, status, stall, lowpower, headphonesgone, play, liveoff, liveon,
                     # download, downloadunknown, nodownload,
                     # charging, unplug, low, full, headphones, reset
 ```

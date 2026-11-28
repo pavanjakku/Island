@@ -1586,6 +1586,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var userPickedOutputAt = Date.distantPast
     /// Pause music when headphones disconnect, like iPhone (right-click setting).
     private var pauseOnDisconnect: Bool { UserDefaults.standard.object(forKey: "pauseOnDisconnect") as? Bool ?? true }
+    /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
+    private var liveBars: Bool { UserDefaults.standard.object(forKey: "liveBars") as? Bool ?? true }
     private var leftSince: Date?
     private var hoverSince: Date?
     /// How long the pointer must rest on the island before it reacts (so passing over it doesn't
@@ -1902,7 +1904,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Run the level meter only while music is playing in the island.
     private func updateAudioTap() {
-        guard model.showMusic, let np = model.nowPlaying, np.isPlaying else {
+        guard model.showMusic, liveBars, let np = model.nowPlaying, np.isPlaying else {
             if audioTap.isRunning { audioTap.stop() }
             WaveformDriver.shared.setLive(false)
             return
@@ -1933,7 +1935,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// If music is playing but the tap has heard nothing for 6 s (Spotify restarted, Mac woke from
     /// sleep, output changed), reconnect it. At most once every 20 s.
     private func restartTapIfStuck(quietFor: TimeInterval) {
-        guard quietFor > 6, Date().timeIntervalSince(lastTapRestart) > 20,
+        guard quietFor > 6, Date().timeIntervalSince(lastTapRestart) > 20, liveBars,
               let np = model.nowPlaying, np.isPlaying, model.showMusic else { return }
         lastTapRestart = Date()
         audioTap.stop()
@@ -2155,10 +2157,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                keyEquivalent: "")
         pause.state = pauseOnDisconnect ? .on : .off
         let off = NSMenuItem(title: "Turn Off Dynamic Island", action: #selector(turnOff), keyEquivalent: "")
-        for item in [music, pause, search, off] { item.target = self }
+        let live = NSMenuItem(title: "Live Music Bars (listens to audio)", action: #selector(toggleLiveBars),
+                              keyEquivalent: "")
+        live.state = liveBars ? .on : .off
+        for item in [music, live, pause, search, off] { item.target = self }
         menu.addItem(search)
         menu.addItem(.separator())
         menu.addItem(music)
+        menu.addItem(live)
         menu.addItem(pause)
         menu.addItem(.separator())
         menu.addItem(off)
@@ -2166,6 +2172,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func searchFromMenu() { openSearch() }
+
+    @objc private func toggleLiveBars() {
+        UserDefaults.standard.set(!liveBars, forKey: "liveBars")
+        updateAudioTap()                      // stops or starts listening straight away
+    }
 
     @objc private func togglePauseOnDisconnect() {
         UserDefaults.standard.set(!pauseOnDisconnect, forKey: "pauseOnDisconnect")
@@ -2204,6 +2215,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "lowpower": lowPowerChanged()
         case "headphonesgone": pauseForDisconnect(previous: "Pavan's AirPods Pro")   // runs the real pause
         case "play": mediaCommand("play")
+        case "liveoff": UserDefaults.standard.set(false, forKey: "liveBars"); updateAudioTap()
+        case "liveon": UserDefaults.standard.set(true, forKey: "liveBars"); updateAudioTap()
         case "download": model.download = DownloadInfo(name: "macOS-Wallpapers.zip", fraction: 0.42, bytes: 42_000_000, count: 1)
         case "downloadunknown": model.download = DownloadInfo(name: "video.mp4", fraction: nil, bytes: 128_400_000, count: 2)
         case "nodownload": model.download = nil
