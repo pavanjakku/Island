@@ -28,6 +28,7 @@ struct NowPlaying: Equatable {
     var duration: Double
     var fetchedAt: Date
     var artworkURL: String     // Spotify only
+    var shuffle: Bool = false
 
     /// Position right now, moving smoothly between the 1-second polls.
     func livePosition(at now: Date) -> Double {
@@ -70,6 +71,8 @@ final class IslandModel: ObservableObject {
     @Published var nowPlaying: NowPlaying?
     @Published var artwork: NSImage?
     @Published var artColor: NSColor = .white   // tint for the waveform, taken from the artwork
+    @Published var outputName = ""              // current sound output (for the output button icon)
+    @Published var outputKind: UInt32 = 0
     @Published var notice: Notice?
     @Published var battery: BatteryInfo?
     @Published var now = Date()
@@ -150,6 +153,8 @@ func batterySymbol(_ b: BatteryInfo) -> String {
 
 struct IslandActions {
     var playPause: () -> Void
+    var toggleShuffle: () -> Void
+    var chooseOutput: () -> Void
     var next: () -> Void
     var previous: () -> Void
     var expand: () -> Void
@@ -316,6 +321,7 @@ struct IslandView: View {
                         Text(p.artist).font(.system(size: 11)).foregroundColor(.gray).lineLimit(1)
                     }
                     Spacer(minLength: 0)
+                    if p.isPlaying { MusicBars(color: m.artColor) }   // live waveform, like iPhone
                 }
                 VStack(spacing: 3) {
                     ProgressBar(fraction: p.duration > 0 ? pos / p.duration : 0)
@@ -326,10 +332,23 @@ struct IslandView: View {
                     }
                     .font(.system(size: 10).monospacedDigit()).foregroundColor(.gray)
                 }
-                HStack(spacing: 28) {
-                    IconButton(symbol: "backward.fill", size: 15) { actions.previous() }
-                    IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 20) { actions.playPause() }
-                    IconButton(symbol: "forward.fill", size: 15) { actions.next() }
+                HStack(spacing: 0) {
+                    // Left: shuffle (lit when on)
+                    IconButton(symbol: "shuffle", size: 13) { actions.toggleShuffle() }
+                        .foregroundColor(p.shuffle ? Color(nsColor: m.artColor) : .gray)
+                    Spacer()
+                    HStack(spacing: 28) {
+                        IconButton(symbol: "backward.fill", size: 15) { actions.previous() }
+                        IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 20) { actions.playPause() }
+                        IconButton(symbol: "forward.fill", size: 15) { actions.next() }
+                    }
+                    Spacer()
+                    // Right: where the sound is playing (AirPods, speakers…); click to switch
+                    IconButton(symbol: outputSymbol(name: m.outputName, kind: m.outputKind), size: 14) {
+                        actions.chooseOutput()
+                    }
+                    .foregroundColor(.gray)
+                    .help(m.outputName)
                 }
             }
         } else {
@@ -1020,7 +1039,8 @@ final class MediaWatcher {
             \(app == "Spotify" ? "set art to artwork url of t" : "")
             set d to duration of t
             \(app == "Spotify" ? "set d to d / 1000" : "")
-            return s & "\\n" & (name of t) & "\\n" & (artist of t) & "\\n" & (player position as string) & "\\n" & (d as string) & "\\n" & art
+            set sh to \(app == "Spotify" ? "shuffling" : "shuffle enabled")
+            return s & "\\n" & (name of t) & "\\n" & (artist of t) & "\\n" & (player position as string) & "\\n" & (d as string) & "\\n" & art & "\\n" & (sh as string)
         end tell
         """
         guard let out = run(src)?.stringValue, out != "stopped" else { return nil }
@@ -1028,7 +1048,8 @@ final class MediaWatcher {
         guard f.count >= 6 else { return nil }
         func num(_ s: String) -> Double { Double(s.replacingOccurrences(of: ",", with: ".")) ?? 0 }
         return NowPlaying(app: app, title: f[1], artist: f[2], isPlaying: f[0] == "playing",
-                          position: num(f[3]), duration: num(f[4]), fetchedAt: Date(), artworkURL: f[5])
+                          position: num(f[3]), duration: num(f[4]), fetchedAt: Date(), artworkURL: f[5],
+                          shuffle: f.count > 6 && f[6] == "true")
     }
 
     /// Polls once; calls back on the main queue.
@@ -1139,6 +1160,76 @@ func headphoneSymbol(_ name: String) -> String {
     return "headphones"
 }
 
+// MARK: - Sound output devices (CoreAudio)
+
+struct OutputDevice { let id: AudioObjectID; let name: String; let kind: UInt32 }
+
+func outputSymbol(name: String, kind: UInt32) -> String {
+    switch kind {
+    case kAudioDeviceTransportTypeBuiltIn: return "laptopcomputer"
+    case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return headphoneSymbol(name)
+    case kAudioDeviceTransportTypeAirPlay: return "airplay.audio"
+    case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort: return "tv"
+    default: return "hifispeaker"
+    }
+}
+
+/// Reads a 32-bit Core Audio property (device IDs, flags, transport types).
+private func audioProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                           scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, _ value: inout UInt32) -> Bool {
+    var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr
+}
+
+/// Visible devices that can play sound (skips hidden ones and Island's own level meter).
+func outputDevices() -> [OutputDevice] {
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                          mScope: kAudioObjectPropertyScopeGlobal,
+                                          mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr
+    else { return [] }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr
+    else { return [] }
+    return ids.compactMap { id in
+        var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                 mScope: kAudioObjectPropertyScopeOutput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var ssize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &ssize) == noErr, ssize > 0 else { return nil }
+        var hidden: UInt32 = 0
+        if audioProperty(id, kAudioDevicePropertyIsHidden, &hidden), hidden != 0 { return nil }
+        var naddr = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
+                                               mScope: kAudioObjectPropertyScopeGlobal,
+                                               mElement: kAudioObjectPropertyElementMain)
+        var name: Unmanaged<CFString>?
+        var nsize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &naddr, 0, nil, &nsize, &name) == noErr,
+              let n = name?.takeRetainedValue() as String?, n != "Island Level Meter" else { return nil }
+        var kind: UInt32 = 0
+        _ = audioProperty(id, kAudioDevicePropertyTransportType, &kind)
+        if kind == kAudioDeviceTransportTypeAggregate || kind == kAudioDeviceTransportTypeVirtual { return nil }
+        return OutputDevice(id: id, name: n, kind: kind)
+    }
+}
+
+func defaultOutputID() -> AudioObjectID {
+    var id = AudioObjectID(0)
+    _ = audioProperty(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, &id)
+    return id
+}
+
+func setDefaultOutput(_ id: AudioObjectID) {
+    var dev = id
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                          mScope: kAudioObjectPropertyScopeGlobal,
+                                          mElement: kAudioObjectPropertyElementMain)
+    AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil,
+                               UInt32(MemoryLayout<AudioObjectID>.size), &dev)
+}
+
 // MARK: - Window that accepts clicks (and keys only while searching) without stealing focus
 
 final class IslandPanel: NSPanel {
@@ -1206,6 +1297,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let actions = IslandActions(
             playPause: { [weak self] in self?.mediaCommand("playpause") },
+            toggleShuffle: { [weak self] in self?.toggleShuffle() },
+            chooseOutput: { [weak self] in self?.showOutputMenu() },
             next: { [weak self] in self?.mediaCommand("next track") },
             previous: { [weak self] in self?.mediaCommand("previous track") },
             expand: { [weak self] in self?.expand() },
@@ -1254,6 +1347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startBatteryWatch()
         startHeadphoneWatch()
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
+        updateOutputInfo()
         startMusicWatch()
         registerHotKey()
 
@@ -1336,7 +1430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .expanded:
             if inside { leftSince = nil }
             else if leftSince == nil { leftSince = Date() }
-            else if Date().timeIntervalSince(leftSince!) > 0.5 { model.expanded = false; leftSince = nil }
+            else if !outputMenuOpen, Date().timeIntervalSince(leftSince!) > 0.5 { model.expanded = false; leftSince = nil }
         case .idle, .compact:
             if model.lifted != inside { model.lifted = inside }
         default:
@@ -1537,6 +1631,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func toggleShuffle() {
+        guard let app = model.nowPlaying?.app else { return }
+        mediaCommand(app == "Spotify" ? "set shuffling to not shuffling"
+                                      : "set shuffle enabled to not shuffle enabled")
+    }
+
+    private var outputMenuOpen = false
+
+    /// iPhone-style AirPlay menu: pick where the sound plays.
+    private func showOutputMenu() {
+        let menu = NSMenu()
+        let current = defaultOutputID()
+        for dev in outputDevices() {
+            let item = NSMenuItem(title: dev.name, action: #selector(pickOutput(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = Int(dev.id)
+            item.state = dev.id == current ? .on : .off
+            item.image = NSImage(systemSymbolName: outputSymbol(name: dev.name, kind: dev.kind),
+                                 accessibilityDescription: nil)
+            menu.addItem(item)
+        }
+        outputMenuOpen = true
+        let mouse = host.convert(panel.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        menu.popUp(positioning: nil, at: mouse, in: host)   // returns when the menu closes
+        outputMenuOpen = false
+        leftSince = nil
+    }
+
+    @objc private func pickOutput(_ item: NSMenuItem) {
+        setDefaultOutput(AudioObjectID(item.tag))
+        updateOutputInfo()
+    }
+
+    private func updateOutputInfo() {
+        let id = defaultOutputID()
+        if let dev = outputDevices().first(where: { $0.id == id }) {
+            model.outputName = dev.name
+            model.outputKind = dev.kind
+        }
+    }
+
     private func mediaCommand(_ verb: String) {
         guard let app = model.nowPlaying?.app else { return }
         media.command(verb, app: app)
@@ -1599,6 +1734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func outputChanged() {
+        updateOutputInfo()
         if audioTap.isRunning, let b = audioTap.bundleID { audioTap.stop(); audioTap.start(bundleID: b) }
         guard let dev = defaultOutputDevice(), dev.name != lastOutput else { return }
         lastOutput = dev.name
