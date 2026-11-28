@@ -13,7 +13,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes |
 | **AirDrop** | drag files towards the notch | "Drop files here" → drop on it → the AirDrop picker opens |
 
-Right-click the island: **Search…**, **Show Music**, **Turn Off Island**.
+Right-click the island: **Search…**, **Show Music**, **Turn Off Dynamic Island**.
 
 ## What Apple's version does that this can't
 
@@ -43,7 +43,7 @@ Ad-hoc signed builds: every rebuild changes the signature, so macOS silently sto
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely
-./test.sh <state>   # expand, collapse, search, query:<text>, close, status, drop, droptarget, nodrop,
+./test.sh <state>   # expand, collapse, search, query:<text>, close, status, stall, drop, droptarget, nodrop,
                     # charging, unplug, low, full, headphones, reset
 ```
 

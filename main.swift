@@ -90,16 +90,14 @@ final class IslandModel: ObservableObject {
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
 
     let wing: CGFloat = 54     // narrow enough to clear the menu bar items beside the notch
-    let bubbleGap: CGFloat = 8
 
-    /// Live activities in priority order. The first fills the island, the second gets a bubble.
+    /// Live activities shown beside the notch (currently just music).
     var activities: [Activity] {
         var list: [Activity] = []
         if showMusic, nowPlaying?.isPlaying == true { list.append(.music) }
         return list
     }
     var primary: Activity? { activities.first }
-    var secondary: Activity? { activities.count > 1 ? activities[1] : nil }
 
     var state: IslandState {
         if searching { return .search }
@@ -109,9 +107,6 @@ final class IslandModel: ObservableObject {
         if primary != nil { return .compact }
         return .idle
     }
-
-    var showsBubble: Bool { state == .compact && secondary != nil }
-    var bubbleSize: CGFloat { notchHeight }
 
     func size(for state: IslandState) -> CGSize {
         let lift: (CGFloat, CGFloat) = lifted ? (12, 4) : (0, 0)
@@ -192,18 +187,10 @@ struct IslandView: View {
             .contentShape(Rectangle())
             .onTapGesture { if [.idle, .compact, .notice].contains(state) { actions.expand() } }
 
-            if m.showsBubble, let second = m.secondary {
-                bubble(second)
-                    // Left of the island: the right side of the notch is full of status icons.
-                    .offset(x: -(size.width / 2 + m.bubbleGap + m.bubbleSize / 2))
-                    .transition(.scale(scale: 0.3).combined(with: .opacity))
-                    .onTapGesture { actions.expand() }
-            }
         }
         .animation(springy, value: state)
         .animation(springy, value: m.notice)
         .animation(springy, value: m.lifted)
-        .animation(springy, value: m.showsBubble)
         .animation(springy, value: m.results.count)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundColor(.white)
@@ -244,17 +231,6 @@ struct IslandView: View {
         case .music: MusicBars(color: m.artColor)
         case nil: EmptyView()
         }
-    }
-
-    /// Second live activity, iPhone-style: a small separate circle (to the left of the island).
-    func bubble(_ a: Activity) -> some View {
-        ZStack {
-            Circle().fill(Color.black)
-            switch a {
-            case .music: artworkView(size: m.bubbleSize - 10, corner: (m.bubbleSize - 10) / 2)
-            }
-        }
-        .frame(width: m.bubbleSize, height: m.bubbleSize)
     }
 
     // MARK: Notice
@@ -397,7 +373,7 @@ struct IslandView: View {
             Group {
                 if let icon = r.icon { Image(nsImage: icon).resizable() }
                 else {
-                    Image(systemName: r.kind == .calc ? "equal.circle.fill" : "safari.fill")
+                    Image(systemName: r.kind == .calc ? "equal.circle.fill" : "globe")
                         .resizable().foregroundColor(r.kind == .calc ? .orange : .blue)
                 }
             }
@@ -435,15 +411,6 @@ struct IslandView: View {
                     .foregroundColor(m.dropTargeted ? .blue : .white.opacity(0.25))
                     .padding(.horizontal, 12).padding(.bottom, 10))
         }
-    }
-}
-
-struct Tile<Content: View>: View {
-    @ViewBuilder var content: Content
-    var body: some View {
-        HStack(spacing: 6) { content }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(Capsule().fill(Color.white.opacity(0.10)))
     }
 }
 
@@ -755,6 +722,12 @@ final class AudioLevelTap {
             }
         }
 
+        // Silence gate: below about -50 dBFS there's no music to show (between songs, quiet
+        // intros). Without this the auto-gain would blow background hiss up to full height.
+        var rms: Float = 0
+        vDSP_rmsqv(block, 1, &rms, vDSP_Length(n))
+        let silent = rms < 0.003
+
         // Six bands, low → high, spaced like hearing (bass, low-mid, mid, upper-mid, presence, air).
         let edges: [Double] = [40, 120, 300, 800, 2_000, 5_000, 12_000]
         let binHz = sampleRate / Double(n)
@@ -765,8 +738,9 @@ final class AudioLevelTap {
             vDSP_sve(Array(mags[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
             let energy = sqrt(sum / Float(hi - lo))
             // Auto-gain per band: compare with a slowly falling recent peak (like iPhone's meter).
-            peaks[b] = max(energy, peaks[b] * 0.9985, 1e-4)
-            let level = energy / peaks[b]
+            // During silence the peaks are held, so the gain doesn't creep up on hiss.
+            if !silent { peaks[b] = max(energy, peaks[b] * 0.9985, 1e-4) }
+            let level = silent ? 0 : energy / peaks[b]
             // Fast rise, gentle fall.
             smoothed[b] = level > smoothed[b] ? smoothed[b] + (level - smoothed[b]) * 0.6
                                               : smoothed[b] * 0.82
@@ -980,7 +954,7 @@ final class SearchEngine {
             SearchResult(kind: .app, name: $0.name, detail: "Application",
                          icon: NSWorkspace.shared.icon(forFile: $0.url.path), url: $0.url)
         }
-        let web = SearchResult(kind: .web, name: "Search the web for “\(q)”", detail: "Safari", icon: nil,
+        let web = SearchResult(kind: .web, name: "Search the web for “\(q)”", detail: "Web", icon: nil,
                                url: URL(string: "https://www.google.com/search?q=" +
                                         (q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q)))
         update(instant + [web])
@@ -1070,9 +1044,13 @@ final class MediaWatcher {
                        let data = self.run("tell application \"Music\" to get raw data of artwork 1 of current track")?.data {
                         art = .some(NSImage(data: data))
                     } else if c.app == "Spotify", let url = URL(string: c.artworkURL),
-                              let data = try? Data(contentsOf: url) {
-                        art = .some(NSImage(data: data))
-                    } else { art = .some(nil) }
+                              let data = try? Data(contentsOf: url), let img = NSImage(data: data) {
+                        art = .some(img)
+                    } else {
+                        art = .some(nil)
+                        // Download failed (e.g. network hiccup): try again on the next update.
+                        if c.app == "Spotify" && !c.artworkURL.isEmpty { self.lastArtKey = "" }
+                    }
                 } else { art = .some(nil) }
             }
             DispatchQueue.main.async { done(current, art) }
@@ -1275,7 +1253,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let media = MediaWatcher()
     private let audioTap = AudioLevelTap()
     private var silentSince: Date?
+    private var lastTapRestart = Date.distantPast
     private var lastLevels: [Float] = []
+    private var lastLevelsAt = Date()
     private let searchEngine = SearchEngine()
 
     private var screen: NSScreen?
@@ -1350,6 +1330,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateOutputInfo()
         startMusicWatch()
         registerHotKey()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, let b = self.audioTap.bundleID else { return }
+            self.audioTap.stop()
+            self.audioTap.start(bundleID: b)
+            self.lastLevelsAt = Date()
+        }
 
         // Hide while the screen saver runs or the Mac is locked (the island sits above those layers).
         let dnc = DistributedNotificationCenter.default()
@@ -1384,16 +1371,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
     }
 
-    /// Screen rectangle the island occupies in a given state (plus the bubble, if showing).
+    /// Screen rectangle the island occupies in a given state.
     private func islandRect(_ state: IslandState) -> NSRect {
         guard let s = screen else { return .zero }
         let size = model.size(for: state)
-        var r = NSRect(x: notchCenterX - size.width / 2, y: s.frame.maxY - size.height,
+        let r = NSRect(x: notchCenterX - size.width / 2, y: s.frame.maxY - size.height,
                        width: size.width, height: size.height)
-        if state == .compact && model.showsBubble {
-            r.origin.x -= model.bubbleGap + model.bubbleSize
-            r.size.width += model.bubbleGap + model.bubbleSize
-        }
         return r
     }
 
@@ -1574,6 +1557,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Music normally updates from Spotify/Music's own announcements; poll only as a backup,
         // or every 2 s while the island is open so the progress bar stays exact.
         if (model.expanded && ticks % 2 == 0) || ticks % 30 == 0 { refreshMusic() }
+
+        // A tap that gets no audio at all never calls levelsArrived; watch for that here.
+        if audioTap.isRunning, Date().timeIntervalSince(lastLevelsAt) > 6 {
+            if silentSince == nil { silentSince = lastLevelsAt }
+            WaveformDriver.shared.setLive(false)
+            restartTapIfStuck(quietFor: Date().timeIntervalSince(silentSince!))
+        }
     }
 
     /// Spotify and Apple Music announce play/pause/track changes; refresh only then.
@@ -1613,6 +1603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let bundle = np.app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
+        if !audioTap.isRunning { lastLevelsAt = Date(); silentSince = nil }   // fresh start: give it time
         if !audioTap.start(bundleID: bundle) { WaveformDriver.shared.setLive(false) }
     }
 
@@ -1620,15 +1611,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// (e.g. audio permission declined).
     private func levelsArrived(_ levels: [Float]) {
         lastLevels = levels
+        lastLevelsAt = Date()
         if levels.contains(where: { $0 > 0.02 }) {
             silentSince = nil
             WaveformDriver.shared.setLive(true)
             WaveformDriver.shared.show(levels)
         } else {
             if silentSince == nil { silentSince = Date() }
-            if Date().timeIntervalSince(silentSince!) > 2 { WaveformDriver.shared.setLive(false) }
+            let quietFor = Date().timeIntervalSince(silentSince!)
+            if quietFor > 2 { WaveformDriver.shared.setLive(false) }
             else { WaveformDriver.shared.show(levels) }
+            restartTapIfStuck(quietFor: quietFor)
         }
+    }
+
+    /// If music is playing but the tap has heard nothing for 6 s (Spotify restarted, Mac woke from
+    /// sleep, output changed), reconnect it. At most once every 20 s.
+    private func restartTapIfStuck(quietFor: TimeInterval) {
+        guard quietFor > 6, Date().timeIntervalSince(lastTapRestart) > 20,
+              let np = model.nowPlaying, np.isPlaying, model.showMusic else { return }
+        lastTapRestart = Date()
+        audioTap.stop()
+        audioTap.start(bundleID: np.app == "Spotify" ? "com.spotify.client" : "com.apple.Music")
     }
 
     private func toggleShuffle() {
@@ -1706,16 +1710,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         defer { lastBattery = b }
         guard let old = lastBattery else { return }
         if b.onAC && !old.onAC {
-            show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging",
-                        subtitle: b.charging ? "" : "Not charging (optimised)",
+            // Right after plugging in macOS often still says "not charging", so don't guess.
+            show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                         trailing: "\(b.percent)%", trailingTint: .green), for: 3)
         } else if !b.onAC && old.onAC {
             show(Notice(symbol: batterySymbol(b), tint: .white, title: "On Battery", subtitle: "",
                         trailing: "\(b.percent)%"), for: 3)
-        } else if !b.onAC, [20, 10, 5].contains(b.percent), old.percent > b.percent {
+        } else if !b.onAC, [20, 10, 5].contains(where: { old.percent > $0 && b.percent <= $0 }) {
             show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
                         subtitle: "\(b.percent)% remaining", trailing: "\(b.percent)%", trailingTint: .red), for: 6)
-        } else if b.onAC, b.percent == 100, old.percent < 100 {
+        } else if b.onAC, b.percent >= 100, old.percent < 100 {
             show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Fully Charged", subtitle: "",
                         trailing: "100%", trailingTint: .green), for: 3)
         }
@@ -1759,7 +1763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let music = NSMenuItem(title: "Show Music", action: #selector(toggleMusic), keyEquivalent: "")
         music.state = model.showMusic ? .on : .off
         let search = NSMenuItem(title: "Search…  (⌥Space)", action: #selector(searchFromMenu), keyEquivalent: "")
-        let off = NSMenuItem(title: "Turn Off Island", action: #selector(turnOff), keyEquivalent: "")
+        let off = NSMenuItem(title: "Turn Off Dynamic Island", action: #selector(turnOff), keyEquivalent: "")
         for item in [music, search, off] { item.target = self }
         menu.addItem(search)
         menu.addItem(.separator())
@@ -1809,8 +1813,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "headphones": show(Notice(symbol: "airpodspro", tint: .white, title: "Pavan's AirPods Pro",
                                        subtitle: "Connected", trailing: "L 84%  R 80%", trailingTint: .green), for: 4)
         case "close": closeSearch(restoreFocus: false)
+        case "stall":   // simulate a stuck listener: point it at a running but silent process
+            audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "status":
-            let text = "tap=\(audioTap.isRunning) [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = "tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
