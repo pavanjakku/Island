@@ -423,14 +423,16 @@ struct IslandView: View {
                     Spacer(minLength: 0)
                     if p.isPlaying { MusicBars(color: m.artColor) }   // live waveform, like iPhone
                 }
-                VStack(spacing: 3) {
-                    ProgressBar(fraction: p.duration > 0 ? pos / p.duration : 0)
+                VStack(spacing: 7) {
+                    SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
+                                 tint: Color(nsColor: m.artColor), playing: p.isPlaying)
                     HStack {
                         Text(timeText(pos))
                         Spacer()
                         Text("-" + timeText(p.duration - pos))
                     }
-                    .font(.system(size: 10).monospacedDigit()).foregroundColor(.gray)
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.78))
                 }
                 HStack(spacing: 0) {
                     // Left: shuffle (lit when on)
@@ -575,6 +577,34 @@ struct PressFade: ButtonStyle {
         configuration.label
             .opacity(configuration.isPressed ? 0.5 : 1)
             .scaleEffect(configuration.isPressed ? 0.9 : 1)
+    }
+}
+
+/// Song progress: soft gradient in the artwork's colour flowing into white, a gentle glow and a
+/// small handle at the playhead; glides smoothly between the once-a-second updates.
+struct SongProgress: View {
+    let fraction: Double
+    let tint: Color
+    let playing: Bool
+    var body: some View {
+        GeometryReader { g in
+            let f = min(max(fraction, 0), 1)
+            let w = max(g.size.width * f, 5)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.14))
+                Capsule()
+                    .fill(LinearGradient(colors: [tint.opacity(0.9), .white], startPoint: .leading, endPoint: .trailing))
+                    .frame(width: w)
+                    .shadow(color: tint.opacity(0.55), radius: 4)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: tint.opacity(0.8), radius: 3)
+                    .offset(x: w - 4.5)
+            }
+            .animation(playing ? .linear(duration: 1) : .easeOut(duration: 0.25), value: f)
+        }
+        .frame(height: 5)
     }
 }
 
