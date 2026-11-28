@@ -11,8 +11,6 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | **Notice** | charger in/out · fully charged · low battery 20/10/5% · Bluetooth headphones connected (with battery) | shown in the closed island for a few seconds, iPhone-style: icon + label left of the camera, % right of it |
 | **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title and live waveform on top, progress below, then shuffle · ⏮ ⏯ ⏭ · output device (AirPods, speakers… click to switch). Closes when the pointer leaves |
 | **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes |
-| **Drop target** | drag files towards the notch | splits in two: **Shelf** (left, orange) parks the files; **AirDrop** (right, blue) opens the AirDrop picker |
-| **Shelf** | files parked on the notch | shown in the open island under the music: drag any file out to use it, × removes one, ⨯ clears all, 📡 AirDrops all. Only the file locations are kept (nothing is copied or moved); remembered across restarts; files that no longer exist drop off |
 
 Right-click the island: **Search…**, **Show Music**, **Turn Off Dynamic Island**.
 
@@ -44,8 +42,7 @@ Ad-hoc signed builds: every rebuild changes the signature, so macOS silently sto
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely
-./test.sh <state>   # expand, collapse, search, query:<text>, close, status, stall, drop, dropshelf, dropairdrop, nodrop,
-                    # shelfadd:<path>, shelfclear,
+./test.sh <state>   # expand, collapse, search, query:<text>, close, status, stall,
                     # charging, unplug, low, full, headphones, reset
 ```
 
