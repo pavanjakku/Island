@@ -61,6 +61,19 @@ struct SearchResult: Identifiable, Equatable {
 }
 
 enum IslandState: Equatable { case idle, compact, notice, expanded, search, drop }
+enum DropZone: Equatable { case shelf, airdrop }
+
+/// Files parked on the notch. Stored as paths (the files themselves aren't moved or copied) and
+/// remembered across restarts; files that no longer exist drop off automatically.
+enum Shelf {
+    static let key = "shelf"
+    static func load() -> [URL] {
+        (UserDefaults.standard.stringArray(forKey: key) ?? [])
+            .filter { FileManager.default.fileExists(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
+    }
+    static func save(_ urls: [URL]) { UserDefaults.standard.set(urls.map(\.path), forKey: key) }
+}
 enum Activity: Equatable { case music }
 
 final class IslandModel: ObservableObject {
@@ -86,7 +99,9 @@ final class IslandModel: ObservableObject {
     @Published var results: [SearchResult] = []
     @Published var selected = 0
     @Published var dropping = false        // a file drag is near the notch
-    @Published var dropTargeted = false    // ...and is over the island
+    @Published var dropZone: DropZone?     // ...and is over the Shelf or AirDrop half
+    @Published var shelf: [URL] = Shelf.load()
+    @Published var draggingFromShelf = false   // a file is being dragged out of the shelf
 
     // Settings (right-click menu), remembered between launches.
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
@@ -123,11 +138,13 @@ final class IslandModel: ObservableObject {
             if showsSongPeek { return CGSize(width: notchWidth + hoverWing * 2, height: notchHeight + lift.1) }
             return CGSize(width: notchWidth + wing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
-        case .expanded: return CGSize(width: 360, height: notchHeight + (nowPlaying == nil ? 72 : 126))
+        case .expanded:
+            let musicHeight: CGFloat = showMusic ? (nowPlaying == nil ? 72 : 126) : 30
+            return CGSize(width: 360, height: notchHeight + musicHeight + (shelf.isEmpty ? 0 : 66))
         case .search:
             let rows = CGFloat(min(results.count, 6))
             return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
-        case .drop: return CGSize(width: 340, height: notchHeight + 76)
+        case .drop: return CGSize(width: 400, height: notchHeight + 82)
         }
     }
 }
@@ -178,6 +195,10 @@ struct IslandActions {
     var queryChanged: (String) -> Void
     var moveSelection: (Int) -> Void
     var openSelected: () -> Void
+    var removeFromShelf: (URL) -> Void
+    var clearShelf: () -> Void
+    var airDropShelf: () -> Void
+    var startShelfDrag: () -> Void
 }
 
 // MARK: - Views
@@ -315,6 +336,7 @@ struct IslandView: View {
             .padding(.horizontal, 2)
 
             if m.showMusic { music } else { Spacer().frame(height: 4) }
+            if !m.shelf.isEmpty { shelfRow }
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
@@ -435,30 +457,84 @@ struct IslandView: View {
 
     // MARK: AirDrop drop target
 
+    /// Drop target split in two: left half parks files on the shelf, right half AirDrops them.
     var drop: some View {
         VStack(spacing: 0) {
             Spacer().frame(height: m.notchHeight)
-            HStack(spacing: 12) {
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.system(size: 26)).foregroundColor(m.dropTargeted ? .blue : .gray)
-                    .scaleEffect(m.dropTargeted ? 1.15 : 1)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("AirDrop").font(.system(size: 14, weight: .semibold))
-                    Text(m.dropTargeted ? "Release to share" : "Drop files here")
-                        .font(.system(size: 12)).foregroundColor(.gray)
-                }
-                Spacer()
+            HStack(spacing: 10) {
+                dropHalf(.shelf, symbol: "tray.and.arrow.down.fill", title: "Shelf",
+                         hint: "Keep here", tint: .orange)
+                dropHalf(.airdrop, symbol: "dot.radiowaves.left.and.right", title: "AirDrop",
+                         hint: "Send", tint: .blue)
             }
-            .padding(.horizontal, 22)
+            .padding(.horizontal, 12).padding(.bottom, 12)
             .frame(maxHeight: .infinity)
-            .overlay(
-                RoundedRectangle(cornerRadius: 18)
-                    .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
-                    .foregroundColor(m.dropTargeted ? .blue : .white.opacity(0.25))
-                    .padding(.horizontal, 12).padding(.bottom, 10))
+        }
+    }
+
+    func dropHalf(_ zone: DropZone, symbol: String, title: String, hint: String, tint: Color) -> some View {
+        let on = m.dropZone == zone
+        return HStack(spacing: 10) {
+            Image(systemName: symbol).font(.system(size: 22)).foregroundColor(on ? tint : .gray)
+                .scaleEffect(on ? 1.15 : 1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(on ? "Release to drop" : hint).font(.system(size: 11)).foregroundColor(.gray)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 16).fill(on ? tint.opacity(0.18) : Color.white.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 16)
+            .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+            .foregroundColor(on ? tint : .white.opacity(0.22)))
+        .animation(springy, value: on)
+    }
+
+    // MARK: Shelf (in the open island)
+
+    var shelfRow: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Image(systemName: "tray.full.fill").font(.system(size: 11)).foregroundColor(.orange)
+                Text("Shelf · \(m.shelf.count)").font(.system(size: 11, weight: .semibold)).foregroundColor(.gray)
+                Spacer()
+                IconButton(symbol: "dot.radiowaves.left.and.right", size: 11) { actions.airDropShelf() }
+                    .foregroundColor(.gray).help("AirDrop all")
+                IconButton(symbol: "xmark.circle", size: 11) { actions.clearShelf() }
+                    .foregroundColor(.gray).help("Clear shelf")
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(m.shelf, id: \.self) { url in shelfItem(url) }
+                }
+            }
+        }
+    }
+
+    /// One parked file: drag it anywhere to use it, or remove it with ×.
+    func shelfItem(_ url: URL) -> some View {
+        VStack(spacing: 2) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 28, height: 28)
+            Text(url.lastPathComponent).font(.system(size: 9)).foregroundColor(.white.opacity(0.85))
+                .lineLimit(1).truncationMode(.middle).frame(width: 52)
+        }
+        .frame(width: 52)
+        .overlay(alignment: .topTrailing) {
+            Button { actions.removeFromShelf(url) } label: {
+                Image(systemName: "xmark.circle.fill").font(.system(size: 10)).foregroundColor(.gray)
+            }
+            .buttonStyle(PressFade()).offset(x: 2, y: -2)
+        }
+        .help(url.path)
+        .onDrag {
+            actions.startShelfDrag()
+            return NSItemProvider(contentsOf: url) ?? NSItemProvider()
         }
     }
 }
+
 
 struct IconButton: View {
     let symbol: String
@@ -1356,8 +1432,8 @@ final class IslandPanel: NSPanel {
 
 final class IslandHostingView<V: View>: NSHostingView<V> {
     var onRightClick: ((NSEvent) -> Void)?
-    var onDropTargeted: ((Bool) -> Void)?
-    var onDropFiles: (([URL]) -> Void)?
+    var onDropHover: ((NSPoint?) -> Void)?           // window point, nil when the drag leaves
+    var onDropFiles: (([URL], NSPoint) -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
@@ -1366,18 +1442,26 @@ final class IslandHostingView<V: View>: NSHostingView<V> {
         info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
                                             options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
     }
+    /// Drags that start in this window (a file pulled out of the shelf) aren't drops.
+    private func accepts(_ info: NSDraggingInfo) -> Bool {
+        info.draggingSource == nil && !fileURLs(info).isEmpty
+    }
     override func draggingEntered(_ info: NSDraggingInfo) -> NSDragOperation {
-        guard !fileURLs(info).isEmpty else { return [] }
-        onDropTargeted?(true)
+        guard accepts(info) else { return [] }
+        onDropHover?(info.draggingLocation)
         return .copy
     }
-    override func draggingUpdated(_ info: NSDraggingInfo) -> NSDragOperation { fileURLs(info).isEmpty ? [] : .copy }
-    override func draggingExited(_ info: NSDraggingInfo?) { onDropTargeted?(false) }
+    override func draggingUpdated(_ info: NSDraggingInfo) -> NSDragOperation {
+        guard accepts(info) else { return [] }
+        onDropHover?(info.draggingLocation)
+        return .copy
+    }
+    override func draggingExited(_ info: NSDraggingInfo?) { onDropHover?(nil) }
     override func performDragOperation(_ info: NSDraggingInfo) -> Bool {
+        guard accepts(info) else { return false }
         let urls = fileURLs(info)
-        onDropTargeted?(false)
-        guard !urls.isEmpty else { return false }
-        onDropFiles?(urls)
+        onDropHover?(nil)
+        onDropFiles?(urls, info.draggingLocation)
         return true
     }
 }
@@ -1430,7 +1514,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             open: { [weak self] r in self?.open(r) },
             queryChanged: { [weak self] q in self?.runSearch(q) },
             moveSelection: { [weak self] d in self?.moveSelection(d) },
-            openSelected: { [weak self] in self?.openSelected() })
+            openSelected: { [weak self] in self?.openSelected() },
+            removeFromShelf: { [weak self] url in self?.removeFromShelf(url) },
+            clearShelf: { [weak self] in self?.setShelf([]) },
+            airDropShelf: { [weak self] in if let s = self?.model.shelf { self?.airDrop(s) } },
+            startShelfDrag: { [weak self] in self?.model.draggingFromShelf = true })
 
         panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -1447,8 +1535,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         host = IslandHostingView(rootView: IslandView(m: model, actions: actions))
         host.onRightClick = { [weak self] e in self?.showSettings(e) }
-        host.onDropTargeted = { [weak self] on in self?.model.dropTargeted = on }
-        host.onDropFiles = { [weak self] urls in self?.airDrop(urls) }
+        host.onDropHover = { [weak self] p in self?.model.dropZone = p.flatMap { self?.zone(at: $0) } }
+        host.onDropFiles = { [weak self] urls, p in self?.dropped(urls, in: self?.zone(at: p) ?? .shelf) }
         host.registerForDraggedTypes([.fileURL])
         panel.contentView = host
 
@@ -1534,7 +1622,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let dragPB = NSPasteboard(name: .drag)
         if down && !mouseWasDown { dragCountAtPress = dragPB.changeCount }
         mouseWasDown = down
-        let fileDrag = down && dragPB.changeCount != dragCountAtPress &&
+        if !down && model.draggingFromShelf { model.draggingFromShelf = false }   // drag-out finished
+        let fileDrag = down && !model.draggingFromShelf && dragPB.changeCount != dragCountAtPress &&
             (dragPB.types?.contains(.fileURL) ?? false)
         let nearNotch = NSRect(x: notchCenterX - 260, y: s.frame.maxY - 160, width: 520, height: 160).contains(p)
         if fileDrag && nearNotch && !model.searching {
@@ -1544,7 +1633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Short delay so a drop that lands on the island is handled before the target closes.
             DispatchQueue.main.asyncAfter(deadline: .now() + (down ? 0 : 0.25)) {
                 self.model.dropping = false
-                self.model.dropTargeted = false
+                self.model.dropZone = nil
             }
         }
 
@@ -1555,7 +1644,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .expanded:
             if inside { leftSince = nil }
             else if leftSince == nil { leftSince = Date() }
-            else if !outputMenuOpen, Date().timeIntervalSince(leftSince!) > 0.5 { model.expanded = false; leftSince = nil }
+            else if !outputMenuOpen, !model.draggingFromShelf, Date().timeIntervalSince(leftSince!) > 0.5 {
+                model.expanded = false; leftSince = nil
+            }
         case .idle, .compact:
             // React only after the pointer has rested here a moment; leaving reacts at once.
             if inside {
@@ -1685,6 +1776,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Siri.app"),
                                            configuration: .init())
     }
+
+    /// Which half of the drop target a window point is over (left = Shelf, right = AirDrop).
+    private func zone(at windowPoint: NSPoint) -> DropZone {
+        panel.frame.minX + windowPoint.x < notchCenterX ? .shelf : .airdrop
+    }
+
+    private func dropped(_ urls: [URL], in zone: DropZone) {
+        model.dropping = false
+        model.dropZone = nil
+        switch zone {
+        case .airdrop: airDrop(urls)
+        case .shelf:
+            let new = urls.filter { !model.shelf.contains($0) }
+            setShelf(model.shelf + new)
+            show(Notice(symbol: "tray.and.arrow.down.fill", tint: .orange, title: "Shelf", subtitle: "",
+                        trailing: "\(model.shelf.count) item\(model.shelf.count == 1 ? "" : "s")",
+                        trailingTint: .orange), for: 2)
+        }
+    }
+
+    private func setShelf(_ urls: [URL]) {
+        model.shelf = urls
+        Shelf.save(urls)
+    }
+
+    private func removeFromShelf(_ url: URL) { setShelf(model.shelf.filter { $0 != url }) }
 
     private func airDrop(_ urls: [URL]) {
         model.dropping = false
@@ -1952,8 +2069,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "collapse": model.expanded = false
         case "search": openSearch()
         case "drop": model.dropping = true
-        case "droptarget": model.dropping = true; model.dropTargeted = true
-        case "nodrop": model.dropping = false; model.dropTargeted = false
+        case "droptarget", "dropshelf": model.dropping = true; model.dropZone = .shelf
+        case "dropairdrop": model.dropping = true; model.dropZone = .airdrop
+        case "nodrop": model.dropping = false; model.dropZone = nil
+        case "shelfclear": setShelf([])
         case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                                      trailing: "\(b.percent)%", trailingTint: .green), for: 3)
         case "unplug": show(Notice(symbol: "battery.75percent", tint: .white, title: "On Battery", subtitle: "",
@@ -1972,10 +2091,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
-        case "reset": model.expanded = false; model.dropping = false
+        case "reset": model.expanded = false; model.dropping = false; model.dropZone = nil
             closeSearch(restoreFocus: false)
         default:
             if what.hasPrefix("query:") { runSearch(String(what.dropFirst(6))) }
+            if what.hasPrefix("shelfadd:") { dropped([URL(fileURLWithPath: String(what.dropFirst(9)))], in: .shelf) }
         }
     }
 }
