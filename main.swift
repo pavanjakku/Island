@@ -1390,7 +1390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hoverSince: Date?
     /// How long the pointer must rest on the island before it reacts (so passing over it doesn't
     /// wake it). Change with: defaults write local.island.notch hoverDelay -float 1.2
-    private var hoverDelay: TimeInterval { UserDefaults.standard.object(forKey: "hoverDelay") as? Double ?? 0.8 }
+    private var hoverDelay: TimeInterval { UserDefaults.standard.object(forKey: "hoverDelay") as? Double ?? 1.0 }
     private var powerSource: CFRunLoopSource?
     private var hotKey: EventHotKeyRef?
     private var previousApp: NSRunningApplication?
