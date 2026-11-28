@@ -236,10 +236,10 @@ struct IslandView: View {
     /// Hover peek: artwork + scrolling title left of the camera, artist + waveform right of it.
     func songPeek(_ p: NowPlaying) -> some View {
         HStack(spacing: 0) {
-            HStack(spacing: 7) {
+            HStack(spacing: 4) {
                 artworkView(size: 20, corner: 5)
                 Marquee(text: p.title, font: .systemFont(ofSize: 12, weight: .semibold), color: .white,
-                        width: m.hoverWing - 10 - 20 - 7)
+                        width: m.hoverWing - 10 - 20 - 4)
             }
             .frame(width: m.hoverWing - 10, alignment: .leading)
             .padding(.leading, 10)
@@ -591,6 +591,7 @@ struct Marquee: NSViewRepresentable {
     private var height: CGFloat { ceil(font.ascender - font.descender) + 2 }
     private let gap: CGFloat = 28          // space between the end of the title and its next copy
     private let speed: CGFloat = 30        // points per second
+    private let fadeWidth: CGFloat = 10    // soft edge; scrolling text starts just inside it
 
     func makeNSView(context: Context) -> NSView {
         let v = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
@@ -630,7 +631,7 @@ struct Marquee: NSViewRepresentable {
         first.frame = CGRect(x: 0, y: y, width: textWidth, height: size.height + 2)
         copy.frame = CGRect(x: textWidth + gap, y: y, width: textWidth, height: size.height + 2)
         copy.isHidden = !scrolls
-        let startX: CGFloat = scrolls ? 0 : (alignRight ? width - textWidth : 0)
+        let startX: CGFloat = scrolls ? fadeWidth : (alignRight ? width - textWidth : 0)
         strip.frame = CGRect(x: startX, y: 0, width: textWidth * 2 + gap, height: height)
         CATransaction.commit()
 
@@ -641,7 +642,7 @@ struct Marquee: NSViewRepresentable {
         fade.frame = CGRect(x: 0, y: 0, width: width, height: height)
         fade.startPoint = CGPoint(x: 0, y: 0.5)
         fade.endPoint = CGPoint(x: 1, y: 0.5)
-        let edge = Double(min(10 / width, 0.2))
+        let edge = Double(min(fadeWidth / width, 0.2))
         fade.colors = [NSColor.clear.cgColor, NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
         fade.locations = [0, NSNumber(value: edge), NSNumber(value: 1 - edge), 1]
         v.layer?.mask = fade
