@@ -558,19 +558,35 @@ struct ProgressBar: View {
     }
 }
 
-/// Little equalizer bars while music plays.
-struct MusicBars: View {
-    var body: some View {
-        TimelineView(.animation) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 2) {
-                ForEach(0..<4, id: \.self) { i in
-                    Capsule().fill(Color.green)
-                        .frame(width: 3, height: 5 + 9 * abs(sin(t * (3.1 + Double(i) * 0.9) + Double(i))))
-                }
-            }
-            .frame(height: 16)
+/// Equalizer while music plays, built from Core Animation layers. The animation runs in macOS's
+/// compositor, so the app does no work per frame (SwiftUI-drawn bars cost ~10% CPU).
+struct MusicBars: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 18, height: 16))
+        v.wantsLayer = true
+        for i in 0..<4 {
+            let bar = CALayer()
+            bar.backgroundColor = NSColor.systemGreen.cgColor
+            bar.cornerRadius = 1.5
+            bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            bar.frame = CGRect(x: CGFloat(i) * 5, y: 0, width: 3, height: 16)
+            let a = CABasicAnimation(keyPath: "transform.scale.y")
+            a.fromValue = 0.25
+            a.toValue = 1.0
+            a.duration = [0.42, 0.33, 0.51, 0.38][i]
+            a.autoreverses = true
+            a.repeatCount = .infinity
+            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            a.timeOffset = Double(i) * 0.13
+            a.isRemovedOnCompletion = false
+            bar.add(a, forKey: "bounce")
+            v.layer?.addSublayer(bar)
         }
+        return v
+    }
+    func updateNSView(_ v: NSView, context: Context) {}
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        CGSize(width: 18, height: 16)
     }
 }
 
@@ -1010,6 +1026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startBatteryWatch()
         startHeadphoneWatch()
         startCalendar()
+        startMusicWatch()
         registerHotKey()
 
         // Hide while the screen saver runs or the Mac is locked (the island sits above those layers).
@@ -1225,14 +1242,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Every second
 
+    private var ticks = 0
+
     @objc private func everySecond() {
-        model.now = Date()
-        if let end = model.timerEnd, end <= model.now {
+        ticks += 1
+        let now = Date()
+        // Redraw the clock only when something visible counts down (keeps CPU near zero otherwise).
+        let eventSoon = model.nextEvent.map { $0.start.timeIntervalSince(now) < 11 * 60 } ?? false
+        if model.timerEnd != nil || model.expanded || eventSoon || ticks % 30 == 0 { model.now = now }
+
+        if let end = model.timerEnd, end <= now {
+            model.now = now
             model.timerEnd = nil
             NSSound(named: "Glass")?.play()
             show(Notice(symbol: "timer", tint: .orange, title: "Timer Done",
                         subtitle: "\(Int(model.timerTotal / 60)) min", trailing: "0:00", trailingTint: .orange),
                  for: 8)
+        }
+        // Music normally updates from Spotify/Music's own announcements; poll only as a backup,
+        // or every 2 s while the island is open so the progress bar stays exact.
+        if (model.expanded && ticks % 2 == 0) || ticks % 30 == 0 { refreshMusic() }
+    }
+
+    /// Spotify and Apple Music announce play/pause/track changes; refresh only then.
+    private func startMusicWatch() {
+        let dnc = DistributedNotificationCenter.default()
+        for name in ["com.spotify.client.PlaybackStateChanged", "com.apple.Music.playerInfo"] {
+            dnc.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                self?.refreshMusic()
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            let id = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            if id == "com.spotify.client" || id == "com.apple.Music" { self?.refreshMusic() }
         }
         refreshMusic()
     }
@@ -1253,6 +1296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startTimer(minutes: Int) {
+        model.now = Date()
         model.timerTotal = Double(minutes * 60)
         model.timerEnd = Date().addingTimeInterval(model.timerTotal)
         model.now = Date()
@@ -1351,6 +1395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func refreshEvents() {
         guard calendarAllowed, model.showCalendar else { model.nextEvent = nil; return }
         let now = Date()
+        model.now = now
         let endOfDay = Calendar.current.startOfDay(for: now).addingTimeInterval(86_400)
         let pred = events.predicateForEvents(withStart: now.addingTimeInterval(-5 * 60), end: endOfDay, calendars: nil)
         let next = events.events(matching: pred)
