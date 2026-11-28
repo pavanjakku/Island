@@ -90,6 +90,7 @@ final class IslandModel: ObservableObject {
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
 
     let wing: CGFloat = 54     // narrow enough to clear the menu bar items beside the notch
+    let noticeWing: CGFloat = 100   // alerts (charging, AirPods…) widen the closed island briefly
 
     /// Live activities shown beside the notch (currently just music).
     var activities: [Activity] {
@@ -113,7 +114,7 @@ final class IslandModel: ObservableObject {
         switch state {
         case .idle: return CGSize(width: notchWidth + lift.0, height: notchHeight + lift.1)
         case .compact: return CGSize(width: notchWidth + wing * 2 + lift.0, height: notchHeight + lift.1)
-        case .notice: return CGSize(width: max(notchWidth + 190, 380), height: notchHeight + 58)
+        case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded: return CGSize(width: 360, height: notchHeight + (nowPlaying == nil ? 72 : 126))
         case .search:
             let rows = CGFloat(min(results.count, 6))
@@ -171,7 +172,7 @@ struct IslandView: View {
     var body: some View {
         let state = m.state
         let size = m.size(for: state)
-        let radius: CGFloat = state == .idle ? 10 : (state == .compact ? 14 : 30)
+        let radius: CGFloat = state == .idle ? 10 : ([.compact, .notice].contains(state) ? 14 : 30)
 
         ZStack(alignment: .top) {
             ZStack(alignment: .top) {
@@ -235,24 +236,24 @@ struct IslandView: View {
 
     // MARK: Notice
 
+    /// Alerts live in the closed island, iPhone-style: icon + label left of the camera,
+    /// value (battery %) right of it. The island just widens for a few seconds.
     func noticeView(_ n: Notice) -> some View {
-        VStack(spacing: 0) {
-            Spacer().frame(height: m.notchHeight)
-            HStack(spacing: 12) {
-                Image(systemName: n.symbol).font(.system(size: 26)).foregroundColor(n.tint).frame(width: 34)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(n.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                    if !n.subtitle.isEmpty {
-                        Text(n.subtitle).font(.system(size: 12)).foregroundColor(.gray).lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 8)
-                Text(n.trailing).font(.system(size: 17, weight: .semibold).monospacedDigit())
-                    .foregroundColor(n.trailingTint)
+        HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: n.symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(n.tint)
+                Text(n.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
-            .padding(.horizontal, 22)
-            .frame(maxHeight: .infinity)
+            .frame(width: m.noticeWing - 12, alignment: .leading)
+            .padding(.leading, 12)
+            Spacer(minLength: m.notchWidth)
+            Text(n.trailing).font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundColor(n.trailingTint).lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: m.noticeWing - 12, alignment: .trailing)
+                .padding(.trailing, 12)
         }
+        .frame(height: m.notchHeight)
     }
 
     // MARK: Expanded
@@ -1515,7 +1516,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(String(r.name.dropFirst(2)), forType: .string)
             closeSearch()
-            show(Notice(symbol: "doc.on.doc", tint: .orange, title: "Copied", subtitle: String(r.name.dropFirst(2))), for: 2)
+            show(Notice(symbol: "doc.on.doc", tint: .orange, title: "Copied", subtitle: "",
+                        trailing: String(r.name.dropFirst(2)), trailingTint: .orange), for: 2)
         case .app:
             closeSearch(restoreFocus: false)
             if let url = r.url { NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
@@ -1537,8 +1539,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func airDrop(_ urls: [URL]) {
         model.dropping = false
         guard let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: urls) else {
-            show(Notice(symbol: "exclamationmark.triangle.fill", tint: .yellow, title: "AirDrop unavailable",
-                        subtitle: "Turn on Wi-Fi and Bluetooth"), for: 3)
+            show(Notice(symbol: "exclamationmark.triangle.fill", tint: .yellow, title: "AirDrop off",
+                        subtitle: "", trailing: "Wi-Fi/BT", trailingTint: .yellow), for: 3)
             return
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -1718,9 +1720,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         trailing: "\(b.percent)%"), for: 3)
         } else if !b.onAC, [20, 10, 5].contains(where: { old.percent > $0 && b.percent <= $0 }) {
             show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
-                        subtitle: "\(b.percent)% remaining", trailing: "\(b.percent)%", trailingTint: .red), for: 6)
+                        subtitle: "", trailing: "\(b.percent)%", trailingTint: .red), for: 6)
         } else if b.onAC, b.percent >= 100, old.percent < 100 {
-            show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Fully Charged", subtitle: "",
+            show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Charged", subtitle: "",
                         trailing: "100%", trailingTint: .green), for: 3)
         }
     }
@@ -1743,13 +1745,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let dev = defaultOutputDevice(), dev.name != lastOutput else { return }
         lastOutput = dev.name
         guard dev.bluetooth else { return }
-        var n = Notice(symbol: headphoneSymbol(dev.name), tint: .white, title: dev.name, subtitle: "Connected")
+        var n = Notice(symbol: headphoneSymbol(dev.name), tint: .white, title: "Connected", subtitle: dev.name)
         show(n, for: 4)
         DispatchQueue.global(qos: .userInitiated).async {
             guard let battery = bluetoothBattery(named: dev.name) else { return }
             DispatchQueue.main.async {
                 guard self.model.notice?.id == n.id else { return }
-                n.trailing = battery.text
+                n.trailing = "\(battery.lowest)%"
                 n.trailingTint = battery.lowest <= 20 ? .red : .green
                 self.model.notice = n
             }
@@ -1807,11 +1809,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "unplug": show(Notice(symbol: "battery.75percent", tint: .white, title: "On Battery", subtitle: "",
                                    trailing: "\(b.percent)%"), for: 3)
         case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
-                                subtitle: "20% remaining", trailing: "20%", trailingTint: .red), for: 6)
-        case "full": show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Fully Charged",
+                                subtitle: "", trailing: "20%", trailingTint: .red), for: 6)
+        case "full": show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Charged",
                                  subtitle: "", trailing: "100%", trailingTint: .green), for: 3)
-        case "headphones": show(Notice(symbol: "airpodspro", tint: .white, title: "Pavan's AirPods Pro",
-                                       subtitle: "Connected", trailing: "L 84%  R 80%", trailingTint: .green), for: 4)
+        case "headphones": show(Notice(symbol: "airpodspro", tint: .white, title: "Connected",
+                                       subtitle: "Pavan's AirPods Pro", trailing: "80%", trailingTint: .green), for: 4)
         case "close": closeSearch(restoreFocus: false)
         case "stall":   // simulate a stuck listener: point it at a running but silent process
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
