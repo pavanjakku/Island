@@ -7,7 +7,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | State | When | What you see |
 |---|---|---|
 | **Idle** | nothing going on | just the black notch; it lifts slightly when the pointer rests on it for 1 s |
-| **Compact** | music playing | wings beside the notch: artwork + iPhone-style waveform that moves with the music (bass in the middle bars), tinted with the album colour. Rest the pointer on it (1 s, so passing over it does nothing; change with `defaults write local.island.notch hoverDelay -float 1.2`) to peek: the island widens to show the song title (left) and artist (right); long titles and every artist name scroll right-to-left in a continuous loop |
+| **Compact** | music playing | wings beside the notch: artwork + a live waveform styled like Apple's own Now Playing bars (5 thin light-grey bars, bass on the left, treble on the right) that moves with the music. Rest the pointer on it (1 s, so passing over it does nothing; change with `defaults write local.island.notch hoverDelay -float 1.2`) to peek: the island widens to show the song title (left) and artist (right); long titles and every artist name scroll right-to-left in a continuous loop |
 | **Download** | a file downloading in Brave/Chrome/Safari/Firefox (in ~/Downloads) | closed island: blue progress ring + %; open island: a row with name and progress bar; "Downloaded ✓" when done |
 | **Your activity** | `island show "Title" 45` from Terminal or a Shortcut | closed island: ring + %; open island: a row with progress; `island done "…"` shows ✓ and removes it |
 | **Notice** | charger in/out · fully charged · low battery 20/10/5% · Low Power Mode on/off · Bluetooth headphones connected (with battery) · music paused because headphones disconnected | shown in the closed island for a few seconds, iPhone-style: icon + label left of the camera, % right of it |
@@ -42,7 +42,7 @@ Activities not updated for 10 minutes disappear on their own. Priority beside th
 ## Permissions (asked once)
 
 - **Automation → Spotify / Music**: to read the song and use the buttons
-- **System Audio Recording Only**: so the bars follow the music. Island taps only Spotify/Music's audio (Core Audio process tap, timed from the built-in speakers, nothing played), measures 6 frequency bands ~45×/s and throws the sound away — nothing is recorded or saved. No screen capture. Without it, or with **Live Music Bars** off, the bars loop an idle animation. (macOS shows its purple recording dot while music plays.)
+- **System Audio Recording Only**: so the bars follow the music. Island taps only Spotify/Music's audio (Core Audio process tap, timed from the built-in speakers, nothing played), measures 5 frequency bands ~45×/s and throws the sound away — nothing is recorded or saved. No screen capture. Without it, or with **Live Music Bars** off, the bars loop an idle animation. (macOS shows its purple recording dot while music plays.)
 - **Downloads folder**: to show download progress
 
 Thanks to the fixed signing certificate, permissions survive rebuilds. If a permission ever gets stuck (e.g. after moving the app), run `tccutil reset AudioCapture local.island.notch` and allow again when a song plays.

@@ -593,30 +593,32 @@ struct ProgressBar: View {
 struct MusicBars: NSViewRepresentable {
     var color: NSColor
 
-    static let count = 6
-    private static let barWidth: CGFloat = 2.0
-    private static let gap: CGFloat = 1.8
-    private static let height: CGFloat = 11
+    // Same proportions as Apple's own Now Playing bars (measured): 5 bars, 1.5 pt wide,
+    // 1.5 pt apart, up to 12 pt tall, single light-grey colour, bass on the left.
+    static let count = 5
+    private static let barWidth: CGFloat = 1.5
+    private static let gap: CGFloat = 1.5
+    private static let height: CGFloat = 12
+    static let appleGrey = NSColor(white: 0.86, alpha: 1)
     private static var width: CGFloat { CGFloat(count) * barWidth + CGFloat(count - 1) * gap }
 
     // Each bar gets its own looping sequence of heights (fractions of full height), so the
     // waveform never looks like it repeats in step. Middle bars move more, like on iPhone.
     static let patterns: [[Double]] = [
-        [0.30, 0.55, 0.35, 0.70, 0.40, 0.30],
+        [0.70, 1.00, 0.75, 0.95, 0.80, 0.70],
         [0.45, 0.85, 0.50, 0.95, 0.60, 0.45],
-        [0.60, 1.00, 0.70, 0.80, 1.00, 0.60],
-        [0.55, 0.75, 1.00, 0.65, 0.90, 0.55],
-        [0.40, 0.90, 0.55, 0.80, 0.50, 0.40],
-        [0.30, 0.45, 0.65, 0.35, 0.55, 0.30],
+        [0.60, 0.40, 0.70, 0.55, 0.85, 0.60],
+        [0.55, 0.75, 0.45, 0.65, 0.50, 0.55],
+        [0.35, 0.55, 0.40, 0.60, 0.30, 0.35],
     ]
-    static let durations: [Double] = [1.9, 1.6, 1.4, 1.5, 1.7, 2.0]
+    static let durations: [Double] = [1.7, 1.5, 1.4, 1.6, 1.9]
 
     func makeNSView(context: Context) -> NSView {
         let v = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: Self.height))
         v.wantsLayer = true
         for i in 0..<Self.count {
             let bar = CALayer()
-            bar.backgroundColor = color.cgColor
+            bar.backgroundColor = Self.appleGrey.cgColor
             bar.cornerRadius = Self.barWidth / 2
             bar.frame = CGRect(x: CGFloat(i) * (Self.barWidth + Self.gap), y: 0,
                                width: Self.barWidth, height: Self.height)
@@ -644,7 +646,7 @@ struct MusicBars: NSViewRepresentable {
     func updateNSView(_ v: NSView, context: Context) {
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.4)          // fade to the new song's colour
-        v.layer?.sublayers?.forEach { $0.backgroundColor = color.cgColor }
+        v.layer?.sublayers?.forEach { $0.backgroundColor = Self.appleGrey.cgColor }
         CATransaction.commit()
     }
 
@@ -794,7 +796,7 @@ final class WaveformDriver {
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
         for bars in sets {
             for (i, bar) in bars.enumerated() where i < levels.count {
-                let scale = CGFloat(0.12 + 0.88 * min(max(levels[i], 0), 1))
+                let scale = CGFloat(0.2 + 0.72 * min(max(levels[i], 0), 1))    // like Apple: ~20–92% of full height
                 bar.transform = CATransform3DMakeScale(1, scale, 1)
             }
         }
@@ -825,9 +827,9 @@ final class AudioLevelTap {
     }()
     private var samples: [Float] = []
     private var sampleRate: Double = 48_000
-    private var ceilingDB = [Float](repeating: -40, count: 6)   // recent loudest, per band
-    private var averageDB = [Float](repeating: -60, count: 6)   // slower running average (for beats)
-    private var smoothed = [Float](repeating: 0, count: 6)
+    private var ceilingDB = [Float](repeating: -40, count: 5)   // recent loudest, per band
+    private var averageDB = [Float](repeating: -60, count: 5)   // slower running average (for beats)
+    private var smoothed = [Float](repeating: 0, count: 5)
     private var lastSent = Date.distantPast
 
     /// Note: while this tap runs, macOS treats Bluetooth headphones as busy, so AirPods don't
@@ -916,8 +918,8 @@ final class AudioLevelTap {
         bundleID = nil
         queue.async {
             self.samples.removeAll()
-            self.smoothed = [Float](repeating: 0, count: 6)
-            self.averageDB = [Float](repeating: -60, count: 6)
+            self.smoothed = [Float](repeating: 0, count: 5)
+            self.averageDB = [Float](repeating: -60, count: 5)
         }
     }
 
@@ -979,10 +981,10 @@ final class AudioLevelTap {
         let silent = rms < 0.003
 
         // Six bands, low → high, spaced like hearing (bass, low-mid, mid, upper-mid, presence, air).
-        let edges: [Double] = [40, 120, 300, 800, 2_000, 5_000, 12_000]
+        let edges: [Double] = [40, 160, 500, 1_500, 4_500, 12_000]   // 5 bands: bass → treble
         let binHz = sampleRate / Double(n)
-        var levels = [Float](repeating: 0, count: 6)
-        for b in 0..<6 {
+        var levels = [Float](repeating: 0, count: 5)
+        for b in 0..<5 {
             let lo = max(1, Int(edges[b] / binHz)), hi = min(n / 2 - 1, max(lo + 1, Int(edges[b + 1] / binHz)))
             var sum: Float = 0
             vDSP_sve(Array(mags[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
@@ -996,10 +998,10 @@ final class AudioLevelTap {
                 averageDB[b] += (db - averageDB[b]) * 0.05           // ~0.2 s average
                 level = (db - (ceilingDB[b] - 28)) / 28
                 level = min(max(level, 0), 1)
-                level = pow(level, 1.7)                             // quiet parts low, hits high
+                level = pow(level, 2.0)                             // quiet parts low, hits high
                 // Beat kick: a sudden jump above the running average pushes the bar up extra.
                 let jump = db - averageDB[b]
-                if jump > 3 { level = min(1, level + (jump - 3) / 12) }
+                if jump > 5 { level = min(1, level + (jump - 5) / 20) }   // gentler, like Apple's
             }
             // Snappy rise, quick but visible fall.
             smoothed[b] = level > smoothed[b] ? smoothed[b] + (level - smoothed[b]) * 0.75
@@ -1010,8 +1012,8 @@ final class AudioLevelTap {
         let now = Date()
         guard now.timeIntervalSince(lastSent) >= 1.0 / 45 else { return }   // UI at ~45 fps
         lastSent = now
-        // iPhone-like layout: loudest bands in the middle bars.
-        let order = [4, 2, 0, 1, 3, 5]
+        // Bar order on screen.
+        let order = [0, 1, 2, 3, 4]           // like Apple's: bass on the left, treble on the right
         let display = order.map { levels[$0] }
         DispatchQueue.main.async { self.onLevels?(display) }
     }
