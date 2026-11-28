@@ -78,7 +78,9 @@ final class IslandModel: ObservableObject {
     @Published var now = Date()
 
     @Published var expanded = false
-    @Published var lifted = false          // pointer resting on the island
+    @Published var lifted = false {        // pointer resting on the island
+        didSet { if lifted != oldValue { debugHoverLog(lifted ? "lift" : "drop") } }
+    }
     @Published var searching = false
     @Published var query = ""
     @Published var results: [SearchResult] = []
@@ -131,6 +133,15 @@ final class IslandModel: ObservableObject {
 }
 
 // MARK: - Helpers
+
+/// Hover timing log for testing; only when `defaults write local.island.notch debugHover -bool true`.
+func debugHoverLog(_ event: String) {
+    guard UserDefaults.standard.bool(forKey: "debugHover") else { return }
+    let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/hover.log")
+    let line = String(format: "%.2f %@\n", Date().timeIntervalSince1970, event)
+    if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
+    else { try? line.write(to: url, atomically: true, encoding: .utf8) }
+}
 
 private let springy = Animation.spring(response: 0.42, dampingFraction: 0.78)
 
@@ -1376,6 +1387,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastBattery: BatteryInfo?
     private var lastOutput: String?
     private var leftSince: Date?
+    private var hoverSince: Date?
+    /// How long the pointer must rest on the island before it reacts (so passing over it doesn't
+    /// wake it). Change with: defaults write local.island.notch hoverDelay -float 1.2
+    private var hoverDelay: TimeInterval { UserDefaults.standard.object(forKey: "hoverDelay") as? Double ?? 0.8 }
     private var powerSource: CFRunLoopSource?
     private var hotKey: EventHotKeyRef?
     private var previousApp: NSRunningApplication?
@@ -1526,8 +1541,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else if leftSince == nil { leftSince = Date() }
             else if !outputMenuOpen, Date().timeIntervalSince(leftSince!) > 0.5 { model.expanded = false; leftSince = nil }
         case .idle, .compact:
-            if model.lifted != inside { model.lifted = inside }
+            // React only after the pointer has rested here a moment; leaving reacts at once.
+            if inside {
+                if hoverSince == nil { hoverSince = Date(); debugHoverLog("enter") }
+                if !model.lifted, Date().timeIntervalSince(hoverSince!) >= hoverDelay { model.lifted = true }
+            } else {
+                if hoverSince != nil { debugHoverLog("leave") }
+                hoverSince = nil
+                if model.lifted { model.lifted = false }
+            }
         default:
+            hoverSince = nil
             if model.lifted { model.lifted = false }
         }
     }
