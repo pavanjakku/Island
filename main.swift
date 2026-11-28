@@ -509,7 +509,7 @@ struct IslandView: View {
 }
 
 
-/// Small circular progress ring with a symbol inside (spins gently when progress is unknown).
+/// Small circular progress ring with a symbol inside (a short static arc when progress is unknown).
 struct ProgressRing: View {
     let fraction: Double?
     let symbol: String
@@ -1362,17 +1362,24 @@ final class DownloadWatcher {
         }
     }
 
+    /// When a download last changed (Safari updates the Info.plist inside its bundle).
+    private func lastChange(_ url: URL) -> Date {
+        let target = url.pathExtension == "download" ? url.appendingPathComponent("Info.plist") : url
+        return (try? target.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            ?? .distantPast
+    }
+
     private func update() {
+        // Paused or abandoned downloads (Safari keeps .download files to resume later; a crashed
+        // browser can leave a .crdownload) stop changing — hide anything idle for 30 s.
+        let active = inProgress.values.map { ($0, lastChange($0)) }
+            .filter { Date().timeIntervalSince($0.1) < 30 }
         // Show the download that most recently changed.
-        let items = inProgress.values.map { url -> (URL, Date) in
-            let d = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            return (url, d ?? .distantPast)
-        }
-        guard let (url, _) = items.max(by: { $0.1 < $1.1 }) else { onChange?(nil); return }
+        guard let (url, _) = active.max(by: { $0.1 < $1.1 }) else { onChange?(nil); return }
         var name = finalName(url.lastPathComponent)
         if name.hasPrefix("Unconfirmed ") { name = "Downloading…" }
         let (fraction, bytes) = progress(of: url)
-        onChange?(DownloadInfo(name: name, fraction: fraction, bytes: bytes, count: inProgress.count))
+        onChange?(DownloadInfo(name: name, fraction: fraction, bytes: bytes, count: active.count))
     }
 
     /// Browsers publish progress on the file for Finder's progress bar; read the same value.
@@ -1725,6 +1732,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func expand() {
+        leftSince = nil          // a stale "pointer left at…" from the last open would close it at once
         model.lifted = false
         model.notice = nil
         model.expanded = true
@@ -2153,7 +2161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let b = model.battery ?? BatteryInfo(percent: 80, charging: true, onAC: true)
         switch what {
         case "expand": expand()
-        case "collapse": model.expanded = false
+        case "collapse": model.expanded = false; leftSince = nil
         case "search": openSearch()
         case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                                      trailing: "\(b.percent)%", trailingTint: .green), for: 3)
