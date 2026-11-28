@@ -578,8 +578,9 @@ struct MusicBars: NSViewRepresentable {
     }
 }
 
-/// Single line of text that gently scrolls back and forth when it's too long to fit, with soft
-/// faded edges. Pure Core Animation, so scrolling costs the app no CPU.
+/// Single line of text that, when too long to fit, scrolls continuously from right to left like a
+/// ticker: the title slides out to the left while a copy follows it in from the right, with a short
+/// pause each time the start comes round. Soft faded edges. Pure Core Animation, no app CPU.
 struct Marquee: NSViewRepresentable {
     let text: String
     let font: NSFont
@@ -588,15 +589,21 @@ struct Marquee: NSViewRepresentable {
     var alignRight = false
 
     private var height: CGFloat { ceil(font.ascender - font.descender) + 2 }
+    private let gap: CGFloat = 28          // space between the end of the title and its next copy
+    private let speed: CGFloat = 30        // points per second
 
     func makeNSView(context: Context) -> NSView {
         let v = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         v.wantsLayer = true
         v.layer?.masksToBounds = true
-        let t = CATextLayer()
-        t.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
-        t.truncationMode = .none
-        v.layer?.addSublayer(t)
+        let strip = CALayer()                         // holds the title and its follow-on copy
+        for _ in 0..<2 {
+            let t = CATextLayer()
+            t.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+            t.truncationMode = .none
+            strip.addSublayer(t)
+        }
+        v.layer?.addSublayer(strip)
         configure(v)
         return v
     }
@@ -604,49 +611,54 @@ struct Marquee: NSViewRepresentable {
     func updateNSView(_ v: NSView, context: Context) { configure(v) }
 
     private func configure(_ v: NSView) {
-        guard let t = v.layer?.sublayers?.first as? CATextLayer else { return }
+        guard let strip = v.layer?.sublayers?.first,
+              let first = strip.sublayers?.first as? CATextLayer,
+              let copy = strip.sublayers?.last as? CATextLayer else { return }
         let attributed = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
-        if (t.string as? NSAttributedString)?.isEqual(to: attributed) == true { return }   // unchanged
-        t.removeAllAnimations()
-        t.string = attributed
-        let textWidth = ceil(attributed.size().width)
-        let overflow = textWidth - width
+        if (first.string as? NSAttributedString)?.isEqual(to: attributed) == true { return }   // unchanged
+
+        strip.removeAllAnimations()
+        let size = attributed.size()
+        let textWidth = ceil(size.width)
+        let scrolls = textWidth > width
+        let y = (height - size.height) / 2 - 1
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let x: CGFloat = overflow > 0 ? 0 : (alignRight ? width - textWidth : 0)
-        t.frame = CGRect(x: x, y: (height - attributed.size().height) / 2 - 1,
-                         width: textWidth, height: attributed.size().height + 2)
+        first.string = attributed
+        copy.string = attributed
+        first.frame = CGRect(x: 0, y: y, width: textWidth, height: size.height + 2)
+        copy.frame = CGRect(x: textWidth + gap, y: y, width: textWidth, height: size.height + 2)
+        copy.isHidden = !scrolls
+        let startX: CGFloat = scrolls ? 0 : (alignRight ? width - textWidth : 0)
+        strip.frame = CGRect(x: startX, y: 0, width: textWidth * 2 + gap, height: height)
         CATransaction.commit()
 
-        // Soft fade at the edges only when the text scrolls.
-        if overflow > 0 {
-            let fade = CAGradientLayer()
-            fade.frame = CGRect(x: 0, y: 0, width: width, height: height)
-            fade.startPoint = CGPoint(x: 0, y: 0.5)
-            fade.endPoint = CGPoint(x: 1, y: 0.5)
-            let edge = NSNumber(value: Double(min(10 / width, 0.2)))
-            fade.colors = [NSColor.clear.cgColor, NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
-            fade.locations = [0, edge, NSNumber(value: 1 - edge.doubleValue), 1]
-            v.layer?.mask = fade
+        guard scrolls else { v.layer?.mask = nil; return }
 
-            // Pause, glide to the end, pause, glide back (about 30 pt/s).
-            let travel = Double(overflow) / 30
-            let total = 1.4 + travel + 1.2 + travel
-            let a = CAKeyframeAnimation(keyPath: "transform.translation.x")
-            a.values = [0, 0, -overflow, -overflow, 0]
-            a.keyTimes = [0, NSNumber(value: 1.4 / total), NSNumber(value: (1.4 + travel) / total),
-                          NSNumber(value: (2.6 + travel) / total), 1]
-            a.timingFunctions = [CAMediaTimingFunction(name: .linear),
-                                 CAMediaTimingFunction(name: .easeInEaseOut),
-                                 CAMediaTimingFunction(name: .linear),
-                                 CAMediaTimingFunction(name: .easeInEaseOut)]
-            a.duration = total
-            a.repeatCount = .infinity
-            a.isRemovedOnCompletion = false
-            t.add(a, forKey: "marquee")
-        } else {
-            v.layer?.mask = nil
-        }
+        // Soft fade at both edges while scrolling.
+        let fade = CAGradientLayer()
+        fade.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        fade.startPoint = CGPoint(x: 0, y: 0.5)
+        fade.endPoint = CGPoint(x: 1, y: 0.5)
+        let edge = Double(min(10 / width, 0.2))
+        fade.colors = [NSColor.clear.cgColor, NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
+        fade.locations = [0, NSNumber(value: edge), NSNumber(value: 1 - edge), 1]
+        v.layer?.mask = fade
+
+        // Pause with the title's start visible, then glide one full title-length to the left;
+        // the copy then sits exactly where the title started, so the loop is seamless.
+        let distance = textWidth + gap
+        let pause = 1.4
+        let travel = Double(distance / speed)
+        let a = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        a.values = [0, 0, -distance]
+        a.keyTimes = [0, NSNumber(value: pause / (pause + travel)), 1]
+        a.timingFunctions = [CAMediaTimingFunction(name: .linear), CAMediaTimingFunction(name: .linear)]
+        a.duration = pause + travel
+        a.repeatCount = .infinity
+        a.isRemovedOnCompletion = false
+        strip.add(a, forKey: "marquee")
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
