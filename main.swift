@@ -1582,6 +1582,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var lastBattery: BatteryInfo?
     private var lastOutput: String?
+    private var lastOutputBluetooth = false
+    private var userPickedOutputAt = Date.distantPast
+    /// Pause music when headphones disconnect, like iPhone (right-click setting).
+    private var pauseOnDisconnect: Bool { UserDefaults.standard.object(forKey: "pauseOnDisconnect") as? Bool ?? true }
     private var leftSince: Date?
     private var hoverSince: Date?
     /// How long the pointer must rest on the island before it reacts (so passing over it doesn't
@@ -1965,6 +1969,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func pickOutput(_ item: NSMenuItem) {
+        userPickedOutputAt = Date()          // your own choice: don't auto-pause for it
         setDefaultOutput(AudioObjectID(item.tag))
         updateOutputInfo()
     }
@@ -2092,7 +2097,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Headphones
 
     private func startHeadphoneWatch() {
-        lastOutput = defaultOutputDevice()?.name      // no notice for whatever is already connected
+        let current = defaultOutputDevice()
+        lastOutput = current?.name                   // no notice for whatever is already connected
+        lastOutputBluetooth = current?.bluetooth ?? false
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
                                               mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
@@ -2102,10 +2109,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func outputChanged() {
+        let dev = defaultOutputDevice()
+        // Headphones gone (e.g. AirPods moved to the iPhone) and macOS fell back to the speakers:
+        // pause first, before anything else, so as little sound as possible leaks out loud.
+        if let dev, dev.name != lastOutput, lastOutputBluetooth, !dev.bluetooth,
+           Date().timeIntervalSince(userPickedOutputAt) > 3 {
+            pauseForDisconnect(previous: lastOutput ?? "Headphones")
+        }
         updateOutputInfo()
         if audioTap.isRunning, let b = audioTap.bundleID { audioTap.stop(); audioTap.start(bundleID: b) }
-        guard let dev = defaultOutputDevice(), dev.name != lastOutput else { return }
+        guard let dev, dev.name != lastOutput else { return }
         lastOutput = dev.name
+        lastOutputBluetooth = dev.bluetooth
         guard dev.bluetooth else { return }
         var n = Notice(symbol: headphoneSymbol(dev.name), tint: .white, title: "Connected", subtitle: dev.name)
         show(n, for: 4)
@@ -2120,6 +2135,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Pauses Spotify/Apple Music when headphones disconnect, like iPhone.
+    private func pauseForDisconnect(previous: String) {
+        guard pauseOnDisconnect, let np = model.nowPlaying, np.isPlaying else { return }
+        media.command("pause", app: np.app)
+        show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: previous,
+                    trailing: "Disconnected", trailingTint: .gray), for: 3)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
+    }
+
     // MARK: Settings (right-click)
 
     private func showSettings(_ event: NSEvent) {
@@ -2127,17 +2151,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let music = NSMenuItem(title: "Show Music", action: #selector(toggleMusic), keyEquivalent: "")
         music.state = model.showMusic ? .on : .off
         let search = NSMenuItem(title: "Search…  (⌥Space)", action: #selector(searchFromMenu), keyEquivalent: "")
+        let pause = NSMenuItem(title: "Pause When Headphones Disconnect", action: #selector(togglePauseOnDisconnect),
+                               keyEquivalent: "")
+        pause.state = pauseOnDisconnect ? .on : .off
         let off = NSMenuItem(title: "Turn Off Dynamic Island", action: #selector(turnOff), keyEquivalent: "")
-        for item in [music, search, off] { item.target = self }
+        for item in [music, pause, search, off] { item.target = self }
         menu.addItem(search)
         menu.addItem(.separator())
         menu.addItem(music)
+        menu.addItem(pause)
         menu.addItem(.separator())
         menu.addItem(off)
         NSMenu.popUpContextMenu(menu, with: event, for: host)
     }
 
     @objc private func searchFromMenu() { openSearch() }
+
+    @objc private func togglePauseOnDisconnect() {
+        UserDefaults.standard.set(!pauseOnDisconnect, forKey: "pauseOnDisconnect")
+    }
 
     @objc private func toggleMusic() {
         model.showMusic.toggle()
@@ -2170,6 +2202,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
                                 subtitle: "", trailing: "20%", trailingTint: .red), for: 6)
         case "lowpower": lowPowerChanged()
+        case "headphonesgone": pauseForDisconnect(previous: "Pavan's AirPods Pro")   // runs the real pause
+        case "play": mediaCommand("play")
         case "download": model.download = DownloadInfo(name: "macOS-Wallpapers.zip", fraction: 0.42, bytes: 42_000_000, count: 1)
         case "downloadunknown": model.download = DownloadInfo(name: "video.mp4", fraction: nil, bytes: 128_400_000, count: 2)
         case "nodownload": model.download = nil
