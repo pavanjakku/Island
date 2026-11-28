@@ -1812,7 +1812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "status":
             let text = "tap=\(audioTap.isRunning) [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
-            let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island/status.txt")
+            let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
         case "reset": model.expanded = false; model.dropping = false
             closeSearch(restoreFocus: false)

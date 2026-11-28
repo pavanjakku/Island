@@ -47,5 +47,9 @@ Ad-hoc signed builds: every rebuild changes the signature, so macOS silently sto
                     # charging, unplug, low, full, headphones, reset
 ```
 
-Installed copy: `~/Library/Application Support/Island/Island.app`
+Installed copy: `~/Library/Application Support/Island.noindex/Island.app` (`.noindex` keeps it out of Spotlight, like a system component)
 Service: `~/Library/LaunchAgents/local.island.notch.plist`
+
+## Signing
+
+Built with the self-signed **Claude Projects Code Signing** certificate (login keychain), so the app's identity stays the same across rebuilds and macOS keeps its permissions. Without the certificate, `build.sh` falls back to ad-hoc signing.

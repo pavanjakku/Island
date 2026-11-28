@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 LABEL=local.island.notch
-DEST="$HOME/Library/Application Support/Island"
+DEST="$HOME/Library/Application Support/Island.noindex"   # .noindex: Spotlight skips it
 APP="$DEST/Island.app"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
@@ -12,10 +12,20 @@ DOMAIN="gui/$(id -u)"
 rm -rf build
 mkdir -p build/Island.app/Contents/MacOS
 cp Info.plist build/Island.app/Contents/Info.plist
+mkdir -p build/Island.app/Contents/Resources
+cp AppIcon.icns build/Island.app/Contents/Resources/AppIcon.icns
 swiftc -O -swift-version 5 main.swift -o build/Island.app/Contents/MacOS/Island
-codesign --force --sign - build/Island.app
+# Sign with the fixed "Claude Projects Code Signing" certificate (in the login keychain) so the
+# identity stays the same across rebuilds and macOS keeps permissions. Falls back to ad-hoc.
+IDENTITY="Claude Projects Code Signing"
+if security find-identity -p codesigning | grep -q "$IDENTITY"; then
+    codesign --force --sign "$IDENTITY" build/Island.app
+else
+    codesign --force --sign - build/Island.app
+fi
 
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+rm -rf "$HOME/Library/Application Support/Island/Island.app"   # old location (was indexed by Spotlight)
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents"
 rm -rf "$APP"
 cp -R build/Island.app "$APP"
