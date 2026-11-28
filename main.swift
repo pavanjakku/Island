@@ -1,9 +1,13 @@
-// Island — an iPhone-style Dynamic Island for the MacBook notch, built only with Apple frameworks.
+// Island — a Dynamic Island for the MacBook notch, modelled on Apple's Mac Dynamic Island
+// (MacBook Pro, Oct 2026): home for search, Siri, music and live activities. Built only with Apple frameworks.
 //
-// Idle: invisible (just the black notch).
-// Compact (wings either side of the notch): timer countdown, music playing, or a meeting about to start.
-// Notices (drop down for a few seconds): charger plugged/unplugged, low battery, headphones connected, timer done.
-// Expanded (hover the notch): music with controls, battery, next event, timer buttons.
+// Idle      just the black notch; it "lifts" slightly when the pointer is over it
+// Compact   wings beside the notch for a live activity (timer, music, event starting soon);
+//           a second activity shows as a separate bubble, like iPhone
+// Notice    drops down for a few seconds (charging, low battery, headphones, timer done)
+// Expanded  click the island: music controls, battery, next event, timers, search and Siri buttons
+// Search    click 🔍 or press ⌥Space: apps, files, quick maths, web
+// AirDrop   drag files onto the notch to send them with AirDrop
 // Right-click the island for its settings.
 
 import Cocoa
@@ -11,6 +15,7 @@ import SwiftUI
 import IOKit.ps
 import CoreAudio
 import EventKit
+import Carbon
 
 // MARK: - Model
 
@@ -44,8 +49,19 @@ struct Notice: Equatable {
 struct BatteryInfo: Equatable { var percent: Int; var charging: Bool; var onAC: Bool }
 struct EventInfo: Equatable { var title: String; var start: Date; var end: Date }
 
-enum IslandState: Equatable { case idle, compact, notice, expanded }
-enum CompactKind: Equatable { case timer, music, event }
+struct SearchResult: Identifiable, Equatable {
+    enum Kind { case app, file, calc, web }
+    let id = UUID()
+    let kind: Kind
+    let name: String
+    let detail: String
+    let icon: NSImage?
+    let url: URL?
+    static func == (a: SearchResult, b: SearchResult) -> Bool { a.id == b.id }
+}
+
+enum IslandState: Equatable { case idle, compact, notice, expanded, search, drop }
+enum Activity: Equatable { case timer, music, event }
 
 final class IslandModel: ObservableObject {
     // Notch geometry (points), set from the screen.
@@ -59,43 +75,66 @@ final class IslandModel: ObservableObject {
     @Published var timerTotal: Double = 0
     @Published var nextEvent: EventInfo?
     @Published var battery: BatteryInfo?
-    @Published var hovering = false
     @Published var now = Date()
+
+    @Published var expanded = false
+    @Published var lifted = false          // pointer resting on the island
+    @Published var searching = false
+    @Published var query = ""
+    @Published var results: [SearchResult] = []
+    @Published var selected = 0
+    @Published var dropping = false        // a file drag is near the notch
+    @Published var dropTargeted = false    // ...and is over the island
 
     // Settings (right-click menu), remembered between launches.
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
     @Published var showCalendar = UserDefaults.standard.object(forKey: "showCalendar") as? Bool ?? true
 
     let wing: CGFloat = 54     // narrow enough to clear the menu bar items beside the notch
+    let bubbleGap: CGFloat = 8
 
-    var compactKind: CompactKind? {
-        if let end = timerEnd, end > now { return .timer }
-        if showMusic, nowPlaying?.isPlaying == true { return .music }
+    /// Live activities in priority order. The first fills the island, the second gets a bubble.
+    var activities: [Activity] {
+        var list: [Activity] = []
+        if let end = timerEnd, end > now { list.append(.timer) }
+        if showMusic, nowPlaying?.isPlaying == true { list.append(.music) }
         if showCalendar, let e = nextEvent {
             let untilStart = e.start.timeIntervalSince(now)
-            if untilStart <= 10 * 60 && untilStart > -5 * 60 { return .event }   // 10 min before to 5 min after
+            if untilStart <= 10 * 60 && untilStart > -5 * 60 { list.append(.event) }   // 10 min before → 5 min after
         }
-        return nil
+        return list
     }
+    var primary: Activity? { activities.first }
+    var secondary: Activity? { activities.count > 1 ? activities[1] : nil }
 
     var state: IslandState {
-        if hovering { return .expanded }
+        if searching { return .search }
+        if dropping { return .drop }
+        if expanded { return .expanded }
         if notice != nil { return .notice }
-        if compactKind != nil { return .compact }
+        if primary != nil { return .compact }
         return .idle
     }
 
+    var showsBubble: Bool { state == .compact && secondary != nil }
+    var bubbleSize: CGFloat { notchHeight }
+
     func size(for state: IslandState) -> CGSize {
+        let lift: (CGFloat, CGFloat) = lifted ? (12, 4) : (0, 0)
         switch state {
-        case .idle: return CGSize(width: notchWidth, height: notchHeight)
-        case .compact: return CGSize(width: notchWidth + wing * 2, height: notchHeight)
+        case .idle: return CGSize(width: notchWidth + lift.0, height: notchHeight + lift.1)
+        case .compact: return CGSize(width: notchWidth + wing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: max(notchWidth + 190, 380), height: notchHeight + 58)
         case .expanded: return CGSize(width: 480, height: notchHeight + 124)
+        case .search:
+            let rows = CGFloat(min(results.count, 6))
+            return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
+        case .drop: return CGSize(width: 340, height: notchHeight + 76)
         }
     }
 }
 
-// MARK: - Views
+// MARK: - Helpers
 
 private let springy = Animation.spring(response: 0.42, dampingFraction: 0.78)
 
@@ -116,6 +155,26 @@ func batterySymbol(_ b: BatteryInfo) -> String {
     }
 }
 
+// MARK: - Actions the views can trigger
+
+struct IslandActions {
+    var playPause: () -> Void
+    var next: () -> Void
+    var previous: () -> Void
+    var startTimer: (Int) -> Void
+    var cancelTimer: () -> Void
+    var expand: () -> Void
+    var openSearch: () -> Void
+    var closeSearch: () -> Void
+    var openSiri: () -> Void
+    var open: (SearchResult) -> Void
+    var queryChanged: (String) -> Void
+    var moveSelection: (Int) -> Void
+    var openSelected: () -> Void
+}
+
+// MARK: - Views
+
 struct IslandView: View {
     @ObservedObject var m: IslandModel
     let actions: IslandActions
@@ -125,7 +184,7 @@ struct IslandView: View {
         let size = m.size(for: state)
         let radius: CGFloat = state == .idle ? 10 : (state == .compact ? 14 : 30)
 
-        VStack(spacing: 0) {
+        ZStack(alignment: .top) {
             ZStack(alignment: .top) {
                 UnevenRoundedRectangle(bottomLeadingRadius: radius, bottomTrailingRadius: radius,
                                        style: .continuous)
@@ -136,10 +195,22 @@ struct IslandView: View {
             }
             .frame(width: size.width, height: size.height)
             .clipped()
-            .animation(springy, value: state)
-            .animation(springy, value: m.notice)
-            Spacer(minLength: 0)
+            .contentShape(Rectangle())
+            .onTapGesture { if [.idle, .compact, .notice].contains(state) { actions.expand() } }
+
+            if m.showsBubble, let second = m.secondary {
+                bubble(second)
+                    // Left of the island: the right side of the notch is full of status icons.
+                    .offset(x: -(size.width / 2 + m.bubbleGap + m.bubbleSize / 2))
+                    .transition(.scale(scale: 0.3).combined(with: .opacity))
+                    .onTapGesture { actions.expand() }
+            }
         }
+        .animation(springy, value: state)
+        .animation(springy, value: m.notice)
+        .animation(springy, value: m.lifted)
+        .animation(springy, value: m.showsBubble)
+        .animation(springy, value: m.results.count)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundColor(.white)
         .preferredColorScheme(.dark)
@@ -151,6 +222,8 @@ struct IslandView: View {
         case .compact: compact
         case .notice: if let n = m.notice { noticeView(n) }
         case .expanded: expanded
+        case .search: search
+        case .drop: drop
         }
     }
 
@@ -158,15 +231,15 @@ struct IslandView: View {
 
     var compact: some View {
         HStack(spacing: 0) {
-            compactLeft.frame(width: m.wing - 10, alignment: .leading).padding(.leading, 10)
+            compactLeft(m.primary).frame(width: m.wing - 10, alignment: .leading).padding(.leading, 10)
             Spacer(minLength: m.notchWidth)
-            compactRight.frame(width: m.wing - 10, alignment: .trailing).padding(.trailing, 10)
+            compactRight(m.primary).frame(width: m.wing - 10, alignment: .trailing).padding(.trailing, 10)
         }
         .frame(height: m.notchHeight)
     }
 
-    @ViewBuilder var compactLeft: some View {
-        switch m.compactKind {
+    @ViewBuilder func compactLeft(_ a: Activity?) -> some View {
+        switch a {
         case .timer: Image(systemName: "timer").foregroundColor(.orange)
         case .music: artworkView(size: 20, corner: 5)
         case .event: Image(systemName: "calendar").foregroundColor(.red)
@@ -174,8 +247,8 @@ struct IslandView: View {
         }
     }
 
-    @ViewBuilder var compactRight: some View {
-        switch m.compactKind {
+    @ViewBuilder func compactRight(_ a: Activity?) -> some View {
+        switch a {
         case .timer:
             Text(timeText(m.timerEnd?.timeIntervalSince(m.now) ?? 0))
                 .font(.system(size: 13, weight: .semibold).monospacedDigit()).foregroundColor(.orange)
@@ -188,6 +261,24 @@ struct IslandView: View {
             }
         case nil: EmptyView()
         }
+    }
+
+    /// Second live activity, iPhone-style: a small separate circle (to the left of the island).
+    func bubble(_ a: Activity) -> some View {
+        ZStack {
+            Circle().fill(Color.black)
+            switch a {
+            case .timer:
+                let left = m.timerEnd?.timeIntervalSince(m.now) ?? 0
+                Circle().trim(from: 0, to: m.timerTotal > 0 ? left / m.timerTotal : 0)
+                    .stroke(Color.orange, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90)).padding(4)
+                Image(systemName: "timer").font(.system(size: 11, weight: .semibold)).foregroundColor(.orange)
+            case .music: artworkView(size: m.bubbleSize - 10, corner: (m.bubbleSize - 10) / 2)
+            case .event: Image(systemName: "calendar").font(.system(size: 12)).foregroundColor(.red)
+            }
+        }
+        .frame(width: m.bubbleSize, height: m.bubbleSize)
     }
 
     // MARK: Notice
@@ -216,7 +307,15 @@ struct IslandView: View {
 
     var expanded: some View {
         VStack(spacing: 12) {
-            Spacer().frame(height: m.notchHeight - 6)
+            // Top band beside the notch: search on the left, Siri on the right.
+            HStack {
+                IconButton(symbol: "magnifyingglass", size: 14) { actions.openSearch() }
+                Spacer()
+                SiriButton(size: 18) { actions.openSiri() }
+            }
+            .frame(height: m.notchHeight - 6)
+            .padding(.horizontal, 2)
+
             if m.showMusic { music } else { Spacer().frame(height: 4) }
             HStack(spacing: 10) {
                 batteryTile
@@ -309,7 +408,7 @@ struct IslandView: View {
             HStack(spacing: 4) {
                 Image(systemName: "timer").foregroundColor(.orange)
                 ForEach([1, 5, 15, 25], id: \.self) { mins in
-                    Button { actions.startTimer(minutes: mins) } label: {
+                    Button { actions.startTimer(mins) } label: {
                         Text("\(mins)m").font(.system(size: 11, weight: .semibold))
                             .lineLimit(1).fixedSize()
                             .padding(.horizontal, 7).padding(.vertical, 4)
@@ -318,6 +417,80 @@ struct IslandView: View {
                     .buttonStyle(PressFade())
                 }
             }
+        }
+    }
+
+    // MARK: Search
+
+    var search: some View {
+        VStack(spacing: 6) {
+            Spacer().frame(height: m.notchHeight - 4)
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").font(.system(size: 17)).foregroundColor(.gray)
+                SearchField(text: m.query, actions: actions)
+                    .frame(height: 26)
+                SiriButton(size: 18) { actions.openSiri() }
+            }
+            .padding(.horizontal, 18)
+            .frame(height: 40)
+
+            if !m.results.isEmpty {
+                VStack(spacing: 2) {
+                    ForEach(Array(m.results.prefix(6).enumerated()), id: \.element.id) { i, r in
+                        resultRow(r, selected: i == m.selected)
+                            .contentShape(Rectangle())
+                            .onTapGesture { actions.open(r) }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    func resultRow(_ r: SearchResult, selected: Bool) -> some View {
+        HStack(spacing: 10) {
+            Group {
+                if let icon = r.icon { Image(nsImage: icon).resizable() }
+                else {
+                    Image(systemName: r.kind == .calc ? "equal.circle.fill" : "safari.fill")
+                        .resizable().foregroundColor(r.kind == .calc ? .orange : .blue)
+                }
+            }
+            .frame(width: 24, height: 24)
+            Text(r.name).font(.system(size: 14, weight: r.kind == .calc ? .semibold : .regular)).lineLimit(1)
+            Spacer(minLength: 8)
+            Text(r.detail).font(.system(size: 12)).foregroundColor(.gray).lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 38)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(selected ? 0.14 : 0)))
+    }
+
+    // MARK: AirDrop drop target
+
+    var drop: some View {
+        VStack(spacing: 0) {
+            Spacer().frame(height: m.notchHeight)
+            HStack(spacing: 12) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 26)).foregroundColor(m.dropTargeted ? .blue : .gray)
+                    .scaleEffect(m.dropTargeted ? 1.15 : 1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("AirDrop").font(.system(size: 14, weight: .semibold))
+                    Text(m.dropTargeted ? "Release to share" : "Drop files here")
+                        .font(.system(size: 12)).foregroundColor(.gray)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 22)
+            .frame(maxHeight: .infinity)
+            .overlay(
+                RoundedRectangle(cornerRadius: 18)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                    .foregroundColor(m.dropTargeted ? .blue : .white.opacity(0.25))
+                    .padding(.horizontal, 12).padding(.bottom, 10))
         }
     }
 }
@@ -345,7 +518,25 @@ struct IconButton: View {
     }
 }
 
-/// Dims while pressed (no @State needed).
+/// Siri-style colourful orb.
+struct SiriButton: View {
+    let size: CGFloat
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Circle()
+                .fill(AngularGradient(colors: [.purple, .pink, .orange, .blue, .purple], center: .center))
+                .frame(width: size, height: size)
+                .overlay(Circle().fill(Color.black.opacity(0.35)).padding(size * 0.28))
+                .frame(width: size + 10, height: size + 10)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressFade())
+        .help("Siri")
+    }
+}
+
+/// Dims while pressed (no @State needed: the command-line SDK lacks SwiftUI's macro plugins).
 struct PressFade: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -383,15 +574,176 @@ struct MusicBars: View {
     }
 }
 
-// MARK: - Actions the view can trigger
+/// AppKit text field (SwiftUI's focus handling needs macros the command-line SDK lacks).
+/// ↑/↓ move the selection, Return opens it, Esc closes search.
+struct SearchField: NSViewRepresentable {
+    let text: String
+    let actions: IslandActions
 
-struct IslandActions {
-    var playPause: () -> Void
-    var next: () -> Void
-    var previous: () -> Void
-    var startTimer: (Int) -> Void
-    var cancelTimer: () -> Void
-    func startTimer(minutes: Int) { startTimer(minutes) }
+    func makeNSView(context: Context) -> NSTextField {
+        let f = NSTextField()
+        f.isBordered = false
+        f.drawsBackground = false
+        f.focusRingType = .none
+        f.font = .systemFont(ofSize: 18)
+        f.textColor = .white
+        f.placeholderAttributedString = NSAttributedString(
+            string: "Search apps, files, maths…",
+            attributes: [.foregroundColor: NSColor.gray, .font: NSFont.systemFont(ofSize: 18)])
+        f.delegate = context.coordinator
+        f.identifier = NSUserInterfaceItemIdentifier("islandSearch")
+        return f
+    }
+
+    func updateNSView(_ f: NSTextField, context: Context) {
+        context.coordinator.actions = actions
+        if f.stringValue != text { f.stringValue = text }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(actions: actions) }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var actions: IslandActions
+        init(actions: IslandActions) { self.actions = actions }
+
+        func controlTextDidChange(_ n: Notification) {
+            guard let f = n.object as? NSTextField else { return }
+            actions.queryChanged(f.stringValue)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+            switch sel {
+            case #selector(NSResponder.moveUp(_:)): actions.moveSelection(-1); return true
+            case #selector(NSResponder.moveDown(_:)): actions.moveSelection(1); return true
+            case #selector(NSResponder.insertNewline(_:)): actions.openSelected(); return true
+            case #selector(NSResponder.cancelOperation(_:)): actions.closeSearch(); return true
+            default: return false
+            }
+        }
+    }
+}
+
+// MARK: - Search engine (apps, files via Spotlight, maths, web)
+
+/// Tiny safe calculator: + - * / × ÷ and brackets. (NSExpression crashes on bad input.)
+struct Calc {
+    private var c: [Character]
+    private var i = 0
+
+    static func evaluate(_ s: String) -> Double? {
+        var calc = Calc(c: Array(s.filter { !$0.isWhitespace }))
+        guard let v = calc.expr(), calc.i == calc.c.count, v.isFinite else { return nil }
+        return v
+    }
+    private init(c: [Character]) { self.c = c }
+
+    private mutating func expr() -> Double? {
+        guard var v = term() else { return nil }
+        while i < c.count, c[i] == "+" || c[i] == "-" {
+            let op = c[i]; i += 1
+            guard let r = term() else { return nil }
+            v = op == "+" ? v + r : v - r
+        }
+        return v
+    }
+    private mutating func term() -> Double? {
+        guard var v = factor() else { return nil }
+        while i < c.count, "*/x×÷".contains(c[i]) {
+            let op = c[i]; i += 1
+            guard let r = factor() else { return nil }
+            v = (op == "/" || op == "÷") ? v / r : v * r
+        }
+        return v
+    }
+    private mutating func factor() -> Double? {
+        guard i < c.count else { return nil }
+        if c[i] == "-" { i += 1; return factor().map { -$0 } }
+        if c[i] == "(" {
+            i += 1
+            let v = expr()
+            guard i < c.count, c[i] == ")" else { return nil }
+            i += 1
+            return v
+        }
+        var s = ""
+        while i < c.count, c[i].isNumber || c[i] == "." { s.append(c[i]); i += 1 }
+        return Double(s)
+    }
+}
+
+final class SearchEngine {
+    private var apps: [(name: String, url: URL)] = []
+    private var query: NSMetadataQuery?
+    private var observer: NSObjectProtocol?
+    private var lastText = ""
+
+    init() {
+        let fm = FileManager.default
+        let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications",
+                    "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
+        var seen = Set<String>()
+        for d in dirs {
+            for item in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where item.hasSuffix(".app") {
+                let name = String(item.dropLast(4))
+                if seen.insert(name).inserted { apps.append((name, URL(fileURLWithPath: d).appendingPathComponent(item))) }
+            }
+        }
+    }
+
+    /// Results arrive in two steps: instant (maths + apps + web), then files from Spotlight.
+    func search(_ text: String, update: @escaping ([SearchResult]) -> Void) {
+        lastText = text
+        query?.stop()
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        let q = text.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { update([]); return }
+
+        var instant: [SearchResult] = []
+        if q.contains(where: { $0.isNumber }), q.contains(where: { "+-*/x×÷".contains($0) }),
+           let v = Calc.evaluate(q.replacingOccurrences(of: ",", with: "")) {
+            let text = v == v.rounded() && abs(v) < 1e15 ? String(Int64(v)) : String(format: "%.6g", v)
+            instant.append(SearchResult(kind: .calc, name: "= \(text)", detail: "Return copies", icon: nil, url: nil))
+        }
+        let lower = q.lowercased()
+        let matches = apps.filter { $0.name.lowercased().contains(lower) }
+            .sorted { a, b in
+                let ap = a.name.lowercased().hasPrefix(lower), bp = b.name.lowercased().hasPrefix(lower)
+                return ap != bp ? ap : a.name.count < b.name.count
+            }
+            .prefix(4)
+        instant += matches.map {
+            SearchResult(kind: .app, name: $0.name, detail: "Application",
+                         icon: NSWorkspace.shared.icon(forFile: $0.url.path), url: $0.url)
+        }
+        let web = SearchResult(kind: .web, name: "Search the web for “\(q)”", detail: "Safari", icon: nil,
+                               url: URL(string: "https://www.google.com/search?q=" +
+                                        (q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q)))
+        update(instant + [web])
+
+        // Files and folders (Spotlight index), excluding apps already listed.
+        let mq = NSMetadataQuery()
+        mq.predicate = NSPredicate(format: "kMDItemDisplayName CONTAINS[cd] %@ AND kMDItemContentType != 'com.apple.application-bundle'", q)
+        mq.searchScopes = [NSMetadataQueryUserHomeScope]
+        mq.sortDescriptors = [NSSortDescriptor(key: NSMetadataItemFSContentChangeDateKey, ascending: false)]
+        observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: mq, queue: .main) { [weak self] _ in
+            mq.stop()
+            guard let self, self.lastText == text else { return }
+            var files: [SearchResult] = []
+            for i in 0..<min(mq.resultCount, 40) {
+                guard files.count < 4, let item = mq.result(at: i) as? NSMetadataItem,
+                      let path = item.value(forAttribute: NSMetadataItemPathKey) as? String,
+                      !path.contains("/Library/") else { continue }
+                let url = URL(fileURLWithPath: path)
+                files.append(SearchResult(kind: .file, name: url.lastPathComponent,
+                                          detail: url.deletingLastPathComponent().lastPathComponent,
+                                          icon: NSWorkspace.shared.icon(forFile: path), url: url))
+            }
+            update(instant + files + [web])
+        }
+        query = mq
+        mq.start()
+    }
 }
 
 // MARK: - Now playing (Spotify / Apple Music via AppleScript)
@@ -507,7 +859,7 @@ func defaultOutputDevice() -> (name: String, bluetooth: Bool)? {
     return (n.takeRetainedValue() as String, bt)
 }
 
-/// "L 84% · R 80%" style battery text for a connected Bluetooth device, or nil.
+/// "L 84%  R 80%" style battery text for a connected Bluetooth device, or nil.
 func bluetoothBattery(named name: String) -> (text: String, lowest: Int)? {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
@@ -542,17 +894,40 @@ func headphoneSymbol(_ name: String) -> String {
     return "headphones"
 }
 
-// MARK: - Window that accepts clicks without stealing focus
+// MARK: - Window that accepts clicks (and keys only while searching) without stealing focus
 
 final class IslandPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
+    var allowsKey = false
+    override var canBecomeKey: Bool { allowsKey }
     override var canBecomeMain: Bool { false }
 }
 
 final class IslandHostingView<V: View>: NSHostingView<V> {
     var onRightClick: ((NSEvent) -> Void)?
+    var onDropTargeted: ((Bool) -> Void)?
+    var onDropFiles: (([URL]) -> Void)?
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
+
+    private func fileURLs(_ info: NSDraggingInfo) -> [URL] {
+        info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                            options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+    override func draggingEntered(_ info: NSDraggingInfo) -> NSDragOperation {
+        guard !fileURLs(info).isEmpty else { return [] }
+        onDropTargeted?(true)
+        return .copy
+    }
+    override func draggingUpdated(_ info: NSDraggingInfo) -> NSDragOperation { fileURLs(info).isEmpty ? [] : .copy }
+    override func draggingExited(_ info: NSDraggingInfo?) { onDropTargeted?(false) }
+    override func performDragOperation(_ info: NSDraggingInfo) -> Bool {
+        let urls = fileURLs(info)
+        onDropTargeted?(false)
+        guard !urls.isEmpty else { return false }
+        onDropFiles?(urls)
+        return true
+    }
 }
 
 // MARK: - App
@@ -562,17 +937,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: IslandPanel!
     private var host: IslandHostingView<IslandView>!
     private let media = MediaWatcher()
+    private let searchEngine = SearchEngine()
     private let events = EKEventStore()
     private var calendarAllowed = false
 
     private var screen: NSScreen?
     private var notchCenterX: CGFloat = 0
-    private let canvas = CGSize(width: 560, height: 260)   // transparent window the island draws in
+    private let canvas = CGSize(width: 640, height: 420)   // transparent window the island draws in
 
     private var lastBattery: BatteryInfo?
     private var lastOutput: String?
     private var leftSince: Date?
     private var powerSource: CFRunLoopSource?
+    private var hotKey: EventHotKeyRef?
+    private var previousApp: NSRunningApplication?
+
+    // File-drag detection (for the AirDrop target)
+    private var mouseWasDown = false
+    private var dropFromDrag = false   // only a real drag's target is cleared automatically
+    private var dragCountAtPress = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let actions = IslandActions(
@@ -580,31 +963,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             next: { [weak self] in self?.mediaCommand("next track") },
             previous: { [weak self] in self?.mediaCommand("previous track") },
             startTimer: { [weak self] mins in self?.startTimer(minutes: mins) },
-            cancelTimer: { [weak self] in self?.model.timerEnd = nil })
+            cancelTimer: { [weak self] in self?.model.timerEnd = nil },
+            expand: { [weak self] in self?.expand() },
+            openSearch: { [weak self] in self?.openSearch() },
+            closeSearch: { [weak self] in self?.closeSearch() },
+            openSiri: { [weak self] in self?.openSiri() },
+            open: { [weak self] r in self?.open(r) },
+            queryChanged: { [weak self] q in self?.runSearch(q) },
+            moveSelection: { [weak self] d in self?.moveSelection(d) },
+            openSelected: { [weak self] in self?.openSelected() })
 
         panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        // Above the menu bar (which otherwise tints the island) but below pop-up menus.
         // Above the menu bar: macOS draws its menu-bar tint at a high level, so lower levels look brown.
-        panel.level = .screenSaver
+        // Highest level: macOS 27 draws its menu-bar tint above even screen-saver-level windows.
+        // The window is transparent and click-through except where the island is drawn.
+        panel.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = true
         panel.isMovable = false
 
         host = IslandHostingView(rootView: IslandView(m: model, actions: actions))
         host.onRightClick = { [weak self] e in self?.showSettings(e) }
+        host.onDropTargeted = { [weak self] on in self?.model.dropTargeted = on }
+        host.onDropFiles = { [weak self] urls in self?.airDrop(urls) }
+        host.registerForDraggedTypes([.fileURL])
         panel.contentView = host
 
         placeOnNotchScreen()
         NotificationCenter.default.addObserver(self, selector: #selector(placeOnNotchScreen),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(panelLostFocus),
+                                               name: NSWindow.didResignKeyNotification, object: panel)
 
-        // Hover tracking (cheap polling of the pointer position; needs no permissions).
-        let hover = Timer(timeInterval: 0.08, target: self, selector: #selector(trackPointer), userInfo: nil, repeats: true)
-        RunLoop.main.add(hover, forMode: .common)
+        // Pointer tracking (cheap polling of the pointer position; needs no permissions).
+        let pointer = Timer(timeInterval: 0.06, target: self, selector: #selector(trackPointer), userInfo: nil, repeats: true)
+        RunLoop.main.add(pointer, forMode: .common)
 
         // Clock + timer + music, once a second.
         let tick = Timer(timeInterval: 1, target: self, selector: #selector(everySecond), userInfo: nil, repeats: true)
@@ -613,6 +1010,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startBatteryWatch()
         startHeadphoneWatch()
         startCalendar()
+        registerHotKey()
 
         // Hide while the screen saver runs or the Mac is locked (the island sits above those layers).
         let dnc = DistributedNotificationCenter.default()
@@ -623,28 +1021,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Test hook: `./test.sh timer|charging|unplug|low|full|headphones|done` shows that state.
+        // Test hook: `./test.sh <state>` (see test.sh).
         dnc.addObserver(forName: Notification.Name("local.island.test"), object: nil, queue: .main) { [weak self] n in
             self?.runTest(n.object as? String ?? "")
-        }
-    }
-
-    private func runTest(_ what: String) {
-        let b = model.battery ?? BatteryInfo(percent: 80, charging: true, onAC: true)
-        switch what {
-        case "timer": startTimer(minutes: 1)
-        case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
-                                     trailing: "\(b.percent)%", trailingTint: .green), for: 3)
-        case "unplug": show(Notice(symbol: "battery.75percent", tint: .white, title: "On Battery", subtitle: "",
-                                   trailing: "\(b.percent)%"), for: 3)
-        case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
-                                subtitle: "20% remaining", trailing: "20%", trailingTint: .red), for: 6)
-        case "full": show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Fully Charged",
-                                 subtitle: "", trailing: "100%", trailingTint: .green), for: 3)
-        case "headphones": show(Notice(symbol: "airpodspro", tint: .white, title: "Pavan's AirPods Pro",
-                                       subtitle: "Connected", trailing: "L 84%  R 80%", trailingTint: .green), for: 4)
-        case "done": model.timerTotal = 60; model.timerEnd = Date().addingTimeInterval(-1); everySecond()
-        default: break
         }
     }
 
@@ -666,35 +1045,182 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
     }
 
-    /// Screen rectangle the island occupies in a given state.
+    /// Screen rectangle the island occupies in a given state (plus the bubble, if showing).
     private func islandRect(_ state: IslandState) -> NSRect {
         guard let s = screen else { return .zero }
         let size = model.size(for: state)
-        return NSRect(x: notchCenterX - size.width / 2, y: s.frame.maxY - size.height,
-                      width: size.width, height: size.height)
+        var r = NSRect(x: notchCenterX - size.width / 2, y: s.frame.maxY - size.height,
+                       width: size.width, height: size.height)
+        if state == .compact && model.showsBubble {
+            r.origin.x -= model.bubbleGap + model.bubbleSize
+            r.size.width += model.bubbleGap + model.bubbleSize
+        }
+        return r
     }
 
-    // MARK: Hover
+    // MARK: Pointer: lift on hover, collapse when leaving, AirDrop target while dragging files
 
     @objc private func trackPointer() {
-        guard screen != nil else { return }
+        guard let s = screen else { return }
         let p = NSEvent.mouseLocation
-        if model.hovering {
-            let inside = islandRect(.expanded).insetBy(dx: -10, dy: -10).contains(p)
-            panel.ignoresMouseEvents = !inside
+        let state = model.state
+
+        // File drag in progress? (button held + drag pasteboard changed since the press)
+        let down = NSEvent.pressedMouseButtons & 1 != 0
+        let dragPB = NSPasteboard(name: .drag)
+        if down && !mouseWasDown { dragCountAtPress = dragPB.changeCount }
+        mouseWasDown = down
+        let fileDrag = down && dragPB.changeCount != dragCountAtPress &&
+            (dragPB.types?.contains(.fileURL) ?? false)
+        let nearNotch = NSRect(x: notchCenterX - 260, y: s.frame.maxY - 160, width: 520, height: 160).contains(p)
+        if fileDrag && nearNotch && !model.searching {
+            if !model.dropping { model.dropping = true; dropFromDrag = true }
+        } else if dropFromDrag && model.dropping && (!down || !nearNotch) {
+            dropFromDrag = false
+            // Short delay so a drop that lands on the island is handled before the target closes.
+            DispatchQueue.main.asyncAfter(deadline: .now() + (down ? 0 : 0.25)) {
+                self.model.dropping = false
+                self.model.dropTargeted = false
+            }
+        }
+
+        let inside = islandRect(state).insetBy(dx: -6, dy: -6).contains(p)
+        panel.ignoresMouseEvents = !inside
+
+        switch state {
+        case .expanded:
             if inside { leftSince = nil }
             else if leftSince == nil { leftSince = Date() }
-            else if Date().timeIntervalSince(leftSince!) > 0.3 {
-                model.hovering = false
-                leftSince = nil
-            }
-        } else {
-            let state = model.state
-            let hot = islandRect(state == .idle ? .idle : state).insetBy(dx: -4, dy: 0)
-            let inside = hot.contains(p) && p.y >= hot.minY
-            panel.ignoresMouseEvents = !inside
-            if inside { model.hovering = true; refreshMusic() }
+            else if Date().timeIntervalSince(leftSince!) > 0.5 { model.expanded = false; leftSince = nil }
+        case .idle, .compact:
+            if model.lifted != inside { model.lifted = inside }
+        default:
+            if model.lifted { model.lifted = false }
         }
+    }
+
+    private func expand() {
+        model.lifted = false
+        model.notice = nil
+        model.expanded = true
+        refreshMusic()
+    }
+
+    // MARK: Search
+
+    private func registerHotKey() {
+        // ⌥Space opens search from anywhere (Carbon hot keys need no permissions).
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, ctx in
+            guard let ctx else { return noErr }
+            let me = Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async { me.model.searching ? me.closeSearch() : me.openSearch() }
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
+        let id = EventHotKeyID(signature: OSType(0x49534C44), id: 1)   // 'ISLD'
+        RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+    }
+
+    private func openSearch() {
+        guard screen != nil else { return }
+        let front = NSWorkspace.shared.frontmostApplication
+        if front?.bundleIdentifier != Bundle.main.bundleIdentifier { previousApp = front }
+        model.expanded = false
+        model.query = ""
+        model.results = []
+        model.selected = 0
+        model.searching = true
+        panel.allowsKey = true
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKey()
+        focusSearchField(attempts: 6)
+    }
+
+    /// The field appears with the animation, so retry briefly until it exists.
+    private func focusSearchField(attempts: Int) {
+        if let field = findField(in: host) {
+            panel.makeFirstResponder(field)
+        } else if attempts > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.focusSearchField(attempts: attempts - 1) }
+        }
+    }
+
+    private func findField(in view: NSView) -> NSTextField? {
+        if let f = view as? NSTextField, f.identifier?.rawValue == "islandSearch" { return f }
+        for sub in view.subviews { if let f = findField(in: sub) { return f } }
+        return nil
+    }
+
+    private func closeSearch(restoreFocus: Bool = true) {
+        guard model.searching else { return }
+        model.searching = false
+        model.query = ""
+        model.results = []
+        panel.allowsKey = false
+        panel.resignKey()
+        if restoreFocus { previousApp?.activate() }
+        previousApp = nil
+    }
+
+    @objc private func panelLostFocus() {
+        // Clicking anywhere else closes search, like Spotlight.
+        if model.searching { closeSearch(restoreFocus: false) }
+    }
+
+    private func runSearch(_ q: String) {
+        model.query = q
+        searchEngine.search(q) { [weak self] results in
+            guard let self, self.model.query == q else { return }
+            self.model.results = results
+            self.model.selected = 0
+        }
+    }
+
+    private func moveSelection(_ delta: Int) {
+        let count = min(model.results.count, 6)
+        guard count > 0 else { return }
+        model.selected = (model.selected + delta + count) % count
+    }
+
+    private func openSelected() {
+        guard model.selected < model.results.count else { return }
+        open(model.results[model.selected])
+    }
+
+    private func open(_ r: SearchResult) {
+        switch r.kind {
+        case .calc:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(String(r.name.dropFirst(2)), forType: .string)
+            closeSearch()
+            show(Notice(symbol: "doc.on.doc", tint: .orange, title: "Copied", subtitle: String(r.name.dropFirst(2))), for: 2)
+        case .app:
+            closeSearch(restoreFocus: false)
+            if let url = r.url { NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
+        case .file, .web:
+            closeSearch(restoreFocus: false)
+            if let url = r.url { NSWorkspace.shared.open(url) }
+        }
+    }
+
+    // MARK: Siri & AirDrop
+
+    private func openSiri() {
+        closeSearch(restoreFocus: false)
+        model.expanded = false
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Siri.app"),
+                                           configuration: .init())
+    }
+
+    private func airDrop(_ urls: [URL]) {
+        model.dropping = false
+        guard let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: urls) else {
+            show(Notice(symbol: "exclamationmark.triangle.fill", tint: .yellow, title: "AirDrop unavailable",
+                        subtitle: "Turn on Wi-Fi and Bluetooth"), for: 3)
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        service.perform(withItems: urls)
     }
 
     // MARK: Every second
@@ -828,7 +1354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let endOfDay = Calendar.current.startOfDay(for: now).addingTimeInterval(86_400)
         let pred = events.predicateForEvents(withStart: now.addingTimeInterval(-5 * 60), end: endOfDay, calendars: nil)
         let next = events.events(matching: pred)
-            .filter { !$0.isAllDay && $0.start.map { $0 > now.addingTimeInterval(-5 * 60) } == true }
+            .filter { !$0.isAllDay && $0.startDate > now.addingTimeInterval(-5 * 60) }
             .sorted { $0.startDate < $1.startDate }
             .first
         model.nextEvent = next.map { EventInfo(title: $0.title ?? "Event", start: $0.startDate, end: $0.endDate) }
@@ -842,14 +1368,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         music.state = model.showMusic ? .on : .off
         let cal = NSMenuItem(title: "Show Calendar", action: #selector(toggleCalendar), keyEquivalent: "")
         cal.state = model.showCalendar ? .on : .off
+        let search = NSMenuItem(title: "Search…  (⌥Space)", action: #selector(searchFromMenu), keyEquivalent: "")
         let off = NSMenuItem(title: "Turn Off Island", action: #selector(turnOff), keyEquivalent: "")
-        for item in [music, cal, off] { item.target = self }
+        for item in [music, cal, search, off] { item.target = self }
+        menu.addItem(search)
+        menu.addItem(.separator())
         menu.addItem(music)
         menu.addItem(cal)
         menu.addItem(.separator())
         menu.addItem(off)
         NSMenu.popUpContextMenu(menu, with: event, for: host)
     }
+
+    @objc private func searchFromMenu() { openSearch() }
 
     @objc private func toggleMusic() {
         model.showMusic.toggle()
@@ -872,10 +1403,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.waitUntilExit()
         exit(0)
     }
-}
 
-private extension EKEvent {
-    var start: Date? { startDate }
+    // MARK: Test hook
+
+    private func runTest(_ what: String) {
+        let b = model.battery ?? BatteryInfo(percent: 80, charging: true, onAC: true)
+        switch what {
+        case "timer": startTimer(minutes: 1)
+        case "event": model.nextEvent = EventInfo(title: "Team Standup", start: Date().addingTimeInterval(8 * 60),
+                                                  end: Date().addingTimeInterval(38 * 60))
+        case "expand": expand()
+        case "collapse": model.expanded = false
+        case "search": openSearch()
+        case "drop": model.dropping = true
+        case "droptarget": model.dropping = true; model.dropTargeted = true
+        case "nodrop": model.dropping = false; model.dropTargeted = false
+        case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
+                                     trailing: "\(b.percent)%", trailingTint: .green), for: 3)
+        case "unplug": show(Notice(symbol: "battery.75percent", tint: .white, title: "On Battery", subtitle: "",
+                                   trailing: "\(b.percent)%"), for: 3)
+        case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
+                                subtitle: "20% remaining", trailing: "20%", trailingTint: .red), for: 6)
+        case "full": show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Fully Charged",
+                                 subtitle: "", trailing: "100%", trailingTint: .green), for: 3)
+        case "headphones": show(Notice(symbol: "airpodspro", tint: .white, title: "Pavan's AirPods Pro",
+                                       subtitle: "Connected", trailing: "L 84%  R 80%", trailingTint: .green), for: 4)
+        case "done": model.timerTotal = 60; model.timerEnd = Date().addingTimeInterval(-1); everySecond()
+        case "close": closeSearch(restoreFocus: false)
+        case "reset": model.timerEnd = nil; refreshEvents(); model.expanded = false; model.dropping = false
+            closeSearch(restoreFocus: false)
+        default:
+            if what.hasPrefix("query:") { runSearch(String(what.dropFirst(6))) }
+        }
+    }
 }
 
 signal(SIGTERM, SIG_IGN)
