@@ -40,14 +40,17 @@ Activities not updated for 10 minutes disappear on their own. Priority beside th
 ## Permissions (asked once)
 
 - **Automation → Spotify / Music**: to read the song and use the buttons
-- **System Audio Recording Only**: so the bars follow the music. Island taps only Spotify/Music's audio, measures 6 frequency bands ~30×/s and discards the sound — nothing is recorded or saved. Without it the bars loop an idle animation.
+- **System Audio Recording Only**: so the bars follow the music. Island taps only Spotify/Music's audio, measures 6 frequency bands ~45×/s and discards the sound — nothing is recorded or saved. Without it the bars loop an idle animation. (macOS shows its purple recording dot while music plays.)
+- **Downloads folder**: to show download progress
 
-Ad-hoc signed builds: every rebuild changes the signature, so macOS silently stops honouring earlier permissions. After a rebuild run `tccutil reset AudioCapture local.island.notch` and allow again when a song plays.
+Thanks to the fixed signing certificate, permissions survive rebuilds. If a permission ever gets stuck (e.g. after moving the app), run `tccutil reset AudioCapture local.island.notch` and allow again when a song plays.
 
 ## Notes
 
 - Music: Spotify and Apple Music only (recent macOS blocks reading browser/YouTube playback). Updates come from the players' own announcements, not constant polling.
-- CPU: about 1.5% idle, ~3% while music plays with live bars (audio analysed with Accelerate's FFT; bars are Core Animation layers).
+- CPU: about 1.5% idle, ~3.5% while music plays with live bars (audio analysed with Accelerate's FFT; bars are Core Animation layers). ~100 MB memory.
+- Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
+- Downloads idle for 30 s (paused Safari downloads, a crashed browser's leftovers) are hidden.
 - Only on a screen with a notch; hides on displays without one, while the screen saver runs, or when the Mac is locked.
 - Drawn at the highest window level because macOS 27 tints anything lower. The window is click-through except where the island is.
 - With a very full menu bar, macOS may place status icons right beside the notch; the compact wings (~54 pt) can cover part of one while an activity shows. macOS doesn't reveal status-icon positions without Accessibility permission.
@@ -66,6 +69,10 @@ Ad-hoc signed builds: every rebuild changes the signature, so macOS silently sto
 
 Installed copy: `~/Library/Application Support/Island.noindex/Island.app` (`.noindex` keeps it out of Spotlight, like a system component)
 Service: `~/Library/LaunchAgents/local.island.notch.plist`
+
+## Final test (2026-11-28)
+
+All passed on a 14" MacBook Pro (M4), macOS 27.2: live bars follow Spotify; 1 s hover delay then title/artist peek with right-to-left scrolling; bars keep moving after rapid open/close and hover (stress test); listener self-repairs within ~14 s when pointed at a silent source; downloads (%, size-only, finished, stalled file ignored); `island` show/done/clear and priority over downloads and music; open island with activity rows, search, Siri, player; all alerts; search (apps, web); reopening no longer snaps shut; permissions kept across rebuilds.
 
 ## Signing
 
