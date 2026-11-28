@@ -7,14 +7,13 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | State | When | What you see |
 |---|---|---|
 | **Idle** | nothing going on | just the black notch; it lifts slightly when the pointer is on it |
-| **Compact** | a live activity: timer · music playing · event within 10 min | wings beside the notch (`⏱ 4:59`, artwork + iPhone-style waveform that moves with the music (bass in the middle bars), tinted with the album colour, `📅 in 8m`) |
-| **Two activities** | e.g. timer + music | the second becomes a separate **bubble**, left of the notch |
-| **Notice** | charger in/out · fully charged · low battery 20/10/5% · Bluetooth headphones connected (with battery) · timer done (with sound) | drops down for a few seconds |
-| **Expanded** | **click** the island (or the bubble) | 🔍 search · Siri · music with artwork, progress, ⏮ ⏯ ⏭ · battery · next event · timers 1/5/15/25 min. Closes when the pointer leaves |
+| **Compact** | music playing | wings beside the notch: artwork + iPhone-style waveform that moves with the music (bass in the middle bars), tinted with the album colour |
+| **Notice** | charger in/out · fully charged · low battery 20/10/5% · Bluetooth headphones connected (with battery) | drops down for a few seconds |
+| **Expanded** | **click** the island | 🔍 search · Siri · music with artwork, progress, ⏮ ⏯ ⏭. Closes when the pointer leaves |
 | **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes |
 | **AirDrop** | drag files towards the notch | "Drop files here" → drop on it → the AirDrop picker opens |
 
-Right-click the island: **Search…**, **Show Music**, **Show Calendar**, **Turn Off Island**.
+Right-click the island: **Search…**, **Show Music**, **Turn Off Island**.
 
 ## What Apple's version does that this can't
 
@@ -24,11 +23,10 @@ Right-click the island: **Search…**, **Show Music**, **Show Calendar**, **Turn
 
 ## Permissions (asked once)
 
-- **Calendar**: for the next event (optional; turn off with Show Calendar)
 - **Automation → Spotify / Music**: to read the song and use the buttons
 - **System Audio Recording Only**: so the bars follow the music. Island taps only Spotify/Music's audio, measures 6 frequency bands ~30×/s and discards the sound — nothing is recorded or saved. Without it the bars loop an idle animation.
 
-Ad-hoc signed builds: every rebuild changes the signature, so macOS silently stops honouring earlier permissions. After a rebuild run `tccutil reset AudioCapture local.island.notch` and allow again when a song plays (same for Calendar with `tccutil reset Calendar local.island.notch`).
+Ad-hoc signed builds: every rebuild changes the signature, so macOS silently stops honouring earlier permissions. After a rebuild run `tccutil reset AudioCapture local.island.notch` and allow again when a song plays.
 
 ## Notes
 
@@ -45,8 +43,8 @@ Ad-hoc signed builds: every rebuild changes the signature, so macOS silently sto
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely
-./test.sh <state>   # timer, event, expand, collapse, search, query:<text>, close, status, drop, droptarget, nodrop,
-                    # charging, unplug, low, full, headphones, done, reset
+./test.sh <state>   # expand, collapse, search, query:<text>, close, status, drop, droptarget, nodrop,
+                    # charging, unplug, low, full, headphones, reset
 ```
 
 Installed copy: `~/Library/Application Support/Island/Island.app`

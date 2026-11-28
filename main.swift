@@ -2,10 +2,9 @@
 // (MacBook Pro, Oct 2026): home for search, Siri, music and live activities. Built only with Apple frameworks.
 //
 // Idle      just the black notch; it "lifts" slightly when the pointer is over it
-// Compact   wings beside the notch for a live activity (timer, music, event starting soon);
-//           a second activity shows as a separate bubble, like iPhone
-// Notice    drops down for a few seconds (charging, low battery, headphones, timer done)
-// Expanded  click the island: music controls, battery, next event, timers, search and Siri buttons
+// Compact   wings beside the notch while music plays (artwork + live waveform)
+// Notice    drops down for a few seconds (charging, low battery, headphones)
+// Expanded  click the island: music controls, search and Siri buttons
 // Search    click 🔍 or press ⌥Space: apps, files, quick maths, web
 // AirDrop   drag files onto the notch to send them with AirDrop
 // Right-click the island for its settings.
@@ -16,7 +15,6 @@ import IOKit.ps
 import CoreAudio
 import AudioToolbox
 import Accelerate
-import EventKit
 import Carbon
 
 // MARK: - Model
@@ -49,7 +47,6 @@ struct Notice: Equatable {
 }
 
 struct BatteryInfo: Equatable { var percent: Int; var charging: Bool; var onAC: Bool }
-struct EventInfo: Equatable { var title: String; var start: Date; var end: Date }
 
 struct SearchResult: Identifiable, Equatable {
     enum Kind { case app, file, calc, web }
@@ -63,7 +60,7 @@ struct SearchResult: Identifiable, Equatable {
 }
 
 enum IslandState: Equatable { case idle, compact, notice, expanded, search, drop }
-enum Activity: Equatable { case timer, music, event }
+enum Activity: Equatable { case music }
 
 final class IslandModel: ObservableObject {
     // Notch geometry (points), set from the screen.
@@ -74,9 +71,6 @@ final class IslandModel: ObservableObject {
     @Published var artwork: NSImage?
     @Published var artColor: NSColor = .white   // tint for the waveform, taken from the artwork
     @Published var notice: Notice?
-    @Published var timerEnd: Date?
-    @Published var timerTotal: Double = 0
-    @Published var nextEvent: EventInfo?
     @Published var battery: BatteryInfo?
     @Published var now = Date()
 
@@ -91,7 +85,6 @@ final class IslandModel: ObservableObject {
 
     // Settings (right-click menu), remembered between launches.
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
-    @Published var showCalendar = UserDefaults.standard.object(forKey: "showCalendar") as? Bool ?? true
 
     let wing: CGFloat = 54     // narrow enough to clear the menu bar items beside the notch
     let bubbleGap: CGFloat = 8
@@ -99,12 +92,7 @@ final class IslandModel: ObservableObject {
     /// Live activities in priority order. The first fills the island, the second gets a bubble.
     var activities: [Activity] {
         var list: [Activity] = []
-        if let end = timerEnd, end > now { list.append(.timer) }
         if showMusic, nowPlaying?.isPlaying == true { list.append(.music) }
-        if showCalendar, let e = nextEvent {
-            let untilStart = e.start.timeIntervalSince(now)
-            if untilStart <= 10 * 60 && untilStart > -5 * 60 { list.append(.event) }   // 10 min before → 5 min after
-        }
         return list
     }
     var primary: Activity? { activities.first }
@@ -128,7 +116,7 @@ final class IslandModel: ObservableObject {
         case .idle: return CGSize(width: notchWidth + lift.0, height: notchHeight + lift.1)
         case .compact: return CGSize(width: notchWidth + wing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: max(notchWidth + 190, 380), height: notchHeight + 58)
-        case .expanded: return CGSize(width: 480, height: notchHeight + 124)
+        case .expanded: return CGSize(width: 480, height: notchHeight + 84)
         case .search:
             let rows = CGFloat(min(results.count, 6))
             return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
@@ -164,8 +152,6 @@ struct IslandActions {
     var playPause: () -> Void
     var next: () -> Void
     var previous: () -> Void
-    var startTimer: (Int) -> Void
-    var cancelTimer: () -> Void
     var expand: () -> Void
     var openSearch: () -> Void
     var closeSearch: () -> Void
@@ -243,25 +229,14 @@ struct IslandView: View {
 
     @ViewBuilder func compactLeft(_ a: Activity?) -> some View {
         switch a {
-        case .timer: Image(systemName: "timer").foregroundColor(.orange)
         case .music: artworkView(size: 20, corner: 5)
-        case .event: Image(systemName: "calendar").foregroundColor(.red)
         case nil: EmptyView()
         }
     }
 
     @ViewBuilder func compactRight(_ a: Activity?) -> some View {
         switch a {
-        case .timer:
-            Text(timeText(m.timerEnd?.timeIntervalSince(m.now) ?? 0))
-                .font(.system(size: 13, weight: .semibold).monospacedDigit()).foregroundColor(.orange)
         case .music: MusicBars(color: m.artColor)
-        case .event:
-            if let e = m.nextEvent {
-                let mins = Int(ceil(e.start.timeIntervalSince(m.now) / 60))
-                Text(mins > 0 ? "in \(mins)m" : "now")
-                    .font(.system(size: 13, weight: .semibold).monospacedDigit()).foregroundColor(.red)
-            }
         case nil: EmptyView()
         }
     }
@@ -271,14 +246,7 @@ struct IslandView: View {
         ZStack {
             Circle().fill(Color.black)
             switch a {
-            case .timer:
-                let left = m.timerEnd?.timeIntervalSince(m.now) ?? 0
-                Circle().trim(from: 0, to: m.timerTotal > 0 ? left / m.timerTotal : 0)
-                    .stroke(Color.orange, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                    .rotationEffect(.degrees(-90)).padding(4)
-                Image(systemName: "timer").font(.system(size: 11, weight: .semibold)).foregroundColor(.orange)
             case .music: artworkView(size: m.bubbleSize - 10, corner: (m.bubbleSize - 10) / 2)
-            case .event: Image(systemName: "calendar").font(.system(size: 12)).foregroundColor(.red)
             }
         }
         .frame(width: m.bubbleSize, height: m.bubbleSize)
@@ -320,13 +288,6 @@ struct IslandView: View {
             .padding(.horizontal, 2)
 
             if m.showMusic { music } else { Spacer().frame(height: 4) }
-            HStack(spacing: 10) {
-                batteryTile
-                if m.showCalendar { eventTile }
-                Spacer(minLength: 0)
-                timerTile.fixedSize().layoutPriority(1)
-            }
-            .font(.system(size: 12))
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 14)
@@ -373,52 +334,6 @@ struct IslandView: View {
                     Text("Spotify or Apple Music").font(.system(size: 12)).foregroundColor(.gray)
                 }
                 Spacer()
-            }
-        }
-    }
-
-    @ViewBuilder var batteryTile: some View {
-        if let b = m.battery {
-            Tile {
-                Image(systemName: batterySymbol(b))
-                    .foregroundColor(b.charging || b.onAC ? .green : (b.percent <= 20 ? .red : .white))
-                Text("\(b.percent)%").monospacedDigit()
-            }
-        }
-    }
-
-    var eventTile: some View {
-        Tile {
-            Image(systemName: "calendar").foregroundColor(.red)
-            if let e = m.nextEvent {
-                Text(e.title).lineLimit(1)
-                Text(e.start, style: .time).foregroundColor(.gray)
-            } else {
-                Text("No more events today").foregroundColor(.gray).lineLimit(1)
-            }
-        }
-        .frame(maxWidth: 200, alignment: .leading)
-    }
-
-    @ViewBuilder var timerTile: some View {
-        if let end = m.timerEnd, end > m.now {
-            Tile {
-                Image(systemName: "timer").foregroundColor(.orange)
-                Text(timeText(end.timeIntervalSince(m.now))).monospacedDigit().foregroundColor(.orange)
-                IconButton(symbol: "xmark.circle.fill", size: 13) { actions.cancelTimer() }
-            }
-        } else {
-            HStack(spacing: 4) {
-                Image(systemName: "timer").foregroundColor(.orange)
-                ForEach([1, 5, 15, 25], id: \.self) { mins in
-                    Button { actions.startTimer(mins) } label: {
-                        Text("\(mins)m").font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1).fixedSize()
-                            .padding(.horizontal, 7).padding(.vertical, 4)
-                            .background(Capsule().fill(Color.white.opacity(0.14)))
-                    }
-                    .buttonStyle(PressFade())
-                }
             }
         }
     }
@@ -1265,8 +1180,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var silentSince: Date?
     private var lastLevels: [Float] = []
     private let searchEngine = SearchEngine()
-    private let events = EKEventStore()
-    private var calendarAllowed = false
 
     private var screen: NSScreen?
     private var notchCenterX: CGFloat = 0
@@ -1289,8 +1202,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             playPause: { [weak self] in self?.mediaCommand("playpause") },
             next: { [weak self] in self?.mediaCommand("next track") },
             previous: { [weak self] in self?.mediaCommand("previous track") },
-            startTimer: { [weak self] mins in self?.startTimer(minutes: mins) },
-            cancelTimer: { [weak self] in self?.model.timerEnd = nil },
             expand: { [weak self] in self?.expand() },
             openSearch: { [weak self] in self?.openSearch() },
             closeSearch: { [weak self] in self?.closeSearch() },
@@ -1336,7 +1247,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         startBatteryWatch()
         startHeadphoneWatch()
-        startCalendar()
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
         startMusicWatch()
         registerHotKey()
@@ -1559,18 +1469,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func everySecond() {
         ticks += 1
         let now = Date()
-        // Redraw the clock only when something visible counts down (keeps CPU near zero otherwise).
-        let eventSoon = model.nextEvent.map { $0.start.timeIntervalSince(now) < 11 * 60 } ?? false
-        if model.timerEnd != nil || model.expanded || eventSoon || ticks % 30 == 0 { model.now = now }
-
-        if let end = model.timerEnd, end <= now {
-            model.now = now
-            model.timerEnd = nil
-            NSSound(named: "Glass")?.play()
-            show(Notice(symbol: "timer", tint: .orange, title: "Timer Done",
-                        subtitle: "\(Int(model.timerTotal / 60)) min", trailing: "0:00", trailingTint: .orange),
-                 for: 8)
-        }
+        // Redraw the clock only while the music progress bar is on screen (keeps CPU near zero otherwise).
+        if model.expanded || ticks % 30 == 0 { model.now = now }
         // Music normally updates from Spotify/Music's own announcements; poll only as a backup,
         // or every 2 s while the island is open so the progress bar stays exact.
         if (model.expanded && ticks % 2 == 0) || ticks % 30 == 0 { refreshMusic() }
@@ -1635,13 +1535,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let app = model.nowPlaying?.app else { return }
         media.command(verb, app: app)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.refreshMusic() }
-    }
-
-    private func startTimer(minutes: Int) {
-        model.now = Date()
-        model.timerTotal = Double(minutes * 60)
-        model.timerEnd = Date().addingTimeInterval(model.timerTotal)
-        model.now = Date()
     }
 
     // MARK: Notices
@@ -1717,52 +1610,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: Calendar
-
-    private func startCalendar() {
-        guard model.showCalendar else { return }
-        events.requestFullAccessToEvents { [weak self] granted, _ in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.calendarAllowed = granted
-                self.refreshEvents()
-                NotificationCenter.default.addObserver(self, selector: #selector(self.refreshEvents),
-                                                       name: .EKEventStoreChanged, object: self.events)
-                let t = Timer(timeInterval: 60, target: self, selector: #selector(self.refreshEvents),
-                              userInfo: nil, repeats: true)
-                RunLoop.main.add(t, forMode: .common)
-            }
-        }
-    }
-
-    @objc private func refreshEvents() {
-        guard calendarAllowed, model.showCalendar else { model.nextEvent = nil; return }
-        let now = Date()
-        model.now = now
-        let endOfDay = Calendar.current.startOfDay(for: now).addingTimeInterval(86_400)
-        let pred = events.predicateForEvents(withStart: now.addingTimeInterval(-5 * 60), end: endOfDay, calendars: nil)
-        let next = events.events(matching: pred)
-            .filter { !$0.isAllDay && $0.startDate > now.addingTimeInterval(-5 * 60) }
-            .sorted { $0.startDate < $1.startDate }
-            .first
-        model.nextEvent = next.map { EventInfo(title: $0.title ?? "Event", start: $0.startDate, end: $0.endDate) }
-    }
-
     // MARK: Settings (right-click)
 
     private func showSettings(_ event: NSEvent) {
         let menu = NSMenu()
         let music = NSMenuItem(title: "Show Music", action: #selector(toggleMusic), keyEquivalent: "")
         music.state = model.showMusic ? .on : .off
-        let cal = NSMenuItem(title: "Show Calendar", action: #selector(toggleCalendar), keyEquivalent: "")
-        cal.state = model.showCalendar ? .on : .off
         let search = NSMenuItem(title: "Search…  (⌥Space)", action: #selector(searchFromMenu), keyEquivalent: "")
         let off = NSMenuItem(title: "Turn Off Island", action: #selector(turnOff), keyEquivalent: "")
-        for item in [music, cal, search, off] { item.target = self }
+        for item in [music, search, off] { item.target = self }
         menu.addItem(search)
         menu.addItem(.separator())
         menu.addItem(music)
-        menu.addItem(cal)
         menu.addItem(.separator())
         menu.addItem(off)
         NSMenu.popUpContextMenu(menu, with: event, for: host)
@@ -1774,12 +1633,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.showMusic.toggle()
         UserDefaults.standard.set(model.showMusic, forKey: "showMusic")
         refreshMusic()
-    }
-
-    @objc private func toggleCalendar() {
-        model.showCalendar.toggle()
-        UserDefaults.standard.set(model.showCalendar, forKey: "showCalendar")
-        if model.showCalendar && !calendarAllowed { startCalendar() } else { refreshEvents() }
     }
 
     /// Off now and at future logins; ./enable.sh turns it back on.
@@ -1797,9 +1650,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runTest(_ what: String) {
         let b = model.battery ?? BatteryInfo(percent: 80, charging: true, onAC: true)
         switch what {
-        case "timer": startTimer(minutes: 1)
-        case "event": model.nextEvent = EventInfo(title: "Team Standup", start: Date().addingTimeInterval(8 * 60),
-                                                  end: Date().addingTimeInterval(38 * 60))
         case "expand": expand()
         case "collapse": model.expanded = false
         case "search": openSearch()
@@ -1816,14 +1666,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  subtitle: "", trailing: "100%", trailingTint: .green), for: 3)
         case "headphones": show(Notice(symbol: "airpodspro", tint: .white, title: "Pavan's AirPods Pro",
                                        subtitle: "Connected", trailing: "L 84%  R 80%", trailingTint: .green), for: 4)
-        case "done": model.timerTotal = 60; model.timerEnd = Date().addingTimeInterval(-1); everySecond()
         case "close": closeSearch(restoreFocus: false)
         case "status":
             let text = "tap=\(audioTap.isRunning) [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
-        case "reset": model.timerEnd = nil; refreshEvents(); model.expanded = false; model.dropping = false
+        case "reset": model.expanded = false; model.dropping = false
             closeSearch(restoreFocus: false)
         default:
             if what.hasPrefix("query:") { runSearch(String(what.dropFirst(6))) }
