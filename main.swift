@@ -522,9 +522,11 @@ struct MusicBars: NSViewRepresentable {
             bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)   // grows up and down from the middle
             v.layer?.addSublayer(bar)
         }
-        WaveformDriver.shared.attach(v.layer?.sublayers ?? [])
+        WaveformDriver.shared.attach(v)
         return v
     }
+
+    static func dismantleNSView(_ v: NSView, coordinator: ()) { WaveformDriver.shared.detach(v) }
 
     /// Looping idle rhythm for one bar (used when live audio levels aren't available).
     static func idleAnimation(_ i: Int) -> CAAnimation {
@@ -643,41 +645,57 @@ struct Marquee: NSViewRepresentable {
 }
 
 /// Moves the waveform bars: live from audio levels when available, idle loop otherwise.
+/// Every set of bars on screen is driven (closed island, hover peek, open island). Driving only
+/// the newest set froze the bars whenever SwiftUI brought an older set back during a quick
+/// hover or open/close.
 final class WaveformDriver {
     static let shared = WaveformDriver()
-    private var bars: [CALayer] = []
+    private var views: [Weak] = []
     private(set) var live = false
 
-    func attach(_ layers: [CALayer]) {
-        bars = layers
-        apply()
+    private final class Weak { weak var view: NSView?; init(_ v: NSView) { view = v } }
+    private var allBars: [[CALayer]] {
+        views.compactMap { $0.view?.layer?.sublayers }
     }
+
+    func attach(_ view: NSView) {
+        views.removeAll { $0.view == nil || $0.view === view }
+        views.append(Weak(view))
+        apply(view.layer?.sublayers ?? [])
+    }
+
+    func detach(_ view: NSView) { views.removeAll { $0.view == nil || $0.view === view } }
 
     func setLive(_ on: Bool) {
         guard on != live else { return }
         live = on
-        apply()
+        allBars.forEach(apply)
     }
 
-    private func apply() {
+    private func apply(_ bars: [CALayer]) {
         for (i, bar) in bars.enumerated() {
             if live {
                 bar.removeAnimation(forKey: "wave")
             } else if bar.animation(forKey: "wave") == nil {
+                bar.transform = CATransform3DIdentity
                 bar.add(MusicBars.idleAnimation(i), forKey: "wave")
             }
         }
     }
 
-    /// Levels 0…1 for each bar, ~30 times a second.
+    /// Levels 0…1 for each bar, ~45 times a second.
     func show(_ levels: [Float]) {
-        guard live, !bars.isEmpty else { return }
+        guard live else { return }
+        let sets = allBars
+        guard !sets.isEmpty else { return }
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.07)      // glide between readings
+        CATransaction.setAnimationDuration(0.05)      // glide between readings
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
-        for (i, bar) in bars.enumerated() where i < levels.count {
-            let scale = CGFloat(0.18 + 0.82 * min(max(levels[i], 0), 1))
-            bar.transform = CATransform3DMakeScale(1, scale, 1)
+        for bars in sets {
+            for (i, bar) in bars.enumerated() where i < levels.count {
+                let scale = CGFloat(0.12 + 0.88 * min(max(levels[i], 0), 1))
+                bar.transform = CATransform3DMakeScale(1, scale, 1)
+            }
         }
         CATransaction.commit()
     }
@@ -706,7 +724,8 @@ final class AudioLevelTap {
     }()
     private var samples: [Float] = []
     private var sampleRate: Double = 48_000
-    private var peaks = [Float](repeating: 1e-4, count: 6)
+    private var ceilingDB = [Float](repeating: -40, count: 6)   // recent loudest, per band
+    private var averageDB = [Float](repeating: -60, count: 6)   // slower running average (for beats)
     private var smoothed = [Float](repeating: 0, count: 6)
     private var lastSent = Date.distantPast
 
@@ -786,7 +805,11 @@ final class AudioLevelTap {
         if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
         tapID = AudioObjectID(kAudioObjectUnknown)
         bundleID = nil
-        queue.async { self.samples.removeAll(); self.smoothed = [Float](repeating: 0, count: 6) }
+        queue.async {
+            self.samples.removeAll()
+            self.smoothed = [Float](repeating: 0, count: 6)
+            self.averageDB = [Float](repeating: -60, count: 6)
+        }
     }
 
     // MARK: Audio thread
@@ -847,18 +870,28 @@ final class AudioLevelTap {
             var sum: Float = 0
             vDSP_sve(Array(mags[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
             let energy = sqrt(sum / Float(hi - lo))
-            // Auto-gain per band: compare with a slowly falling recent peak (like iPhone's meter).
-            // During silence the peaks are held, so the gain doesn't creep up on hiss.
-            if !silent { peaks[b] = max(energy, peaks[b] * 0.9985, 1e-4) }
-            let level = silent ? 0 : energy / peaks[b]
-            // Fast rise, gentle fall.
-            smoothed[b] = level > smoothed[b] ? smoothed[b] + (level - smoothed[b]) * 0.6
-                                              : smoothed[b] * 0.82
+            let db = 20 * log10(energy + 1e-9)
+            var level: Float = 0
+            if !silent {
+                // Loudness on a decibel scale inside a moving 24 dB window under the band's recent
+                // peak. (Plain ratios bunched most readings near the bottom, so bars looked lazy.)
+                ceilingDB[b] = max(db, ceilingDB[b] - 0.03)          // peak falls ~2.7 dB/s
+                averageDB[b] += (db - averageDB[b]) * 0.05           // ~0.2 s average
+                level = (db - (ceilingDB[b] - 24)) / 24
+                level = min(max(level, 0), 1)
+                level = pow(level, 1.4)                             // quiet parts low, hits high
+                // Beat kick: a sudden jump above the running average pushes the bar up extra.
+                let jump = db - averageDB[b]
+                if jump > 3 { level = min(1, level + (jump - 3) / 12) }
+            }
+            // Snappy rise, quick but visible fall.
+            smoothed[b] = level > smoothed[b] ? smoothed[b] + (level - smoothed[b]) * 0.75
+                                              : smoothed[b] + (level - smoothed[b]) * 0.25
             levels[b] = smoothed[b]
         }
 
         let now = Date()
-        guard now.timeIntervalSince(lastSent) >= 1.0 / 30 else { return }   // UI at ~30 fps
+        guard now.timeIntervalSince(lastSent) >= 1.0 / 45 else { return }   // UI at ~45 fps
         lastSent = now
         // iPhone-like layout: loudest bands in the middle bars.
         let order = [4, 2, 0, 1, 3, 5]
