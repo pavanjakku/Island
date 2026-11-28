@@ -610,15 +610,18 @@ struct SongProgress: View {
                         .shadow(color: tint.opacity(0.45), radius: 3)
                     Circle()
                         .fill(Color.white)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6, height: 6)
                         .scaleEffect(playing ? 1 + 0.12 * sin(t * 3.2) : 1)            // gentle breathing
                         .shadow(color: tint.opacity(0.9), radius: playing ? 3 + 1.5 * sin(t * 3.2) : 2)
-                        .offset(x: w - 3.5)
+                        .offset(x: w - 3)
                 }
+                // Keep everything centred on the bar's own line (the handle is taller than the bar;
+                // without this the bar sat 2 pt below the times).
+                .frame(width: g.size.width, height: g.size.height)
                 .animation(playing ? .linear(duration: 1) : .easeOut(duration: 0.25), value: f)
             }
         }
-        .frame(height: 3)
+        .frame(height: 2)
     }
 }
 
