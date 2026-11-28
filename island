@@ -1,0 +1,19 @@
+#!/bin/zsh
+# Put your own Live Activity on the Dynamic Island (from Terminal or a Shortcuts "Run Shell Script").
+#
+#   island show "Exporting video" 45            # title + progress (0-100)
+#   island show "Backup running" "" externaldrive "Disk 2"   # no progress, SF Symbol, short detail
+#   island done "Export finished"               # tick alert, activity removed
+#   island clear                                # remove it
+#
+# Arguments: action, title, progress (0-100 or empty), SF Symbol name (optional), detail (optional).
+osascript -l JavaScript - "$@" <<'JS' >/dev/null
+function run(argv) {
+  ObjC.import('Foundation');
+  var p = (argv.length > 2 && argv[2] !== '') ? Number(argv[2]) : null;
+  var o = { action: argv[0] || 'show', title: argv[1] || '', progress: (p === null || isNaN(p)) ? null : p,
+            symbol: argv[3] || '', detail: argv[4] || '' };
+  $.NSDistributedNotificationCenter.defaultCenter
+    .postNotificationNameObjectUserInfoDeliverImmediately('local.island.activity', JSON.stringify(o), $(), true);
+}
+JS

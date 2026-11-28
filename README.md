@@ -8,7 +8,9 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 |---|---|---|
 | **Idle** | nothing going on | just the black notch; it lifts slightly when the pointer rests on it for 1 s |
 | **Compact** | music playing | wings beside the notch: artwork + iPhone-style waveform that moves with the music (bass in the middle bars), tinted with the album colour. Rest the pointer on it (1 s, so passing over it does nothing; change with `defaults write local.island.notch hoverDelay -float 1.2`) to peek: the island widens to show the song title (left) and artist (right); long titles and every artist name scroll right-to-left in a continuous loop |
-| **Notice** | charger in/out · fully charged · low battery 20/10/5% · Bluetooth headphones connected (with battery) | shown in the closed island for a few seconds, iPhone-style: icon + label left of the camera, % right of it |
+| **Download** | a file downloading in Brave/Chrome/Safari/Firefox (in ~/Downloads) | closed island: blue progress ring + %; open island: a row with name and progress bar; "Downloaded ✓" when done |
+| **Your activity** | `island show "Title" 45` from Terminal or a Shortcut | closed island: ring + %; open island: a row with progress; `island done "…"` shows ✓ and removes it |
+| **Notice** | charger in/out · fully charged · low battery 20/10/5% · Low Power Mode on/off · Bluetooth headphones connected (with battery) | shown in the closed island for a few seconds, iPhone-style: icon + label left of the camera, % right of it |
 | **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title and live waveform on top, progress below, then shuffle · ⏮ ⏯ ⏭ · output device (AirPods, speakers… click to switch). Closes when the pointer leaves |
 | **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes |
 
@@ -19,6 +21,21 @@ Right-click the island: **Search…**, **Show Music**, **Turn Off Dynamic Island
 - **Answer phone calls** and **accept incoming AirDrop requests**: macOS keeps these private to Apple's apps.
 - **Other apps' Live Activities**: there's no public way for an app like this to receive them.
 - **Siri inside the island**: the Siri button opens Siri instead.
+
+## Your own Live Activities
+
+Any script or Shortcut can put an activity on the island with the `island` command
+(installed at `~/Library/Application Support/Island.noindex/island`):
+
+```bash
+island show "Exporting video" 45                     # title + progress 0-100
+island show "Backup running" "" externaldrive "Disk 2"  # no %, SF Symbol, short detail
+island done "Export finished"                        # ✓ alert, then removed
+island clear                                         # remove it
+```
+
+In Shortcuts: add **Run Shell Script** with `"$HOME/Library/Application Support/Island.noindex/island" show "My task" 50`.
+Activities not updated for 10 minutes disappear on their own. Priority beside the notch: your activity › download › music.
 
 ## Permissions (asked once)
 
@@ -42,7 +59,8 @@ Ad-hoc signed builds: every rebuild changes the signature, so macOS silently sto
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely
-./test.sh <state>   # expand, collapse, search, query:<text>, close, status, stall,
+./test.sh <state>   # expand, collapse, search, query:<text>, close, status, stall, lowpower,
+                    # download, downloadunknown, nodownload,
                     # charging, unplug, low, full, headphones, reset
 ```
 

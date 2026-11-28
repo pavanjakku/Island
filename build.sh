@@ -29,6 +29,7 @@ rm -rf "$HOME/Library/Application Support/Island/Island.app"   # old location (w
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents"
 rm -rf "$APP"
 cp -R build/Island.app "$APP"
+cp island "$DEST/island"   # the island command for Shortcuts/Terminal
 rm -rf build
 
 cat > "$PLIST" <<EOF

@@ -60,7 +60,24 @@ struct SearchResult: Identifiable, Equatable {
 }
 
 enum IslandState: Equatable { case idle, compact, notice, expanded, search }
-enum Activity: Equatable { case music }
+enum Activity: Equatable { case custom, download, music }
+
+/// A file downloading in a browser (Chrome/Brave .crdownload, Safari .download, Firefox .part).
+struct DownloadInfo: Equatable {
+    var name: String
+    var fraction: Double?        // 0…1 when the browser reports it, else nil
+    var bytes: Int64
+    var count: Int               // downloads in progress
+}
+
+/// An activity posted from Shortcuts or Terminal with the `island` command.
+struct CustomActivity: Equatable {
+    var title: String
+    var symbol: String
+    var fraction: Double?        // 0…1, or nil for no progress
+    var detail: String
+    var updated: Date
+}
 
 final class IslandModel: ObservableObject {
     // Notch geometry (points), set from the screen.
@@ -74,6 +91,8 @@ final class IslandModel: ObservableObject {
     @Published var outputKind: UInt32 = 0
     @Published var notice: Notice?
     @Published var battery: BatteryInfo?
+    @Published var download: DownloadInfo?
+    @Published var custom: CustomActivity?
     @Published var now = Date()
 
     @Published var expanded = false
@@ -95,9 +114,12 @@ final class IslandModel: ObservableObject {
     /// Pointer resting on the closed island while music shows: reveal title and artist.
     var showsSongPeek: Bool { lifted && primary == .music }
 
-    /// Live activities shown beside the notch (currently just music).
+    /// Live activities shown beside the notch, most important first. Short-lived ones (your own
+    /// activity, a download) take the island while they run; music comes back afterwards.
     var activities: [Activity] {
         var list: [Activity] = []
+        if custom != nil { list.append(.custom) }
+        if download != nil { list.append(.download) }
         if showMusic, nowPlaying?.isPlaying == true { list.append(.music) }
         return list
     }
@@ -121,7 +143,8 @@ final class IslandModel: ObservableObject {
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
             let musicHeight: CGFloat = showMusic ? (nowPlaying == nil ? 72 : 126) : 30
-            return CGSize(width: 360, height: notchHeight + musicHeight)
+            let rows = CGFloat((custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
+            return CGSize(width: 360, height: notchHeight + musicHeight + rows * 34)
         case .search:
             let rows = CGFloat(min(results.count, 6))
             return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
@@ -265,6 +288,10 @@ struct IslandView: View {
     @ViewBuilder func compactLeft(_ a: Activity?) -> some View {
         switch a {
         case .music: artworkView(size: 20, corner: 5)
+        case .download:
+            ProgressRing(fraction: m.download?.fraction, symbol: "arrow.down", tint: .blue)
+        case .custom:
+            if let c = m.custom { ProgressRing(fraction: c.fraction, symbol: c.symbol, tint: .cyan) }
         case nil: EmptyView()
         }
     }
@@ -272,8 +299,57 @@ struct IslandView: View {
     @ViewBuilder func compactRight(_ a: Activity?) -> some View {
         switch a {
         case .music: MusicBars(color: m.artColor)
+        case .download:
+            if let d = m.download { compactValue(downloadValue(d), tint: .blue) }
+        case .custom:
+            if let c = m.custom { compactValue(customValue(c), tint: .cyan) }
         case nil: EmptyView()
         }
+    }
+
+    func compactValue(_ text: String, tint: Color) -> some View {
+        Text(text).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(tint)
+            .lineLimit(1).minimumScaleFactor(0.7)
+    }
+
+    func downloadValue(_ d: DownloadInfo) -> String {
+        if let f = d.fraction { return "\(Int((f * 100).rounded()))%" }
+        return ByteCountFormatter.string(fromByteCount: d.bytes, countStyle: .file)
+    }
+
+    func customValue(_ c: CustomActivity) -> String {
+        if let f = c.fraction { return "\(Int((f * 100).rounded()))%" }
+        return c.detail
+    }
+
+    // MARK: Activity rows (open island)
+
+    @ViewBuilder var activityRows: some View {
+        if let c = m.custom {
+            activityRow(symbol: c.symbol, tint: .cyan, title: c.title, fraction: c.fraction,
+                        value: customValue(c), fractionKnown: c.fraction != nil)
+        }
+        if let d = m.download {
+            activityRow(symbol: "arrow.down", tint: .blue,
+                        title: d.count > 1 ? "\(d.name) +\(d.count - 1) more" : d.name,
+                        fraction: d.fraction, value: downloadValue(d), fractionKnown: d.fraction != nil)
+        }
+    }
+
+    func activityRow(symbol: String, tint: Color, title: String, fraction: Double?, value: String,
+                     fractionKnown: Bool) -> some View {
+        HStack(spacing: 10) {
+            ProgressRing(fraction: fraction, symbol: symbol, tint: tint)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 6)
+                    Text(value).font(.system(size: 11).monospacedDigit()).foregroundColor(.gray)
+                }
+                if fractionKnown { ProgressBar(fraction: fraction ?? 0).frame(height: 3) }
+            }
+        }
+        .frame(height: 26)
     }
 
     // MARK: Notice
@@ -311,6 +387,7 @@ struct IslandView: View {
             .frame(height: m.notchHeight - 6)
             .padding(.horizontal, 2)
 
+            activityRows
             if m.showMusic { music } else { Spacer().frame(height: 4) }
         }
         .padding(.horizontal, 16)
@@ -431,6 +508,30 @@ struct IslandView: View {
     }
 }
 
+
+/// Small circular progress ring with a symbol inside (spins gently when progress is unknown).
+struct ProgressRing: View {
+    let fraction: Double?
+    let symbol: String
+    let tint: Color
+    var body: some View {
+        ZStack {
+            Circle().stroke(tint.opacity(0.25), lineWidth: 2.2)
+            if let f = fraction {
+                Circle().trim(from: 0, to: max(0.02, min(f, 1)))
+                    .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.easeOut(duration: 0.3), value: f)
+            } else {
+                Circle().trim(from: 0, to: 0.25)
+                    .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            Image(systemName: symbol).font(.system(size: 8, weight: .bold)).foregroundColor(tint)
+        }
+        .frame(width: 18, height: 18)
+    }
+}
 
 struct IconButton: View {
     let symbol: String
@@ -1205,6 +1306,93 @@ final class MediaWatcher {
     }
 }
 
+// MARK: - Downloads (watches ~/Downloads; macOS asks once for access to the folder)
+
+final class DownloadWatcher {
+    var onChange: ((DownloadInfo?) -> Void)?
+    var onFinished: ((String) -> Void)?
+
+    private let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+    private var source: DispatchSourceFileSystemObject?
+    private var poll: Timer?
+    private var inProgress: [String: URL] = [:]      // in-progress file name → URL
+    private static let suffixes = [".crdownload", ".download", ".part"]
+
+    func start() {
+        let fd = open(folder.path, O_EVTONLY)
+        if fd >= 0 {
+            let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename],
+                                                                queue: .main)
+            src.setEventHandler { [weak self] in self?.scan() }
+            src.setCancelHandler { close(fd) }
+            src.resume()
+            source = src
+        }
+        scan()
+    }
+
+    /// Final file name for an in-progress one ("Movie.mp4.crdownload" → "Movie.mp4").
+    private func finalName(_ name: String) -> String {
+        for s in Self.suffixes where name.hasSuffix(s) { return String(name.dropLast(s.count)) }
+        return name
+    }
+
+    private func scan() {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        var now: [String: URL] = [:]
+        for n in names where Self.suffixes.contains(where: { n.hasSuffix($0) }) {
+            now[n] = folder.appendingPathComponent(n)
+        }
+        // Finished = an in-progress file vanished and its final file is there.
+        for (old, _) in inProgress where now[old] == nil {
+            let done = finalName(old)
+            if names.contains(done) { onFinished?(done) }
+        }
+        inProgress = now
+        if now.isEmpty {
+            poll?.invalidate(); poll = nil
+            onChange?(nil)
+        } else {
+            if poll == nil {
+                let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.update() }
+                RunLoop.main.add(t, forMode: .common)
+                poll = t
+            }
+            update()
+        }
+    }
+
+    private func update() {
+        // Show the download that most recently changed.
+        let items = inProgress.values.map { url -> (URL, Date) in
+            let d = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            return (url, d ?? .distantPast)
+        }
+        guard let (url, _) = items.max(by: { $0.1 < $1.1 }) else { onChange?(nil); return }
+        var name = finalName(url.lastPathComponent)
+        if name.hasPrefix("Unconfirmed ") { name = "Downloading…" }
+        let (fraction, bytes) = progress(of: url)
+        onChange?(DownloadInfo(name: name, fraction: fraction, bytes: bytes, count: inProgress.count))
+    }
+
+    /// Browsers publish progress on the file for Finder's progress bar; read the same value.
+    private func progress(of url: URL) -> (Double?, Int64) {
+        if url.pathExtension == "download" {                     // Safari: a bundle with Info.plist
+            let info = NSDictionary(contentsOf: url.appendingPathComponent("Info.plist"))
+            let so = (info?["DownloadEntryProgressBytesSoFar"] as? NSNumber)?.int64Value ?? 0
+            let total = (info?["DownloadEntryProgressTotalToLoad"] as? NSNumber)?.int64Value ?? 0
+            return (total > 0 ? Double(so) / Double(total) : nil, so)
+        }
+        let bytes = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        var buf = [CChar](repeating: 0, count: 64)
+        let n = getxattr(url.path, "com.apple.progress.fractionCompleted", &buf, buf.count - 1, 0, 0)
+        if n > 0, let f = Double(String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)), f >= 0 {
+            return (min(f, 1), bytes)
+        }
+        return (nil, bytes)
+    }
+}
+
 // MARK: - Battery (IOKit power sources)
 
 func readBattery() -> BatteryInfo? {
@@ -1373,6 +1561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: IslandPanel!
     private var host: IslandHostingView<IslandView>!
     private let media = MediaWatcher()
+    private let downloads = DownloadWatcher()
     private let audioTap = AudioLevelTap()
     private var silentSince: Date?
     private var lastTapRestart = Date.distantPast
@@ -1444,6 +1633,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         RunLoop.main.add(tick, forMode: .common)
 
         startBatteryWatch()
+        startDownloadWatch()
+        startCustomActivities()
+        startLowPowerWatch()
         startHeadphoneWatch()
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
         updateOutputInfo()
@@ -1794,6 +1986,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Battery
 
+    // MARK: Downloads
+
+    private func startDownloadWatch() {
+        downloads.onChange = { [weak self] d in
+            guard let self, self.model.download != d else { return }
+            self.model.download = d
+        }
+        downloads.onFinished = { [weak self] name in
+            self?.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Downloaded", subtitle: "",
+                              trailing: name, trailingTint: .white), for: 3)
+        }
+        downloads.start()
+    }
+
+    // MARK: Your own activities (`island` command, Shortcuts)
+
+    private var customExpiry: Timer?
+
+    /// Listens for `island show|done|clear …` (see the `island` script in the project).
+    private func startCustomActivities() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("local.island.activity"), object: nil, queue: .main) { [weak self] n in
+            guard let self, let json = (n.object as? String)?.data(using: .utf8),
+                  let d = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return }
+            let action = d["action"] as? String ?? "show"
+            let title = (d["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Activity"
+            let symbolName = (d["symbol"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "bolt.fill"
+            let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) != nil ? symbolName : "bolt.fill"
+            switch action {
+            case "clear":
+                self.model.custom = nil
+            case "done":
+                self.model.custom = nil
+                self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Done", subtitle: "",
+                                 trailing: title, trailingTint: .white), for: 3)
+            default:
+                let pct = (d["progress"] as? NSNumber)?.doubleValue
+                self.model.custom = CustomActivity(title: title, symbol: symbol,
+                                                   fraction: pct.map { min(max($0, 0), 100) / 100 },
+                                                   detail: d["detail"] as? String ?? "", updated: Date())
+                // Forgotten activities disappear after 10 minutes without an update.
+                self.customExpiry?.invalidate()
+                self.customExpiry = Timer.scheduledTimer(withTimeInterval: 600, repeats: false) { [weak self] _ in
+                    self?.model.custom = nil
+                }
+            }
+        }
+    }
+
+    // MARK: Low Power Mode
+
+    private func startLowPowerWatch() {
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil,
+                                               queue: .main) { [weak self] _ in self?.lowPowerChanged() }
+    }
+
+    private func lowPowerChanged() {
+        let on = ProcessInfo.processInfo.isLowPowerModeEnabled
+        show(Notice(symbol: on ? "battery.25percent" : "battery.100percent", tint: on ? .yellow : .white,
+                    title: "Low Power", subtitle: "", trailing: on ? "On" : "Off",
+                    trailingTint: on ? .yellow : .gray), for: 3)
+    }
+
     private func startBatteryWatch() {
         lastBattery = readBattery()
         model.battery = lastBattery
@@ -1906,6 +2161,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                    trailing: "\(b.percent)%"), for: 3)
         case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
                                 subtitle: "", trailing: "20%", trailingTint: .red), for: 6)
+        case "lowpower": lowPowerChanged()
+        case "download": model.download = DownloadInfo(name: "macOS-Wallpapers.zip", fraction: 0.42, bytes: 42_000_000, count: 1)
+        case "downloadunknown": model.download = DownloadInfo(name: "video.mp4", fraction: nil, bytes: 128_400_000, count: 2)
+        case "nodownload": model.download = nil
         case "full": show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Charged",
                                  subtitle: "", trailing: "100%", trailingTint: .green), for: 3)
         case "headphones": show(Notice(symbol: "airpodspro", tint: .white, title: "Connected",
