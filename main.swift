@@ -1613,6 +1613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastBattery: BatteryInfo?
     private var lastOutput: String?
     private var lastOutputBluetooth = false
+    private var lastOutputID = AudioObjectID(0)
     private var userPickedOutputAt = Date.distantPast
     /// Pause music when headphones disconnect, like iPhone (right-click setting).
     private var pauseOnDisconnect: Bool { UserDefaults.standard.object(forKey: "pauseOnDisconnect") as? Bool ?? true }
@@ -2132,6 +2133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let current = defaultOutputDevice()
         lastOutput = current?.name                   // no notice for whatever is already connected
         lastOutputBluetooth = current?.bluetooth ?? false
+        lastOutputID = defaultOutputID()
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
                                               mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
@@ -2144,8 +2146,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let dev = defaultOutputDevice()
         // Headphones gone (e.g. AirPods moved to the iPhone) and macOS fell back to the speakers:
         // pause first, before anything else, so as little sound as possible leaks out loud.
+        // Only when they really went away: if the headphones are still connected to the Mac,
+        // you picked the speakers yourself (Control Centre, Sound settings) — keep playing.
         if let dev, dev.name != lastOutput, lastOutputBluetooth, !dev.bluetooth,
-           Date().timeIntervalSince(userPickedOutputAt) > 3 {
+           Date().timeIntervalSince(userPickedOutputAt) > 3, !deviceStillConnected(lastOutputID) {
             pauseForDisconnect(previous: lastOutput ?? "Headphones")
         }
         updateOutputInfo()
@@ -2153,6 +2157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let dev, dev.name != lastOutput else { return }
         lastOutput = dev.name
         lastOutputBluetooth = dev.bluetooth
+        lastOutputID = defaultOutputID()
         guard dev.bluetooth else { return }
         var n = Notice(symbol: headphoneSymbol(dev.name), tint: .white, title: "Connected", subtitle: dev.name)
         show(n, for: 4)
@@ -2165,6 +2170,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.model.notice = n
             }
         }
+    }
+
+    /// Is this audio device still attached and usable as an output?
+    private func deviceStillConnected(_ id: AudioObjectID) -> Bool {
+        guard id != 0, outputDevices().contains(where: { $0.id == id }) else { return false }
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsAlive,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &alive) == noErr else { return false }
+        return alive != 0
     }
 
     /// Pauses Spotify/Apple Music when headphones disconnect, like iPhone.

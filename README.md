@@ -16,7 +16,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 
 Right-click the island: **Search…**, **Show Music**, **Live Music Bars (listens to audio)**, **Pause When Headphones Disconnect**, **Turn Off Dynamic Island**. Turning Live Music Bars off stops all audio listening (bars loop an idle animation instead).
 
-**Auto-pause (on by default):** when Bluetooth headphones disconnect while Spotify/Apple Music plays (e.g. AirPods move to the iPhone) and macOS falls back to the speakers, the music pauses, like iPhone. Switching output yourself with the island's output button doesn't pause.
+**Auto-pause (on by default):** when Bluetooth headphones disconnect while Spotify/Apple Music plays (e.g. AirPods move to the iPhone) and macOS falls back to the speakers, the music pauses, like iPhone. Switching output yourself (Control Centre, Sound settings or the island’s output button) doesn’t pause — it only pauses when the headphones are no longer connected to the Mac.
 
 ## What Apple's version does that this can't
 
