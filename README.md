@@ -51,6 +51,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 
 - Music: Spotify and Apple Music only (recent macOS blocks reading browser/YouTube playback). Updates come from the players' own announcements, not constant polling.
 - CPU: about 1.5% idle, ~3.5% while music plays with live bars (audio analysed with Accelerate's FFT; bars are Core Animation layers). ~100 MB memory.
+- The audio listener is clocked from the built-in speakers (silently), never from the AirPods, so it doesn't keep headphones "in use" and AirPods can still switch automatically to the iPhone.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
 - Downloads idle for 30 s (paused Safari downloads, a crashed browser's leftovers) are hidden.
 - Only on a screen with a notch; hides on displays without one, while the screen saver runs, or when the Mac is locked.

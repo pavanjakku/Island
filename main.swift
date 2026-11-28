@@ -858,7 +858,11 @@ final class AudioLevelTap {
         guard tapStatus == noErr else { return false }
         tapID = tap
 
-        guard let outputUID = defaultOutputUID() else { stop(); return false }
+        // The meter only needs a clock. Use the Mac's built-in speakers (silently — nothing is
+        // played) rather than the current output: clocking from the AirPods kept them "in use"
+        // by the Mac, which stopped them switching to the iPhone automatically.
+        guard let outputUID = builtInOutputUID() ?? defaultOutputUID() else { stop(); return false }
+        startLog += " clock=\(outputUID.contains("BuiltIn") ? "built-in" : "output")"
         let aggregate: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Island Level Meter",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
@@ -1021,6 +1025,18 @@ final class AudioLevelTap {
             guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &name) == noErr, let n = name else { return false }
             return (n.takeRetainedValue() as String).hasPrefix(bundlePrefix)
         }
+    }
+
+    /// UID of the Mac's built-in speakers, if any.
+    private func builtInOutputUID() -> String? {
+        guard let dev = outputDevices().first(where: { $0.kind == kAudioDeviceTransportTypeBuiltIn }) else { return nil }
+        var uid: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(dev.id, &addr, 0, nil, &size, &uid) == noErr, let u = uid else { return nil }
+        return u.takeRetainedValue() as String
     }
 
     private func defaultOutputUID() -> String? {
