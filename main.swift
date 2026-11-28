@@ -108,6 +108,10 @@ final class IslandModel: ObservableObject {
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
 
     let wing: CGFloat = 54     // narrow enough to clear the menu bar items beside the notch
+    let musicWing: CGFloat = 36   // music needs less: just the artwork and the slim bars
+
+    /// Wing width beside the notch for what's showing (music is slimmer than % readouts).
+    var activeWing: CGFloat { primary == .music ? musicWing : wing }
     let noticeWing: CGFloat = 100   // alerts (charging, AirPods…) widen the closed island briefly
     let hoverWing: CGFloat = 130    // pointer resting on the island during music: room for the song name
 
@@ -139,7 +143,7 @@ final class IslandModel: ObservableObject {
         case .idle: return CGSize(width: notchWidth + lift.0, height: notchHeight + lift.1)
         case .compact:
             if showsSongPeek { return CGSize(width: notchWidth + hoverWing * 2, height: notchHeight + lift.1) }
-            return CGSize(width: notchWidth + wing * 2 + lift.0, height: notchHeight + lift.1)
+            return CGSize(width: notchWidth + activeWing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
             let musicHeight: CGFloat = showMusic ? (nowPlaying == nil ? 72 : 126) : 30
@@ -278,9 +282,9 @@ struct IslandView: View {
 
     var compactActivity: some View {
         HStack(spacing: 0) {
-            compactLeft(m.primary).frame(width: m.wing - 10, alignment: .leading).padding(.leading, 10)
+            compactLeft(m.primary).frame(width: m.activeWing - 8, alignment: .leading).padding(.leading, 8)
             Spacer(minLength: m.notchWidth)
-            compactRight(m.primary).frame(width: m.wing - 10, alignment: .trailing).padding(.trailing, 10)
+            compactRight(m.primary).frame(width: m.activeWing - 8, alignment: .trailing).padding(.trailing, 8)
         }
         .frame(height: m.notchHeight)
     }
