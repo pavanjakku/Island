@@ -2201,42 +2201,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showSettings(_ event: NSEvent) {
         let menu = NSMenu()
-        let music = NSMenuItem(title: "Show Music", action: #selector(toggleMusic), keyEquivalent: "")
-        music.state = model.showMusic ? .on : .off
-        let search = NSMenuItem(title: "Search…  (⌥Space)", action: #selector(searchFromMenu), keyEquivalent: "")
-        let pause = NSMenuItem(title: "Pause When Headphones Disconnect", action: #selector(togglePauseOnDisconnect),
-                               keyEquivalent: "")
-        pause.state = pauseOnDisconnect ? .on : .off
-        let off = NSMenuItem(title: "Turn Off Dynamic Island", action: #selector(turnOff), keyEquivalent: "")
         let live = NSMenuItem(title: "Live Music Bars (listens to audio)", action: #selector(toggleLiveBars),
                               keyEquivalent: "")
         live.state = liveBars ? .on : .off
-        for item in [music, live, pause, search, off] { item.target = self }
-        menu.addItem(search)
-        menu.addItem(.separator())
-        menu.addItem(music)
+        let off = NSMenuItem(title: "Turn Off Dynamic Island", action: #selector(turnOff), keyEquivalent: "")
+        for item in [live, off] { item.target = self }
         menu.addItem(live)
-        menu.addItem(pause)
         menu.addItem(.separator())
         menu.addItem(off)
         NSMenu.popUpContextMenu(menu, with: event, for: host)
     }
 
-    @objc private func searchFromMenu() { openSearch() }
-
     @objc private func toggleLiveBars() {
         UserDefaults.standard.set(!liveBars, forKey: "liveBars")
         updateAudioTap()                      // stops or starts listening straight away
-    }
-
-    @objc private func togglePauseOnDisconnect() {
-        UserDefaults.standard.set(!pauseOnDisconnect, forKey: "pauseOnDisconnect")
-    }
-
-    @objc private func toggleMusic() {
-        model.showMusic.toggle()
-        UserDefaults.standard.set(model.showMusic, forKey: "showMusic")
-        refreshMusic()
     }
 
     /// Off now and at future logins; ./enable.sh turns it back on.
