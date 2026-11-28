@@ -7,7 +7,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | State | When | What you see |
 |---|---|---|
 | **Idle** | nothing going on | just the black notch; it lifts slightly when the pointer is on it |
-| **Compact** | a live activity: timer · music playing · event within 10 min | wings beside the notch (`⏱ 4:59`, artwork + bouncing bars, `📅 in 8m`) |
+| **Compact** | a live activity: timer · music playing · event within 10 min | wings beside the notch (`⏱ 4:59`, artwork + iPhone-style waveform tinted with the album colour, `📅 in 8m`) |
 | **Two activities** | e.g. timer + music | the second becomes a separate **bubble**, left of the notch |
 | **Notice** | charger in/out · fully charged · low battery 20/10/5% · Bluetooth headphones connected (with battery) · timer done (with sound) | drops down for a few seconds |
 | **Expanded** | **click** the island (or the bubble) | 🔍 search · Siri · music with artwork, progress, ⏮ ⏯ ⏭ · battery · next event · timers 1/5/15/25 min. Closes when the pointer leaves |

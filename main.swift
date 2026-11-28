@@ -70,6 +70,7 @@ final class IslandModel: ObservableObject {
 
     @Published var nowPlaying: NowPlaying?
     @Published var artwork: NSImage?
+    @Published var artColor: NSColor = .white   // tint for the waveform, taken from the artwork
     @Published var notice: Notice?
     @Published var timerEnd: Date?
     @Published var timerTotal: Double = 0
@@ -252,7 +253,7 @@ struct IslandView: View {
         case .timer:
             Text(timeText(m.timerEnd?.timeIntervalSince(m.now) ?? 0))
                 .font(.system(size: 13, weight: .semibold).monospacedDigit()).foregroundColor(.orange)
-        case .music: MusicBars()
+        case .music: MusicBars(color: m.artColor)
         case .event:
             if let e = m.nextEvent {
                 let mins = Int(ceil(e.start.timeIntervalSince(m.now) / 60))
@@ -558,36 +559,80 @@ struct ProgressBar: View {
     }
 }
 
-/// Equalizer while music plays, built from Core Animation layers. The animation runs in macOS's
-/// compositor, so the app does no work per frame (SwiftUI-drawn bars cost ~10% CPU).
+/// iPhone-style waveform: six thin rounded bars that grow from the centre with an uneven,
+/// organic rhythm, tinted with the album artwork's colour. Built from Core Animation layers so
+/// the animation runs in macOS's compositor (no per-frame work in the app).
 struct MusicBars: NSViewRepresentable {
+    var color: NSColor
+
+    private static let count = 6
+    private static let barWidth: CGFloat = 2.6
+    private static let gap: CGFloat = 2.2
+    private static let height: CGFloat = 15
+    private static var width: CGFloat { CGFloat(count) * barWidth + CGFloat(count - 1) * gap }
+
+    // Each bar gets its own looping sequence of heights (fractions of full height), so the
+    // waveform never looks like it repeats in step. Middle bars move more, like on iPhone.
+    private static let patterns: [[Double]] = [
+        [0.30, 0.55, 0.35, 0.70, 0.40, 0.30],
+        [0.45, 0.85, 0.50, 0.95, 0.60, 0.45],
+        [0.60, 1.00, 0.70, 0.80, 1.00, 0.60],
+        [0.55, 0.75, 1.00, 0.65, 0.90, 0.55],
+        [0.40, 0.90, 0.55, 0.80, 0.50, 0.40],
+        [0.30, 0.45, 0.65, 0.35, 0.55, 0.30],
+    ]
+    private static let durations: [Double] = [1.9, 1.6, 1.4, 1.5, 1.7, 2.0]
+
     func makeNSView(context: Context) -> NSView {
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 18, height: 16))
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: Self.height))
         v.wantsLayer = true
-        for i in 0..<4 {
+        for i in 0..<Self.count {
             let bar = CALayer()
-            bar.backgroundColor = NSColor.systemGreen.cgColor
-            bar.cornerRadius = 1.5
-            bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            bar.frame = CGRect(x: CGFloat(i) * 5, y: 0, width: 3, height: 16)
-            let a = CABasicAnimation(keyPath: "transform.scale.y")
-            a.fromValue = 0.25
-            a.toValue = 1.0
-            a.duration = [0.42, 0.33, 0.51, 0.38][i]
-            a.autoreverses = true
+            bar.backgroundColor = color.cgColor
+            bar.cornerRadius = Self.barWidth / 2
+            bar.frame = CGRect(x: CGFloat(i) * (Self.barWidth + Self.gap), y: 0,
+                               width: Self.barWidth, height: Self.height)
+            bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)   // grows up and down from the middle
+            let a = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            a.values = Self.patterns[i]
+            a.duration = Self.durations[i]
             a.repeatCount = .infinity
-            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            a.timeOffset = Double(i) * 0.13
+            a.calculationMode = .cubic                   // smooth curves between heights
+            a.timeOffset = Double(i) * 0.37
             a.isRemovedOnCompletion = false
-            bar.add(a, forKey: "bounce")
+            bar.add(a, forKey: "wave")
             v.layer?.addSublayer(bar)
         }
         return v
     }
-    func updateNSView(_ v: NSView, context: Context) {}
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
-        CGSize(width: 18, height: 16)
+
+    func updateNSView(_ v: NSView, context: Context) {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.4)          // fade to the new song's colour
+        v.layer?.sublayers?.forEach { $0.backgroundColor = color.cgColor }
+        CATransaction.commit()
     }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        CGSize(width: Self.width, height: Self.height)
+    }
+}
+
+/// A bright, saturated version of the artwork's average colour (white for black & white art).
+func waveformColor(for image: NSImage?) -> NSColor {
+    guard let image, let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return .white }
+    var px = [UInt8](repeating: 0, count: 4)
+    guard let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return .white }
+    ctx.interpolationQuality = .medium
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))   // averages the whole image
+    let avg = NSColor(srgbRed: CGFloat(px[0]) / 255, green: CGFloat(px[1]) / 255,
+                      blue: CGFloat(px[2]) / 255, alpha: 1)
+    var h: CGFloat = 0, sat: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+    avg.usingColorSpace(.sRGB)?.getHue(&h, saturation: &sat, brightness: &b, alpha: &a)
+    if sat < 0.15 { return NSColor(white: 0.92, alpha: 1) }       // greyscale art → soft white
+    return NSColor(hue: h, saturation: min(1, max(0.45, sat * 1.3)), brightness: max(0.85, b), alpha: 1)
 }
 
 /// AppKit text field (SwiftUI's focus handling needs macros the command-line SDK lacks).
@@ -1285,7 +1330,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         media.poll { [weak self] np, art in
             guard let self else { return }
             if self.model.nowPlaying != np { self.model.nowPlaying = np }
-            if let art { self.model.artwork = art }
+            if let art {
+                self.model.artwork = art
+                self.model.artColor = waveformColor(for: art)
+            }
         }
     }
 
