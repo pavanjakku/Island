@@ -246,7 +246,7 @@ struct IslandView: View {
             Spacer(minLength: m.notchWidth)
             HStack(spacing: 7) {
                 Marquee(text: p.artist, font: .systemFont(ofSize: 12), color: .gray,
-                        width: m.hoverWing - 10 - 20 - 7, alignRight: true)
+                        width: m.hoverWing - 10 - 20 - 7, alignRight: true, alwaysScroll: true)
                 MusicBars(color: m.artColor)
             }
             .frame(width: m.hoverWing - 10, alignment: .trailing)
@@ -587,6 +587,7 @@ struct Marquee: NSViewRepresentable {
     let color: NSColor
     let width: CGFloat
     var alignRight = false
+    var alwaysScroll = false               // scroll even when the text fits (used for the artist)
 
     private var height: CGFloat { ceil(font.ascender - font.descender) + 2 }
     private let gap: CGFloat = 28          // space between the end of the title and its next copy
@@ -621,7 +622,9 @@ struct Marquee: NSViewRepresentable {
         strip.removeAllAnimations()
         let size = attributed.size()
         let textWidth = ceil(size.width)
-        let scrolls = textWidth > width
+        let scrolls = alwaysScroll || textWidth > width
+        // Short text: space the copy so only one is in view at a time, like a ticker.
+        let spacing = max(gap, width - fadeWidth - textWidth + gap)
         let y = (height - size.height) / 2 - 1
 
         CATransaction.begin()
@@ -629,10 +632,10 @@ struct Marquee: NSViewRepresentable {
         first.string = attributed
         copy.string = attributed
         first.frame = CGRect(x: 0, y: y, width: textWidth, height: size.height + 2)
-        copy.frame = CGRect(x: textWidth + gap, y: y, width: textWidth, height: size.height + 2)
+        copy.frame = CGRect(x: textWidth + spacing, y: y, width: textWidth, height: size.height + 2)
         copy.isHidden = !scrolls
         let startX: CGFloat = scrolls ? fadeWidth : (alignRight ? width - textWidth : 0)
-        strip.frame = CGRect(x: startX, y: 0, width: textWidth * 2 + gap, height: height)
+        strip.frame = CGRect(x: startX, y: 0, width: textWidth * 2 + spacing, height: height)
         CATransaction.commit()
 
         guard scrolls else { v.layer?.mask = nil; return }
@@ -649,7 +652,7 @@ struct Marquee: NSViewRepresentable {
 
         // Pause with the title's start visible, then glide one full title-length to the left;
         // the copy then sits exactly where the title started, so the loop is seamless.
-        let distance = textWidth + gap
+        let distance = textWidth + spacing
         let pause = 1.4
         let travel = Double(distance / speed)
         let a = CAKeyframeAnimation(keyPath: "transform.translation.x")
