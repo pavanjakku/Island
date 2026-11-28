@@ -42,7 +42,7 @@ Activities not updated for 10 minutes disappear on their own. Priority beside th
 ## Permissions (asked once)
 
 - **Automation → Spotify / Music**: to read the song and use the buttons
-- **System Audio Recording Only**: so the bars follow the music. Island taps only Spotify/Music's audio, measures 6 frequency bands ~45×/s and discards the sound — nothing is recorded or saved. Without it the bars loop an idle animation. (macOS shows its purple recording dot while music plays.)
+- **Screen & System Audio Recording**: so the bars follow the music. Island hears only Spotify/Music's audio through ScreenCaptureKit (a 2×2-pixel, 1 fps video stream is required by the API and discarded), measures 6 frequency bands ~45×/s and throws the sound away — nothing is recorded or saved. Without it the bars loop an idle animation. (macOS shows its purple recording dot while music plays.)
 - **Downloads folder**: to show download progress
 
 Thanks to the fixed signing certificate, permissions survive rebuilds. If a permission ever gets stuck (e.g. after moving the app), run `tccutil reset AudioCapture local.island.notch` and allow again when a song plays.
@@ -51,7 +51,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 
 - Music: Spotify and Apple Music only (recent macOS blocks reading browser/YouTube playback). Updates come from the players' own announcements, not constant polling.
 - CPU: about 1.5% idle, ~3.5% while music plays with live bars (audio analysed with Accelerate's FFT; bars are Core Animation layers). ~100 MB memory.
-- The audio listener is clocked from the built-in speakers (silently), never from the AirPods, so it doesn't keep headphones "in use" and AirPods can still switch automatically to the iPhone.
+- **AirPods automatic switching:** the original Core Audio process tap made macOS treat the AirPods as busy, so they wouldn't switch to the iPhone. ScreenCaptureKit doesn't, so live bars and automatic switching now work together (tested). The tap is kept as a fallback: `defaults write local.island.notch audioMethod tap`.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
 - Downloads idle for 30 s (paused Safari downloads, a crashed browser's leftovers) are hidden.
 - Only on a screen with a notch; hides on displays without one, while the screen saver runs, or when the Mac is locked.

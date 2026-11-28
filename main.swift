@@ -1052,13 +1052,13 @@ final class AudioLevelTap {
             let db = 20 * log10(energy + 1e-9)
             var level: Float = 0
             if !silent {
-                // Loudness on a decibel scale inside a moving 24 dB window under the band's recent
+                // Loudness on a decibel scale inside a moving 28 dB window under the band's recent
                 // peak. (Plain ratios bunched most readings near the bottom, so bars looked lazy.)
                 ceilingDB[b] = max(db, ceilingDB[b] - 0.03)          // peak falls ~2.7 dB/s
                 averageDB[b] += (db - averageDB[b]) * 0.05           // ~0.2 s average
-                level = (db - (ceilingDB[b] - 24)) / 24
+                level = (db - (ceilingDB[b] - 28)) / 28
                 level = min(max(level, 0), 1)
-                level = pow(level, 1.4)                             // quiet parts low, hits high
+                level = pow(level, 1.7)                             // quiet parts low, hits high
                 // Beat kick: a sudden jump above the running average pushes the bar up extra.
                 let jump = db - averageDB[b]
                 if jump > 3 { level = min(1, level + (jump - 3) / 12) }
