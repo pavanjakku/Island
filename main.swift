@@ -2273,6 +2273,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.arguments = ["disable", "gui/\(getuid())/local.island.notch"]
         try? p.run()
         p.waitUntilExit()
+        // Unload the service too, so KeepAlive doesn't bring it back.
+        let b = Process()
+        b.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        b.arguments = ["bootout", "gui/\(getuid())/local.island.notch"]
+        try? b.run()
+        b.waitUntilExit()
         exit(0)
     }
 
