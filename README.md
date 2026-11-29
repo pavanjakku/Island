@@ -6,7 +6,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 
 | State | When | What you see |
 |---|---|---|
-| **Idle** | nothing going on | just the black notch; it lifts slightly when the pointer rests on it for 1 s |
+| **Idle** | nothing going on | just the black notch; it widens slightly (never hangs lower) when the pointer rests on it for 1 s |
 | **Compact** | music playing | wings beside the notch: artwork + a live waveform styled like Apple's own Now Playing bars (5 thin bars in the artwork's colour like iPhone, bass on the left, treble on the right) that moves with the music. Rest the pointer on it (1 s, so passing over it does nothing; change with `defaults write local.island.notch hoverDelay -float 1.2`) to peek: the island widens to show the song title (left) and artist (right); long titles and every artist name scroll right-to-left in a continuous loop |
 | **Download** | a file downloading in Brave/Chrome/Safari/Firefox (in ~/Downloads) | closed island: the browser's icon in a progress ring (the ring shows the %) + the size downloaded so far, both in the browser's colour (Brave and Chrome report their % only to Finder, which the island now reads too; they show "Downloading…" until they name the file at the end, because the real name isn't known before then); open island: a row with name, a progress bar in that colour and the size on the right (e.g. `42 MB / 100 MB`); "Downloaded ✓" when done |
 | **Your activity** | `island show "Title" 45` from Terminal or a Shortcut | closed island: ring + %; open island: a row with progress; `island done "…"` shows ✓ and removes it |

@@ -147,7 +147,7 @@ final class IslandModel: ObservableObject {
     }
 
     func size(for state: IslandState) -> CGSize {
-        let lift: (CGFloat, CGFloat) = lifted ? (12, 4) : (0, 0)
+        let lift: (CGFloat, CGFloat) = lifted ? (12, 0) : (0, 0)   // hover: a little wider, never lower (was 4 pt lower)
         switch state {
         case .idle: return CGSize(width: notchWidth + lift.0, height: notchHeight + lift.1)
         case .compact:
