@@ -557,9 +557,12 @@ struct ProgressRing: View {
                     .rotationEffect(.degrees(-90))
                     .animation(.easeOut(duration: 0.3), value: f)
             } else {
-                Circle().trim(from: 0, to: 0.25)
-                    .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
+                // % unknown (Brave/Chrome report only the size): a quarter arc spinning, about one turn a second.
+                TimelineView(.animation(minimumInterval: 1 / 30)) { ctx in
+                    Circle().trim(from: 0, to: 0.25)
+                        .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                        .rotationEffect(.degrees(ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1) * 360))
+                }
             }
             if let icon {
                 Image(nsImage: icon).resizable().interpolation(.high).frame(width: 13, height: 13)
@@ -2583,12 +2586,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startDownloadWatch() {
         downloads.onChange = { [weak self] d in
-            guard let self, self.model.download != d else { return }
-            self.model.download = d
+            guard let self else { return }
+            if self.downloadFinishing { self.pendingDownload = .some(d); return }   // let the ring close first
+            if self.model.download != d { self.model.download = d }
         }
         downloads.onFinished = { [weak self] name in
-            self?.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Downloaded", subtitle: "",
-                              trailing: name, trailingTint: .white), for: 3)
+            guard let self else { return }
+            // Close the ring: fill it to 100% for a moment, then show "Downloaded ✓".
+            if var d = self.model.download {
+                d.fraction = 1
+                self.downloadFinishing = true
+                self.model.download = d
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                    self.downloadFinishing = false
+                    if let next = self.pendingDownload { self.model.download = next }
+                    self.pendingDownload = nil
+                    self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Downloaded", subtitle: "",
+                                     trailing: name, trailingTint: .white), for: 3)
+                }
+            } else {
+                self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Downloaded", subtitle: "",
+                                 trailing: name, trailingTint: .white), for: 3)
+            }
         }
         downloads.start()
     }
@@ -2596,6 +2615,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Your own activities (`island` command, Shortcuts)
 
     private var customExpiry: Timer?
+    private var downloadFinishing = false
+    private var pendingDownload: DownloadInfo?? = nil
 
     /// Listens for `island show|done|clear …` (see the `island` script in the project).
     /// Shows your own activity, remembers it across a restart, and drops it after 10 minutes
@@ -2989,6 +3010,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.download = DownloadInfo(name: "macOS-Wallpapers.zip", fraction: 0.42, bytes: 42_000_000, count: 1,
                                           appIcon: icon, appTint: appColor(for: icon))
         case "undo": undoPause()
+        case "downloadfinish": downloads.onFinished?("macOS-Wallpapers.zip"); pendingDownload = .some(nil)
         case "audioapps":
             let text = OtherAudio.playing().map { src -> String in
                 var line = "\(src.bundle) \(OtherAudio.name(of: src))"
