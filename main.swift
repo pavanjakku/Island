@@ -72,6 +72,7 @@ struct DownloadInfo: Equatable {
     var count: Int               // downloads in progress
     var appIcon: NSImage? = nil  // the browser doing the download
     var appTint: NSColor? = nil  // its colour (from the icon)
+    var total: Int64? = nil      // full size when known
 }
 
 /// An activity posted from Shortcuts or Terminal with the `island` command.
@@ -334,6 +335,13 @@ struct IslandView: View {
         return ByteCountFormatter.string(fromByteCount: d.bytes, countStyle: .file)
     }
 
+    /// Open island: how much has downloaded, and of how much when known ("23.4 MB / 100 MB").
+    func downloadSize(_ d: DownloadInfo) -> String {
+        let done = ByteCountFormatter.string(fromByteCount: d.bytes, countStyle: .file)
+        guard let t = d.total, t > 0 else { return done }
+        return "\(done) / \(ByteCountFormatter.string(fromByteCount: t, countStyle: .file))"
+    }
+
     func customValue(_ c: CustomActivity) -> String {
         if let f = c.fraction { return "\(Int((f * 100).rounded()))%" }
         return c.detail
@@ -349,7 +357,7 @@ struct IslandView: View {
         if let d = m.download {
             activityRow(symbol: "arrow.down", tint: downloadTint,
                         title: d.count > 1 ? "\(d.name) +\(d.count - 1) more" : d.name,
-                        fraction: d.fraction, value: downloadValue(d), fractionKnown: d.fraction != nil,
+                        fraction: d.fraction, value: downloadSize(d), fractionKnown: d.fraction != nil,
                         icon: d.appIcon)
         }
     }
@@ -1679,34 +1687,34 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
         guard let (url, _) = active.max(by: { $0.1 < $1.1 }) else { onChange?(nil); return }
         var name = finalName(url.lastPathComponent)
         if name.hasPrefix("Unconfirmed ") { name = realName(url) ?? "Downloading…" }
-        let (fraction, bytes) = progress(of: url)
+        let (fraction, bytes, total) = progress(of: url)
         let app = downloadingApp(url)
         onChange?(DownloadInfo(name: name, fraction: fraction, bytes: bytes, count: active.count,
-                               appIcon: app?.0, appTint: app?.1))
+                               appIcon: app?.0, appTint: app?.1, total: total))
     }
 
     /// Browsers publish progress on the file for Finder's progress bar; read the same value.
-    private func progress(of url: URL) -> (Double?, Int64) {
+    private func progress(of url: URL) -> (Double?, Int64, Int64?) {
         if url.pathExtension == "download" {                     // Safari: a bundle
             let info = NSDictionary(contentsOf: url.appendingPathComponent("Info.plist"))
             var so = (info?["DownloadEntryProgressBytesSoFar"] as? NSNumber)?.int64Value ?? 0
             let total = (info?["DownloadEntryProgressTotalToLoad"] as? NSNumber)?.int64Value ?? 0
-            if total > 0 { return (Double(so) / Double(total), so) }
+            if total > 0 { return (Double(so) / Double(total), so, total) }
             // No Info.plist: the data file inside shows the size; Finder's progress tag the fraction.
             let inside = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey])) ?? []
             so = inside.compactMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize }.map(Int64.init).max() ?? 0
             var buf = [CChar](repeating: 0, count: 64)
             let n = getxattr(url.path, "com.apple.progress.fractionCompleted", &buf, buf.count - 1, 0, 0)
             if n > 0, let f = Double(String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)), f > 0 {   // 0 = not reported yet
-                return (min(f, 1), so)
+                return (min(f, 1), so, Int64(Double(so) / f))
             }
-            return (nil, so)
+            return (nil, so, nil)
         }
         let bytes = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
         var buf = [CChar](repeating: 0, count: 64)
         let n = getxattr(url.path, "com.apple.progress.fractionCompleted", &buf, buf.count - 1, 0, 0)
         if n > 0, let f = Double(String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)), f > 0 {   // 0 = not reported yet
-            return (min(f, 1), bytes)
+            return (min(f, 1), bytes, Int64(Double(bytes) / f))
         }
         // Chromium: the progress it publishes for Finder. It doesn't say which file it's for, so take
         // the one whose byte count is closest to this file's size.
@@ -1714,9 +1722,9 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
         if let best = candidates.min(by: { abs($0.completedUnitCount - bytes) < abs($1.completedUnitCount - bytes) }),
            candidates.count == 1 || abs(best.completedUnitCount - bytes) < 8_000_000 {
             let f = Double(best.completedUnitCount) / Double(best.totalUnitCount)
-            if f > 0 { return (min(f, 1), bytes) }
+            if f > 0 { return (min(f, 1), bytes, best.totalUnitCount) }
         }
-        return (nil, bytes)
+        return (nil, bytes, nil)
     }
 }
 
@@ -3025,7 +3033,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Preview: ./test.sh "downloadfrom:/Applications/Brave Browser.app"
             let icon = appIcon(atPath: String(what.dropFirst(13)))
             model.download = DownloadInfo(name: "macOS-Wallpapers.zip", fraction: 0.42, bytes: 42_000_000, count: 1,
-                                          appIcon: icon, appTint: appColor(for: icon))
+                                          appIcon: icon, appTint: appColor(for: icon), total: 100_000_000)
         case "undo": undoPause()
         case "downloadfinish": downloads.onFinished?("macOS-Wallpapers.zip"); pendingDownload = .some(nil)
         case "audioapps":
