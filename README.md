@@ -79,25 +79,21 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 Installed copy: `~/Library/Application Support/Island.noindex/Island.app` (`.noindex` keeps it out of Spotlight, like a system component)
 Service: `~/Library/LaunchAgents/local.island.notch.plist`
 
-## Final test (2026-11-28, v3.0)
+## Final test (2026-11-29, v3.0 — final)
 
-All passed on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars both on and off:
+All passed on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars on and off:
 
-- **Closed island:** artwork + bars (idle bars bounce when Live Music Bars is off); hover peek after 1 s; corners follow the notch's 10 pt curve
-- **Open island:** search · Siri · activity rows · player with `elapsed · bar · total`, music app button left, ⏮⏯⏭ centred, output device right
-- **Notices** slide in from the edges: charging, low battery, Low Power Mode, non-Apple headphones (AirPods/Beats left to macOS's popup)
-- **Paused notice:** the app's icon at the edge and its name in its colour (checked on 24 apps); click it within 4 s to bring the music back
-- **Downloads:** the browser's icon and colour, tested with real 100 MB downloads in Brave, Chrome and Safari (Safari downloads were never shown before — fixed)
+- **Closed island:** artwork + music bars in the song's colour (idle bounce when Live Music Bars is off); hover peek after 1 s with scrolling title and artist; corners follow the notch's 10 pt curve
+- **Open island (312 pt):** 🔍 search · Siri · activity rows · player: artwork, title, bars, `elapsed · 4 pt bar · total` (click or drag to seek), music-app button · ⏮⏸⏭ (30% song colour, soft glow) · output device; every row on the same edges
+- **Alerts** slide in from the edges: charging, low battery, Low Power Mode, non-Apple headphones (AirPods/Beats left to macOS's own popup)
+- **Pause for other sound:** videos/calls pause the music (switching back in either order), notification sounds ignored, recording dot gone ~15 s after a pause; **Paused** notice shows the app's icon and its name in its colour (checked on 49 apps; long names shortened); click it to undo
+- **Resume hint:** "▶ Resume · Spotify" 10 s after that video's sound closes; click to play
+- **Full-screen video:** bare notch, alerts only
+- **Downloads:** the browser's icon in a ring that fills (real % for Chrome/Brave/Edge too), size beside it, "42 MB / 100 MB" in the open row, ring closes at the full size, then "Downloaded ✓ name" — real downloads in Brave, Chrome and Safari
 - **Your activities:** `island show/done/clear`, kept across restarts
 - **Search:** maths (`12*7+3 = 87`), apps, files, web
-- **Pause for other sound** (Stremio, browser videos, calls), tested in Stremio and QuickTime:
-  - a video starts → music pauses in ~2 s
-  - pause the video, then play music and resume it in either order → the music pauses again
-  - music over a video that keeps playing → left alone
-  - notification sounds → ignored
-  - restarts don't pause music playing over a video
-  - the recording dot goes away ~15 s after a pause; nothing is measured while you've paused the music
-- **Resources:** ~0.4% CPU idle, ~1.5% with music (bars on), ~2% open, ~1% downloading; ~30 MB memory
+- **Never stays off by accident; restarts are invisible**
+- **Resources:** ~0.4% CPU idle, ~1.5% with music, ~2% open, ~1% downloading; ~30 MB memory
 
 ## Signing
 

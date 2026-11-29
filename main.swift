@@ -1389,6 +1389,19 @@ func shortAppName(_ n: String) -> String {
     if n == "iPhone Mirroring" { n = "iPhone" }
     if n.hasPrefix("Microsoft ") { n = String(n.dropFirst(10)) }     // Microsoft Word → Word
     if n.hasSuffix(" Browser") { n = String(n.dropLast(8)) }
+    // Any other long name: drop edition words, then keep the first words that fit (~13 letters).
+    for tail in [" Creator Studio", " Launcher", " Tool", " Helper", " Desktop"] where n.hasSuffix(tail) && n.count > 13 {
+        n = String(n.dropLast(tail.count))
+    }
+    if n.count > 13 {
+        var kept = ""
+        for w in n.split(separator: " ") {
+            let next = kept.isEmpty ? String(w) : kept + " " + w
+            if next.count > 13 && !kept.isEmpty { break }
+            kept = next
+        }
+        n = kept
+    }
     return n
 }
 
