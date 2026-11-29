@@ -69,6 +69,8 @@ struct DownloadInfo: Equatable {
     var fraction: Double?        // 0…1 when the browser reports it, else nil
     var bytes: Int64
     var count: Int               // downloads in progress
+    var appIcon: NSImage? = nil  // the browser doing the download
+    var appTint: NSColor? = nil  // its colour (from the icon)
 }
 
 /// An activity posted from Shortcuts or Terminal with the `island` command.
@@ -294,7 +296,8 @@ struct IslandView: View {
         switch a {
         case .music: artworkView(size: 20, corner: 5)
         case .download:
-            ProgressRing(fraction: m.download?.fraction, symbol: "arrow.down", tint: .blue)
+            ProgressRing(fraction: m.download?.fraction, symbol: "arrow.down", tint: downloadTint,
+                         icon: m.download?.appIcon)
         case .custom:
             if let c = m.custom { ProgressRing(fraction: c.fraction, symbol: c.symbol, tint: .cyan) }
         case nil: EmptyView()
@@ -305,12 +308,15 @@ struct IslandView: View {
         switch a {
         case .music: MusicBars(color: m.artColor)
         case .download:
-            if let d = m.download { compactValue(downloadValue(d), tint: .blue) }
+            if let d = m.download { compactValue(downloadValue(d), tint: downloadTint) }
         case .custom:
             if let c = m.custom { compactValue(customValue(c), tint: .cyan) }
         case nil: EmptyView()
         }
     }
+
+    /// Downloads use the browser's colour when known, else blue.
+    var downloadTint: Color { m.download?.appTint.map { Color(nsColor: $0) } ?? .blue }
 
     func compactValue(_ text: String, tint: Color) -> some View {
         Text(text).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(tint)
@@ -335,23 +341,24 @@ struct IslandView: View {
                         value: customValue(c), fractionKnown: c.fraction != nil)
         }
         if let d = m.download {
-            activityRow(symbol: "arrow.down", tint: .blue,
+            activityRow(symbol: "arrow.down", tint: downloadTint,
                         title: d.count > 1 ? "\(d.name) +\(d.count - 1) more" : d.name,
-                        fraction: d.fraction, value: downloadValue(d), fractionKnown: d.fraction != nil)
+                        fraction: d.fraction, value: downloadValue(d), fractionKnown: d.fraction != nil,
+                        icon: d.appIcon)
         }
     }
 
     func activityRow(symbol: String, tint: Color, title: String, fraction: Double?, value: String,
-                     fractionKnown: Bool) -> some View {
+                     fractionKnown: Bool, icon: NSImage? = nil) -> some View {
         HStack(spacing: 10) {
-            ProgressRing(fraction: fraction, symbol: symbol, tint: tint)
+            ProgressRing(fraction: fraction, symbol: symbol, tint: tint, icon: icon)
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 6)
                     Text(value).font(.system(size: 11).monospacedDigit()).foregroundColor(.gray)
                 }
-                if fractionKnown { ProgressBar(fraction: fraction ?? 0).frame(height: 3) }
+                if fractionKnown { ProgressBar(fraction: fraction ?? 0, tint: icon == nil ? .white : tint).frame(height: 3) }
             }
         }
         .frame(height: 26)
@@ -529,6 +536,7 @@ struct ProgressRing: View {
     let fraction: Double?
     let symbol: String
     let tint: Color
+    var icon: NSImage? = nil     // app icon in the middle (e.g. the downloading browser)
     var body: some View {
         ZStack {
             Circle().stroke(tint.opacity(0.25), lineWidth: 2.2)
@@ -542,7 +550,11 @@ struct ProgressRing: View {
                     .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
-            Image(systemName: symbol).font(.system(size: 8, weight: .bold)).foregroundColor(tint)
+            if let icon {
+                Image(nsImage: icon).resizable().interpolation(.high).frame(width: 13, height: 13)
+            } else {
+                Image(systemName: symbol).font(.system(size: 8, weight: .bold)).foregroundColor(tint)
+            }
         }
         .frame(width: 18, height: 18)
     }
@@ -637,11 +649,12 @@ struct SongProgress: View {
 
 struct ProgressBar: View {
     let fraction: Double
+    var tint: Color = .white
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.2))
-                Capsule().fill(Color.white).frame(width: g.size.width * min(max(fraction, 0), 1))
+                Capsule().fill(tint).frame(width: g.size.width * min(max(fraction, 0), 1))
             }
         }
         .frame(height: 4)
@@ -1499,6 +1512,7 @@ final class DownloadWatcher {
             if names.contains(done) { onFinished?(done) }
         }
         inProgress = now
+        appCache = appCache.filter { now[$0.key] != nil }
         if now.isEmpty {
             poll?.invalidate(); poll = nil
             onChange?(nil)
@@ -1514,9 +1528,67 @@ final class DownloadWatcher {
 
     /// When a download last changed (Safari updates the Info.plist inside its bundle).
     private func lastChange(_ url: URL) -> Date {
-        let target = url.pathExtension == "download" ? url.appendingPathComponent("Info.plist") : url
-        return (try? target.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            ?? .distantPast
+        func modified(_ u: URL) -> Date {
+            (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+        }
+        guard url.pathExtension == "download" else { return modified(url) }
+        // Safari: newest change of the bundle or anything inside it (newer Safari versions don't
+        // always keep an Info.plist there).
+        let inside = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+        return ([url] + inside).map(modified).max() ?? .distantPast
+    }
+
+    /// Which app is downloading a file: Safari and Firefox use their own file types; Chromium
+    /// browsers tag the file with their name (quarantine) — else the one Chromium browser running,
+    /// else the app holding the file open. Worked out once per file.
+    private var appCache: [String: (NSImage, NSColor)] = [:]
+    private func downloadingApp(_ url: URL) -> (NSImage, NSColor)? {
+        if let c = appCache[url.lastPathComponent] { return c }
+        var path: String?
+        let ws = NSWorkspace.shared
+        switch url.pathExtension {
+        case "download": path = ws.urlForApplication(withBundleIdentifier: "com.apple.Safari")?.path
+        case "part":     path = ws.urlForApplication(withBundleIdentifier: "org.mozilla.firefox")?.path
+        default:
+            var buf = [CChar](repeating: 0, count: 256)
+            let n = getxattr(url.path, "com.apple.quarantine", &buf, buf.count - 1, 0, 0)
+            if n > 0 {
+                let agent = String(cString: buf).split(separator: ";", omittingEmptySubsequences: false)
+                let tag = agent.count > 2 ? String(agent[2]) : ""
+                if !tag.isEmpty, let app = NSWorkspace.shared.runningApplications.first(where: {
+                    $0.localizedName == tag || ($0.localizedName ?? "").hasSuffix(" " + tag)   // "Chrome" → Google Chrome
+                }) { path = app.bundleURL?.path }
+            }
+            if path == nil {
+                let chromium = ["com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac",
+                                "company.thebrowser.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera"]
+                let running = NSWorkspace.shared.runningApplications.filter { chromium.contains($0.bundleIdentifier ?? "") }
+                if running.count == 1 { path = running[0].bundleURL?.path }
+                else if !running.isEmpty, let pid = Self.pidHolding(url) {
+                    let p = NSRunningApplication(processIdentifier: pid)?.bundleURL?.path ?? ""
+                    path = p.range(of: ".app/").map { String(p[..<$0.lowerBound]) + ".app" } ?? p
+                }
+            }
+        }
+        guard let path, !path.isEmpty else { return nil }
+        let icon = appIcon(atPath: path)
+        let result = (icon, appColor(for: icon))
+        appCache[url.lastPathComponent] = result
+        return result
+    }
+
+    /// The process that has a file open (asks lsof once per download).
+    private static func pidHolding(_ url: URL) -> pid_t? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        p.arguments = ["-t", url.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
+        return out.split(separator: "\n").first.flatMap { pid_t($0) }
     }
 
     private func update() {
@@ -1529,21 +1601,32 @@ final class DownloadWatcher {
         var name = finalName(url.lastPathComponent)
         if name.hasPrefix("Unconfirmed ") { name = "Downloading…" }
         let (fraction, bytes) = progress(of: url)
-        onChange?(DownloadInfo(name: name, fraction: fraction, bytes: bytes, count: active.count))
+        let app = downloadingApp(url)
+        onChange?(DownloadInfo(name: name, fraction: fraction, bytes: bytes, count: active.count,
+                               appIcon: app?.0, appTint: app?.1))
     }
 
     /// Browsers publish progress on the file for Finder's progress bar; read the same value.
     private func progress(of url: URL) -> (Double?, Int64) {
-        if url.pathExtension == "download" {                     // Safari: a bundle with Info.plist
+        if url.pathExtension == "download" {                     // Safari: a bundle
             let info = NSDictionary(contentsOf: url.appendingPathComponent("Info.plist"))
-            let so = (info?["DownloadEntryProgressBytesSoFar"] as? NSNumber)?.int64Value ?? 0
+            var so = (info?["DownloadEntryProgressBytesSoFar"] as? NSNumber)?.int64Value ?? 0
             let total = (info?["DownloadEntryProgressTotalToLoad"] as? NSNumber)?.int64Value ?? 0
-            return (total > 0 ? Double(so) / Double(total) : nil, so)
+            if total > 0 { return (Double(so) / Double(total), so) }
+            // No Info.plist: the data file inside shows the size; Finder's progress tag the fraction.
+            let inside = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            so = inside.compactMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize }.map(Int64.init).max() ?? 0
+            var buf = [CChar](repeating: 0, count: 64)
+            let n = getxattr(url.path, "com.apple.progress.fractionCompleted", &buf, buf.count - 1, 0, 0)
+            if n > 0, let f = Double(String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)), f > 0 {   // 0 = not reported yet
+                return (min(f, 1), so)
+            }
+            return (nil, so)
         }
         let bytes = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
         var buf = [CChar](repeating: 0, count: 64)
         let n = getxattr(url.path, "com.apple.progress.fractionCompleted", &buf, buf.count - 1, 0, 0)
-        if n > 0, let f = Double(String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)), f >= 0 {
+        if n > 0, let f = Double(String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)), f > 0 {   // 0 = not reported yet
             return (min(f, 1), bytes)
         }
         return (nil, bytes)
@@ -2793,7 +2876,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "stall":   // simulate a stuck listener: point it at a running but silent process
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "status":
-            let text = "hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let dl = model.download.map { "download=\($0.name)|app=\($0.appIcon != nil)|tint=\($0.appTint.map { String(format: "%.2f,%.2f,%.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "blue") " } ?? ""
+            let text = dl + "hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
@@ -2804,6 +2888,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let icon = appIcon(atPath: path)
             show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "", trailing: name,
                         trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon), for: 3)
+        case _ where what.hasPrefix("downloadfrom:"):
+            // Preview: ./test.sh "downloadfrom:/Applications/Brave Browser.app"
+            let icon = appIcon(atPath: String(what.dropFirst(13)))
+            model.download = DownloadInfo(name: "macOS-Wallpapers.zip", fraction: 0.42, bytes: 42_000_000, count: 1,
+                                          appIcon: icon, appTint: appColor(for: icon))
         case "audioapps":
             let text = OtherAudio.playing().map { src -> String in
                 var line = "\(src.bundle) \(OtherAudio.name(of: src))"
