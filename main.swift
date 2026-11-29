@@ -1174,8 +1174,8 @@ final class AudioLevelTap {
         }
         guard status == noErr, let proc else { stop(); return false }
         procID = proc
-        // Bigger chunks = far fewer wake-ups of macOS's sound service (the bars need ~30 readings/s).
-        var frames: UInt32 = 2048
+        // Bigger chunks than the default = fewer wake-ups of macOS's sound service; 1024 still gives the bars 30 readings/s.
+        var frames: UInt32 = 1024        // ~47 chunks/s → the bars get their full 30 readings a second
         var fAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize,
                                                mScope: kAudioObjectPropertyScopeGlobal,
                                                mElement: kAudioObjectPropertyElementMain)
