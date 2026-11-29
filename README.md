@@ -16,6 +16,23 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 
 Right-click the island: **Live Music Bars (listens to the music)** and **Turn Off Dynamic Island**. Turning Live Music Bars off stops listening to the music (bars loop a lively idle animation instead); the video check below still works.
 
+### Turned it off? Turn it back on
+
+**Turn Off Dynamic Island** (right-click menu) keeps it off, even after restarting the Mac, until you turn it on again. To turn it back on, open **Terminal** and run:
+
+```bash
+"$HOME/Claude Projects/Island/enable.sh"
+```
+
+It appears straight away and starts at every login again. If the project folder is ever gone, these two commands do the same:
+
+```bash
+launchctl enable gui/$(id -u)/local.island.notch
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.island.notch.plist
+```
+
+To turn it off from Terminal instead: `"$HOME/Claude Projects/Island/disable.sh"` (nothing is deleted).
+
 **Full-screen video:** when the app in front is full screen and playing sound (Stremio, a browser video…), the island keeps to the bare notch — no music or download wings, no hover peek. Alerts still show.
 
 **Resume hint:** when the video the island paused your music for closes its sound (it ended, you closed it, or it's paused a while — Stremio turns its sound off then), after 10 quiet seconds the island offers **▶ Resume · Spotify** for 6 s. Click it to play; it never starts the music by itself.
