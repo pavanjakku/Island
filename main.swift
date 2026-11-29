@@ -1836,7 +1836,7 @@ final class LoudnessProbe {
         }
         lock.lock()
         allFrames += frames
-        if loudest > 0.004 { loudFrames += frames }
+        if loudest > 0.002 { loudFrames += frames }   // quiet dialogue counts too
         lock.unlock()
     }
 
@@ -2524,8 +2524,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         p.quietTicks = share < 0.05 ? p.quietTicks + 1 : 0
                     }
                     // Sound in most of the last 2.5 s (speech has short gaps between words; a beep doesn't).
-                    let soundNow = p.recent.count == 5 && p.recent.reduce(0, +) / 5 >= 0.45
-                        && p.recent.filter({ $0 > 0.15 }).count >= 4
+                    let soundNow = p.recent.count >= 4
+                        && p.recent.reduce(0, +) / Double(p.recent.count) >= 0.4
+                        && p.recent.filter({ $0 > 0.15 }).count >= 3
                     if p.quietTicks >= 6 { p.sounding = false; p.armed = !p.overlay }   // 3 s of silence
                     if soundNow, !p.sounding {
                         p.sounding = true
