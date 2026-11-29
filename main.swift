@@ -1522,6 +1522,34 @@ func defaultOutputDevice() -> (name: String, bluetooth: Bool)? {
     return (n.takeRetainedValue() as String, bt)
 }
 
+/// Is this Bluetooth device made by Apple (AirPods, Beats)? macOS shows its own popup for those.
+func isAppleBluetooth(named name: String) -> Bool {
+    let n = name.lowercased()
+    if n.contains("airpods") || n.contains("beats") { return true }
+    return bluetoothProps(named: name)?["device_vendorID"] as? String == "0x004C"
+}
+
+/// system_profiler's details for a connected Bluetooth device.
+func bluetoothProps(named name: String) -> [String: Any]? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+    p.arguments = ["SPBluetoothDataType", "-json"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return nil }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let sections = json["SPBluetoothDataType"] as? [[String: Any]] else { return nil }
+    for section in sections {
+        for entry in section["device_connected"] as? [[String: Any]] ?? [] {
+            if let props = entry[name] as? [String: Any] { return props }
+        }
+    }
+    return nil
+}
+
 /// "L 84%  R 80%" style battery text for a connected Bluetooth device, or nil.
 func bluetoothBattery(named name: String) -> (text: String, lowest: Int)? {
     let p = Process()
@@ -2274,15 +2302,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastOutputBluetooth = dev.bluetooth
         lastOutputID = defaultOutputID()
         guard dev.bluetooth else { return }
-        var n = Notice(symbol: headphoneSymbol(dev.name), tint: .white, title: "Connected", subtitle: dev.name)
-        show(n, for: 4)
+        // AirPods and Beats: macOS already shows its own connected popup with battery — don't repeat it.
+        // Other Bluetooth headphones get no popup from macOS, so the island shows one.
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let battery = bluetoothBattery(named: dev.name) else { return }
+            guard !isAppleBluetooth(named: dev.name) else { return }
+            let battery = bluetoothBattery(named: dev.name)
             DispatchQueue.main.async {
-                guard self.model.notice?.id == n.id else { return }
-                n.trailing = "\(battery.lowest)%"
-                n.trailingTint = battery.lowest <= 20 ? .red : .green
-                self.model.notice = n
+                guard self.lastOutput == dev.name else { return }
+                var n = Notice(symbol: headphoneSymbol(dev.name), tint: .white, title: "Connected", subtitle: dev.name)
+                if let battery {
+                    n.trailing = "\(battery.lowest)%"
+                    n.trailingTint = battery.lowest <= 20 ? .red : .green
+                }
+                self.show(n, for: 4)
             }
         }
     }
