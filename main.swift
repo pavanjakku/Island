@@ -155,7 +155,8 @@ final class IslandModel: ObservableObject {
             return CGSize(width: notchWidth + activeWing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
-            let musicHeight: CGFloat = showMusic ? (nowPlaying == nil ? 60 : 92) : 30   // was 72 / 112
+            // No music app running (or stopped): no music card, just search and Siri.
+            let musicHeight: CGFloat = showMusic && nowPlaying != nil ? 92 : 8
             let rows = CGFloat((custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
             return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
         case .search:
@@ -438,7 +439,7 @@ struct IslandView: View {
             .frame(height: m.notchHeight - 6)
 
             activityRows
-            if m.showMusic { music } else { Spacer().frame(height: 4) }
+            if m.showMusic, m.nowPlaying != nil { music } else { Spacer().frame(height: 0) }
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
@@ -3609,6 +3610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             atomically: true, encoding: .utf8)
         case "away": setAway(0, true)           // simulate the screen saver starting
         case "back": setAway(0, false)          // …and stopping
+        case "nomusic": model.nowPlaying = nil           // preview: as if no music app is running
         case "recordlevels": recording = []
         case "audioapps":
             let text = OtherAudio.playing().map { src -> String in
