@@ -220,7 +220,7 @@ struct IslandView: View {
     var body: some View {
         let state = m.state
         let size = m.size(for: state)
-        let radius: CGFloat = state == .idle ? 10 : ([.compact, .notice].contains(state) ? 14 : 30)
+        let radius: CGFloat = [.idle, .compact, .notice].contains(state) ? 10 : 30   // closed: same curve as the notch
 
         ZStack(alignment: .top) {
             ZStack(alignment: .top) {
