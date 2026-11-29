@@ -156,8 +156,9 @@ final class IslandModel: ObservableObject {
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
             // No music app running (or stopped): no music card, just search and Siri.
-            let musicHeight: CGFloat = showMusic && nowPlaying != nil ? 82 : 8   // was 92
+            let hasMusic = showMusic && nowPlaying != nil
             let rows = CGFloat((custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
+            let musicHeight: CGFloat = hasMusic ? 92 : (rows > 0 ? 8 : 0)   // no music, nothing else: level with the notch
             return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
         case .search:
             let rows = CGFloat(min(results.count, 6))
@@ -444,7 +445,7 @@ struct IslandView: View {
             if m.showMusic, m.nowPlaying != nil { music } else { Spacer().frame(height: 0) }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, 6)
+        .padding(.bottom, 8)
     }
 
     @ViewBuilder func artworkView(size: CGFloat, corner: CGFloat) -> some View {
@@ -463,9 +464,9 @@ struct IslandView: View {
             let pos = p.livePosition(at: m.now)
             // iPhone layout: artwork + title on top, progress below, ⏮ ⏯ ⏭ centred and the output
             // button at the right end of that row.
-            VStack(spacing: 3) {
+            VStack(spacing: 5) {
                 HStack(spacing: 11) {
-                    artworkView(size: 32, corner: 7)
+                    artworkView(size: 36, corner: 8)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(p.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                         Text(p.artist).font(.system(size: 11)).foregroundColor(.gray).lineLimit(1)
@@ -503,9 +504,9 @@ struct IslandView: View {
                     // Ambient: the same colour as the progress bar (the artwork's, mixed with white so
                     // they stay crisp) and its soft glow; changes with each song.
                     HStack(spacing: 28) {
-                        IconButton(symbol: "backward.fill", size: 14) { actions.previous() }
-                        IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 18) { actions.playPause() }
-                        IconButton(symbol: "forward.fill", size: 14) { actions.next() }
+                        IconButton(symbol: "backward.fill", size: 15) { actions.previous() }
+                        IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 20) { actions.playPause() }
+                        IconButton(symbol: "forward.fill", size: 15) { actions.next() }
                     }
                     .foregroundColor(Color(nsColor: ambientControlColor(m.artColor)))
                     .shadow(color: Color(nsColor: m.artColor).opacity(0.3), radius: 3)
@@ -523,7 +524,7 @@ struct IslandView: View {
             }
         } else {
             HStack(spacing: 11) {
-                artworkView(size: 32, corner: 7)
+                artworkView(size: 36, corner: 8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Not Playing").font(.system(size: 13, weight: .semibold))
                     Text("Spotify or Apple Music").font(.system(size: 11)).foregroundColor(.gray)
