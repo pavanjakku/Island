@@ -1485,7 +1485,7 @@ final class MediaWatcher {
 
 // MARK: - Downloads (watches ~/Downloads; macOS asks once for access to the folder)
 
-final class DownloadWatcher {
+final class DownloadWatcher: @unchecked Sendable {   // used on the main queue only
     var onChange: ((DownloadInfo?) -> Void)?
     var onFinished: ((String) -> Void)?
 
@@ -1495,7 +1495,16 @@ final class DownloadWatcher {
     private var inProgress: [String: URL] = [:]      // in-progress file name → URL
     private static let suffixes = [".crdownload", ".download", ".part"]
 
+    /// Download progress other apps publish for Finder's progress bar on a downloading file.
+    /// Chrome/Brave/Edge report their % this way only (not on the file itself).
+    private var published: [Progress] = []
+    private var progressToken: Any?
+
     func start() {
+        progressToken = Progress.addSubscriber(forFileURL: folder) { [weak self] p in
+            DispatchQueue.main.async { self?.published.append(p) }
+            return { [weak self] in DispatchQueue.main.async { self?.published.removeAll { $0 === p } } }
+        }
         let fd = open(folder.path, O_EVTONLY)
         if fd >= 0 {
             let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename],
@@ -1698,6 +1707,14 @@ final class DownloadWatcher {
         let n = getxattr(url.path, "com.apple.progress.fractionCompleted", &buf, buf.count - 1, 0, 0)
         if n > 0, let f = Double(String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)), f > 0 {   // 0 = not reported yet
             return (min(f, 1), bytes)
+        }
+        // Chromium: the progress it publishes for Finder. It doesn't say which file it's for, so take
+        // the one whose byte count is closest to this file's size.
+        let candidates = published.filter { !$0.isFinished && $0.totalUnitCount > 0 }
+        if let best = candidates.min(by: { abs($0.completedUnitCount - bytes) < abs($1.completedUnitCount - bytes) }),
+           candidates.count == 1 || abs(best.completedUnitCount - bytes) < 8_000_000 {
+            let f = Double(best.completedUnitCount) / Double(best.totalUnitCount)
+            if f > 0 { return (min(f, 1), bytes) }
         }
         return (nil, bytes)
     }
