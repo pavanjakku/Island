@@ -165,9 +165,7 @@ final class IslandModel: ObservableObject {
             return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
         case .search:
             let rows = CGFloat(min(results.count, 6))
-            let live = CGFloat(activityRowCount)
-            return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0)
-                                             + (live > 0 ? live * 30 + (rows > 0 ? 2 : 6) : 0))
+            return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
         }
     }
 }
@@ -566,7 +564,19 @@ struct IslandView: View {
 
     var search: some View {
         VStack(spacing: 6) {
-            Spacer().frame(height: m.notchHeight - 4)
+            // Beside the notch, in the menu bar band: the same live activities (or alert) the closed
+            // island shows there, at the same spot, so they don't disappear while you search.
+            ZStack {
+                Color.clear                     // keeps the band's height when nothing is showing
+                if let n = m.notice {
+                    noticeView(n).frame(width: m.notchWidth + m.noticeWing * 2)
+                } else if m.primary != nil {
+                    compactActivity.frame(width: m.notchWidth + m.activeWing * 2)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: m.notchHeight)
+            .padding(.bottom, -4)
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").font(.system(size: 17)).foregroundColor(.gray)
                 SearchField(text: m.query, actions: actions)
@@ -575,13 +585,6 @@ struct IslandView: View {
             }
             .padding(.horizontal, 18)
             .frame(height: 40)
-
-            // Live activities (downloads, your own, alerts) stay in view while you search.
-            if m.activityRowCount > 0 {
-                VStack(spacing: 4) { activityRows }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, m.results.isEmpty ? 6 : 0)
-            }
 
             if !m.results.isEmpty {
                 VStack(spacing: 2) {
