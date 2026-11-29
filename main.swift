@@ -2746,6 +2746,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 hoverSince = nil
                 if model.lifted { model.lifted = false }
             }
+        case .search:
+            // Not typing and the pointer isn't on it: close after 3 s, back to the app you were in.
+            if inside { searchActiveAt = Date() }
+            else if Date().timeIntervalSince(searchActiveAt) > searchIdleClose { closeSearch() }
+            hoverSince = nil
+            if model.lifted { model.lifted = false }
         default:
             hoverSince = nil
             if model.lifted { model.lifted = false }
@@ -2784,6 +2790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.results = []
         model.selected = 0
         model.searching = true
+        searchActiveAt = Date()
         panel.allowsKey = true
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKey()
@@ -2822,6 +2829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func runSearch(_ q: String) {
+        searchActiveAt = Date()                     // typing keeps it open
         model.query = q
         searchEngine.search(q) { [weak self] results in
             guard let self, self.model.query == q else { return }
@@ -2832,6 +2840,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func moveSelection(_ delta: Int) {
         let count = min(model.results.count, 6)
+        searchActiveAt = Date()
         guard count > 0 else { return }
         model.selected = (model.selected + delta + count) % count
     }
@@ -3008,6 +3017,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var outputMenuOpen = false
     /// Test hook "hold": keep the open island open a few seconds without the pointer on it.
     private var holdOpenUntil = Date.distantPast
+    /// Last sign of use of the search bar (opened, typed, ↑↓). It closes 3 s after that unless the
+    /// pointer is resting on it.
+    private var searchActiveAt = Date.distantPast
+    private let searchIdleClose: TimeInterval = 3
 
     /// iPhone-style AirPlay menu: pick where the sound plays.
     private func showOutputMenu() {
