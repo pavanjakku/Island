@@ -1782,6 +1782,8 @@ enum OtherAudio {
 final class LoudnessProbe {
     let process: AudioObjectID
     let started = Date()
+    /// Start of the current check window (reset each time the music starts again).
+    var windowStart = Date()
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
@@ -1904,6 +1906,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var probeFailed: Set<AudioObjectID> = []
     /// Apps Island paused the music for; they're still measured while the music is off.
     private var pausedFor: Set<AudioObjectID> = []
+    /// When the music was paused for each app (Live Music Bars off: watched for 60 s after that).
+    private var pausedAt: [AudioObjectID: Date] = [:]
     /// Live Music Bars off: apps already checked for this play session (checks are kept short).
     private var probeDone: Set<AudioObjectID> = []
     /// False until the first check after launch: sounds already playing then are not "new".
@@ -2554,6 +2558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         otherAudioHandled.formIntersection(ids)
         probeFailed.formIntersection(ids)
         pausedFor.formIntersection(ids)
+        pausedAt = pausedAt.filter { ids.contains($0.key) }
         for (id, probe) in loudnessProbes where !ids.contains(id) { probe.stop(); loudnessProbes[id] = nil }
 
         // Nothing to pause: listen to nothing, except the app Island paused the music for —
@@ -2569,8 +2574,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if let p = LoudnessProbe(process: src.id) { loudnessProbes[src.id] = p } else { probeFailed.insert(src.id) }
                 }
             }
+            for (id, probe) in loudnessProbes where now.timeIntervalSince(probe.started) > 600 && pausedFor.contains(id) {
+                probe.stop(); loudnessProbes[id] = nil; pausedFor.remove(id)   // 10 min: stop (no dot all film long)
+                savePausedFor(sources)
+            }
             for (id, probe) in loudnessProbes {
-                if pausedFor.contains(id), liveBars {      // with Live Music Bars off, no listening while paused
+                // Bars on: watch the app the music was paused for (up to 10 min). Bars off: only for
+                // 60 s after the pause, enough to catch a quick switch back, then the recording dot goes.
+                let watch = pausedFor.contains(id)
+                    && (liveBars || now.timeIntervalSince(pausedAt[id] ?? .distantPast) < 60)
+                if watch {
                     if let share = probe.takeLoudShare(), share < 0.05 { probe.lastSilentAt = now }
                 } else { probe.stop(); loudnessProbes[id] = nil }
             }
@@ -2600,12 +2613,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if !musicWasPlaying {
                         // Music just started again. If this app was silent a moment ago (video paused),
                         // its sound now is a resume: start fresh and pause the music again.
-                        p.recent = []; p.sounding = false; p.quietTicks = 0
+                        p.recent = []; p.sounding = false; p.quietTicks = 0; p.windowStart = now
                         // Also if it started or resumed in the last 15 s (Stremio closes its sound while
                         // paused, so a resume shows up as a fresh start): you're switching back to the video.
                         if now.timeIntervalSince(p.lastSilentAt) < 15 || now.timeIntervalSince(since) < 15 { p.armed = true }
                     }
-                    if let share = p.takeLoudShare() {
+                    let share = p.takeLoudShare()
+                    if let share, now.timeIntervalSince(p.started) >= 0.6 {   // skip the silent warm-up
                         if share < 0.05 { p.lastSilentAt = now }
                         p.recent = Array((p.recent + [share]).suffix(5))
                         p.quietTicks = share < 0.05 ? p.quietTicks + 1 : 0
@@ -2627,7 +2641,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // Live Music Bars off: each check lasts at most 15 s (enough to tell a video from a beep and
             // to catch a resume right after you press play), so macOS's recording dot goes away.
-            if !liveBars, !startedNow, let p = loudnessProbes[src.id], now.timeIntervalSince(p.started) > 15 {
+            if !liveBars, !startedNow, let p = loudnessProbes[src.id], now.timeIntervalSince(p.windowStart) > 15 {
                 p.stop(); loudnessProbes[src.id] = nil; probeDone.insert(src.id)
             }
             if probeFailed.contains(src.id) {
@@ -2638,9 +2652,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             otherAudioHandled.insert(src.id)
             pausedFor.insert(src.id)
             savePausedFor(sources)
-            if !liveBars { loudnessProbes[src.id]?.stop(); loudnessProbes[src.id] = nil; probeDone.insert(src.id) }
-            guard let np = model.nowPlaying, np.isPlaying else { continue }
+            pausedAt[src.id] = now
+            guard var np = model.nowPlaying, np.isPlaying else { continue }
             media.command("pause", app: np.app)
+            np.isPlaying = false
+            model.nowPlaying = np               // paused now, not 0.4 s later: no second pause / notice
             show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "",
                         trailing: OtherAudio.name(of: src), trailingTint: .gray), for: 3)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
