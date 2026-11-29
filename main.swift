@@ -2418,6 +2418,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var otherAudioPrimed = false
     private var musicWasPlaying = false
     private var resumeQuietSince: Date?
+    private var otherAudioTick = 0
+    private var lastSources: [OtherAudio.Source]?
     private var hotKeyStatus: OSStatus = 0
     /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
     private var liveBars: Bool { UserDefaults.standard.object(forKey: "liveBars") as? Bool ?? true }
@@ -3077,7 +3079,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// until it goes silent.
     private func checkOtherAudio(now: Date) {
         guard pauseForOtherAudio else { stopLoudnessProbes(); return }
-        let sources = OtherAudio.playing()
+        // Asking macOS which apps are making sound costs its sound service a little each time:
+        // ask once a second (every other tick); loudness checks still run twice a second.
+        otherAudioTick += 1
+        if otherAudioTick % 2 == 1 || lastSources == nil { lastSources = OtherAudio.playing() }
+        let sources = lastSources ?? []
         let ids = Set(sources.map(\.id))
         if Int(now.timeIntervalSince1970 * 2) % 2 == 0 { updateFullScreenVideo(sources) }   // once a second
         if !otherAudioPrimed {
