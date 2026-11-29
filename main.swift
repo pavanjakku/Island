@@ -654,15 +654,16 @@ struct MusicBars: NSViewRepresentable {
     private static var width: CGFloat { CGFloat(count) * barWidth + CGFloat(count - 1) * gap }
 
     // Each bar gets its own looping sequence of heights (fractions of full height), so the
-    // waveform never looks like it repeats in step. Middle bars move more, like on iPhone.
+    // waveform never looks like it repeats in step. Quick, punchy moves (about 6 a second, a full
+    // low-to-high range) so it looks like music even without listening; middle bars reach highest.
     static let patterns: [[Double]] = [
-        [0.70, 1.00, 0.75, 0.95, 0.80, 0.70],
-        [0.45, 0.85, 0.50, 0.95, 0.60, 0.45],
-        [0.60, 0.40, 0.70, 0.55, 0.85, 0.60],
-        [0.55, 0.75, 0.45, 0.65, 0.50, 0.55],
-        [0.35, 0.55, 0.40, 0.60, 0.30, 0.35],
+        [0.35, 0.80, 0.30, 0.95, 0.50, 0.25, 0.85, 0.40, 1.00, 0.30, 0.65, 0.35],
+        [0.55, 0.25, 1.00, 0.45, 0.80, 0.30, 0.95, 0.60, 0.20, 0.90, 0.40, 0.55],
+        [0.30, 1.00, 0.55, 0.85, 0.25, 0.95, 0.45, 1.00, 0.35, 0.75, 0.50, 0.30],
+        [0.60, 0.30, 0.85, 0.40, 1.00, 0.55, 0.25, 0.80, 0.45, 0.95, 0.30, 0.60],
+        [0.25, 0.65, 0.35, 0.80, 0.30, 0.55, 0.75, 0.25, 0.70, 0.40, 0.60, 0.25],
     ]
-    static let durations: [Double] = [1.7, 1.5, 1.4, 1.6, 1.9]
+    static let durations: [Double] = [1.9, 1.75, 2.05, 1.85, 1.95]   // 11 moves each: ~0.17 s per move
 
     func makeNSView(context: Context) -> NSView {
         let v = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: Self.height))
@@ -688,8 +689,9 @@ struct MusicBars: NSViewRepresentable {
         a.values = patterns[i]
         a.duration = durations[i]
         a.repeatCount = .infinity
-        a.calculationMode = .cubic                   // smooth curves between heights
-        a.timeOffset = Double(i) * 0.37
+        // Each move eases in and out, like a bar bouncing to the beat (not a slow drift).
+        a.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: patterns[i].count - 1)
+        a.timeOffset = Double(i) * 0.29
         a.isRemovedOnCompletion = false
         return a
     }
@@ -1315,6 +1317,8 @@ final class MediaWatcher {
     private let queue = DispatchQueue(label: "island.media")
     private var scripts: [String: NSAppleScript] = [:]
     private var lastArtKey = ""
+    /// Spotify artwork arrives separately (downloaded in the background), on the main queue.
+    var onArtwork: ((NSImage?) -> Void)?
 
     private func run(_ source: String) -> NSAppleEventDescriptor? {
         let script = scripts[source] ?? NSAppleScript(source: source)
@@ -1368,13 +1372,20 @@ final class MediaWatcher {
                     if c.app == "Music",
                        let data = self.run("tell application \"Music\" to get raw data of artwork 1 of current track")?.data {
                         art = .some(NSImage(data: data))
-                    } else if c.app == "Spotify", let url = URL(string: c.artworkURL),
-                              let data = try? Data(contentsOf: url), let img = NSImage(data: data) {
-                        art = .some(img)
+                    } else if c.app == "Spotify", let url = URL(string: c.artworkURL) {
+                        // Download in the background so play/pause commands never wait on the network.
+                        var req = URLRequest(url: url)
+                        req.timeoutInterval = 10
+                        URLSession.shared.dataTask(with: req) { data, _, _ in
+                            let img = data.flatMap { NSImage(data: $0) }
+                            self.queue.async {
+                                guard self.lastArtKey == key else { return }          // song changed meanwhile
+                                if img == nil { self.lastArtKey = "" }               // retry on the next update
+                                DispatchQueue.main.async { self.onArtwork?(img) }
+                            }
+                        }.resume()
                     } else {
                         art = .some(nil)
-                        // Download failed (e.g. network hiccup): try again on the next update.
-                        if c.app == "Spotify" && !c.artworkURL.isEmpty { self.lastArtKey = "" }
                     }
                 } else { art = .some(nil) }
             }
@@ -2207,6 +2218,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshMusic() {
         musicRefreshes += 1
         guard model.showMusic else { model.nowPlaying = nil; return }
+        if media.onArtwork == nil {
+            media.onArtwork = { [weak self] art in
+                guard let self else { return }
+                self.model.artwork = art
+                self.model.artColor = waveformColor(for: art)
+            }
+        }
         media.poll { [weak self] np, art in
             guard let self else { return }
             if self.model.nowPlaying != np { self.model.nowPlaying = np }
