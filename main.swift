@@ -1906,6 +1906,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pausedFor: Set<AudioObjectID> = []
     /// Live Music Bars off: apps already checked for this play session (checks are kept short).
     private var probeDone: Set<AudioObjectID> = []
+    /// False until the first check after launch: sounds already playing then are not "new".
+    private var otherAudioPrimed = false
     private var musicWasPlaying = false
     private var hotKeyStatus: OSStatus = 0
     /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
@@ -2359,7 +2361,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var customExpiry: Timer?
 
     /// Listens for `island show|done|clear …` (see the `island` script in the project).
+    /// Shows your own activity, remembers it across a restart, and drops it after 10 minutes
+    /// without an update.
+    private func setCustom(_ c: CustomActivity) {
+        model.custom = c
+        UserDefaults.standard.set(["title": c.title, "symbol": c.symbol, "fraction": c.fraction ?? -1,
+                                   "detail": c.detail, "updated": c.updated.timeIntervalSince1970],
+                                  forKey: "customActivity")
+        customExpiry?.invalidate()
+        let left = max(1, 600 - Date().timeIntervalSince(c.updated))
+        customExpiry = Timer.scheduledTimer(withTimeInterval: left, repeats: false) { [weak self] _ in
+            self?.model.custom = nil
+            UserDefaults.standard.removeObject(forKey: "customActivity")
+        }
+    }
+
     private func startCustomActivities() {
+        // Bring back an activity that was showing before a restart.
+        if let d = UserDefaults.standard.dictionary(forKey: "customActivity"),
+           let title = d["title"] as? String, let symbol = d["symbol"] as? String,
+           let updated = d["updated"] as? Double, Date().timeIntervalSince1970 - updated < 600 {
+            let f = d["fraction"] as? Double ?? -1
+            setCustom(CustomActivity(title: title, symbol: symbol, fraction: f < 0 ? nil : f,
+                                     detail: d["detail"] as? String ?? "",
+                                     updated: Date(timeIntervalSince1970: updated)))
+        }
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("local.island.activity"), object: nil, queue: .main) { [weak self] n in
             guard let self, let json = (n.object as? String)?.data(using: .utf8),
@@ -2377,15 +2403,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  trailing: title, trailingTint: .white), for: 3)
             default:
                 let pct = (d["progress"] as? NSNumber)?.doubleValue
-                self.model.custom = CustomActivity(title: title, symbol: symbol,
-                                                   fraction: pct.map { min(max($0, 0), 100) / 100 },
-                                                   detail: d["detail"] as? String ?? "", updated: Date())
-                // Forgotten activities disappear after 10 minutes without an update.
-                self.customExpiry?.invalidate()
-                self.customExpiry = Timer.scheduledTimer(withTimeInterval: 600, repeats: false) { [weak self] _ in
-                    self?.model.custom = nil
-                }
+                self.setCustom(CustomActivity(title: title, symbol: symbol,
+                                              fraction: pct.map { min(max($0, 0), 100) / 100 },
+                                              detail: d["detail"] as? String ?? "", updated: Date()))
             }
+            if action != "show" { UserDefaults.standard.removeObject(forKey: "customActivity") }
         }
     }
 
@@ -2515,6 +2537,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard pauseForOtherAudio else { stopLoudnessProbes(); return }
         let sources = OtherAudio.playing()
         let ids = Set(sources.map(\.id))
+        if !otherAudioPrimed {
+            // Just launched (login, rebuild, restart): a video that's already playing isn't starting
+            // now, so don't pause the music for it. Remember which one the music was paused for.
+            otherAudioPrimed = true
+            let saved = UserDefaults.standard.dictionary(forKey: "pausedFor") as? [String: Double] ?? [:]
+            for src in sources {
+                otherAudioSince[src.id] = .distantPast
+                otherAudioHandled.insert(src.id)
+                if let t = saved["\(src.bundle)|\(src.pid)"], Date().timeIntervalSince1970 - t < 3600 {
+                    pausedFor.insert(src.id)
+                }
+            }
+        }
         otherAudioSince = otherAudioSince.filter { ids.contains($0.key) }
         otherAudioHandled.formIntersection(ids)
         probeFailed.formIntersection(ids)
@@ -2527,6 +2562,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         defer { musicWasPlaying = musicPlaying }
         guard musicPlaying else {
             probeDone.removeAll()
+            // (After a restart the probe for the app the music was paused for has to be started again.)
+            if liveBars {
+                for src in sources where pausedFor.contains(src.id) && loudnessProbes[src.id] == nil
+                    && !probeFailed.contains(src.id) {
+                    if let p = LoudnessProbe(process: src.id) { loudnessProbes[src.id] = p } else { probeFailed.insert(src.id) }
+                }
+            }
             for (id, probe) in loudnessProbes {
                 if pausedFor.contains(id), liveBars {      // with Live Music Bars off, no listening while paused
                     if let share = probe.takeLoudShare(), share < 0.05 { probe.lastSilentAt = now }
@@ -2595,6 +2637,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard startedNow else { continue }
             otherAudioHandled.insert(src.id)
             pausedFor.insert(src.id)
+            savePausedFor(sources)
             if !liveBars { loudnessProbes[src.id]?.stop(); loudnessProbes[src.id] = nil; probeDone.insert(src.id) }
             guard let np = model.nowPlaying, np.isPlaying else { continue }
             media.command("pause", app: np.app)
@@ -2602,6 +2645,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         trailing: OtherAudio.name(of: src), trailingTint: .gray), for: 3)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
         }
+    }
+
+    /// Which app the music was paused for, kept across a restart (by app + process, 1 hour).
+    private func savePausedFor(_ sources: [OtherAudio.Source]) {
+        let now = Date().timeIntervalSince1970
+        var d: [String: Double] = [:]
+        for src in sources where pausedFor.contains(src.id) { d["\(src.bundle)|\(src.pid)"] = now }
+        UserDefaults.standard.set(d, forKey: "pausedFor")
     }
 
     private func stopLoudnessProbes() {
