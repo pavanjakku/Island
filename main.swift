@@ -154,7 +154,7 @@ final class IslandModel: ObservableObject {
         case .expanded:
             let musicHeight: CGFloat = showMusic ? (nowPlaying == nil ? 72 : 112) : 30
             let rows = CGFloat((custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
-            return CGSize(width: 336, height: notchHeight + musicHeight + rows * 34)   // was 360
+            return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
         case .search:
             let rows = CGFloat(min(results.count, 6))
             return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
