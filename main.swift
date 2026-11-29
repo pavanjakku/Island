@@ -471,7 +471,8 @@ struct IslandView: View {
                     Text(timeText(pos)).frame(width: 38, alignment: .leading)      // on the left edge
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
                                  tint: Color(nsColor: m.artColor), playing: p.isPlaying)
-                    Text(timeText(p.duration)).frame(width: 38, alignment: .trailing) // total; on the right edge
+                    Text(timeText(p.duration)).padding(.trailing, -1.5)               // digits' side bearing
+                        .frame(width: 38, alignment: .trailing)                        // total; on the right edge
                 }
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundColor(.white.opacity(0.78))
@@ -488,7 +489,7 @@ struct IslandView: View {
                     }
                     .buttonStyle(PressFade())
                     .help("Open \(p.app)")
-                    .padding(.leading, -5)
+                    .padding(.leading, -7.5)          // the icon's own transparent margin, too
                     .frame(width: 38, alignment: .leading)
                     Spacer()
                     HStack(spacing: 28) {
@@ -503,7 +504,7 @@ struct IslandView: View {
                     }
                     .foregroundColor(.gray)
                     .help(m.outputName)
-                    .padding(.trailing, -5)
+                    .padding(.trailing, -4)
                     .frame(width: 38, alignment: .trailing)               // on the right edge
                 }
             }
