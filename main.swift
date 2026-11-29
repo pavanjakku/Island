@@ -3189,6 +3189,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                           appIcon: icon, appTint: appColor(for: icon), total: 100_000_000)
         case "undo": undoPause()
         case "downloadfinish": downloads.onFinished?("macOS-Wallpapers.zip"); pendingDownload = .some(nil)
+        // Same code the open island's buttons run (for testing without clicking).
+        case "tap:playpause": mediaCommand("playpause")
+        case "tap:next": mediaCommand("next track")
+        case "tap:previous": mediaCommand("previous track")
+        case "tap:search": openSearch()
+        case "outputs":      // what the output button's menu would list, ✓ = current
+            let current = defaultOutputID()
+            let text = outputDevices().map { ($0.id == current ? "✓ " : "  ") + $0.name + " [" + outputSymbol(name: $0.name, kind: $0.kind) + "]" }
+                .joined(separator: "\n") + "\nbutton shows: " + model.outputName + "\n"
+            try? text.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt"),
+                            atomically: true, encoding: .utf8)
         case "audioapps":
             let text = OtherAudio.playing().map { src -> String in
                 var line = "\(src.bundle) \(OtherAudio.name(of: src))"
