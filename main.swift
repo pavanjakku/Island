@@ -1704,6 +1704,8 @@ enum OtherAudio {
             guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &name) == noErr, let n = name else { return nil }
             let bundle = n.takeRetainedValue() as String
             if bundle.isEmpty || ownMusic.contains(where: { bundle.hasPrefix($0) }) { return nil }
+            // macOS's own sound daemons (e.g. "systemsoundserverd" plays notification sounds) have no dotted id.
+            if !bundle.contains(".") { return nil }
             if bundle.hasPrefix("com.apple."), !appleApps.contains(where: { bundle.hasPrefix($0) }) { return nil }
             var pid: pid_t = 0
             sz = UInt32(MemoryLayout<pid_t>.size)
