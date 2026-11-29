@@ -158,7 +158,8 @@ final class IslandModel: ObservableObject {
             // No music app running (or stopped): no music card, just search and Siri.
             let hasMusic = showMusic && nowPlaying != nil
             let rows = CGFloat((custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
-            let musicHeight: CGFloat = hasMusic ? 92 : (rows > 0 ? 8 : 0)   // no music, nothing else: level with the notch
+            // (+6: the search/Siri row is the menu bar's full height, so its icons line up with it.)
+            let musicHeight: CGFloat = hasMusic ? 98 : (rows > 0 ? 12 : 0)   // no music, nothing else: level with the notch
             return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
         case .search:
             let rows = CGFloat(min(results.count, 6))
@@ -439,13 +440,13 @@ struct IslandView: View {
                 SiriButton(size: 18) { actions.openSiri() }
                     .padding(.trailing, -5)
             }
-            .frame(height: m.notchHeight - 6)
+            .frame(height: m.notchHeight)                 // centred like the menu bar's own items
 
             activityRows
-            if m.showMusic, m.nowPlaying != nil { music } else { Spacer().frame(height: 0) }
+            if m.showMusic, m.nowPlaying != nil { music }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, 8)
+        .padding(.bottom, (m.showMusic && m.nowPlaying != nil) || m.download != nil || m.custom != nil ? 8 : 0)
     }
 
     @ViewBuilder func artworkView(size: CGFloat, corner: CGFloat) -> some View {
