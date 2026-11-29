@@ -1057,10 +1057,24 @@ final class WaveformDriver {
         allBars.forEach(apply)
     }
 
+    /// Not listening (Live Music Bars off) but the song is ending or just starting: rest as still
+    /// dots instead of the idle motion.
+    private(set) var resting = false
+    func setResting(_ on: Bool) {
+        guard on != resting else { return }
+        resting = on
+        allBars.forEach(apply)
+    }
+
     private func apply(_ bars: [CALayer]) {
         for (i, bar) in bars.enumerated() {
             if live {
                 bar.removeAnimation(forKey: "wave")
+            } else if resting {
+                bar.removeAnimation(forKey: "wave")
+                CATransaction.begin(); CATransaction.setAnimationDuration(0.5)
+                bar.transform = CATransform3DMakeScale(1, 0.2, 1)        // settle to a dot
+                CATransaction.commit()
             } else if bar.animation(forKey: "wave") == nil {
                 bar.transform = CATransform3DIdentity
                 bar.add(MusicBars.idleAnimation(i), forKey: "wave")
@@ -2725,6 +2739,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func everySecond() {
         ticks += 1
         recheckAway()
+        // Live Music Bars off: nothing is listened to, but Spotify/Music say where the song is —
+        // let the bars wind down as a song ends and pick up again once the next one is under way.
+        if !liveBars, let np = model.nowPlaying, np.isPlaying, np.duration > 0 {
+            let pos = np.livePosition(at: Date())
+            WaveformDriver.shared.setResting(np.duration - pos < 2.5 || pos < 1.0)
+        } else if WaveformDriver.shared.resting {
+            WaveformDriver.shared.setResting(false)
+        }
         let now = Date()
         // Redraw the clock only while the music progress bar is on screen (keeps CPU near zero otherwise).
         if model.expanded || ticks % 30 == 0 { model.now = now }
@@ -3426,7 +3448,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "status":
             let dl = model.download.map { "download=\($0.name)|app=\($0.appIcon != nil)|tint=\($0.appTint.map { String(format: "%.2f,%.2f,%.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "blue") " } ?? ""
-            let text = dl + "videoFullScreen=\(model.videoFullScreen) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let np = model.nowPlaying
+            let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
+            let text = dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
