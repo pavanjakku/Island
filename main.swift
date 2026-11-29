@@ -450,7 +450,8 @@ struct IslandView: View {
     @ViewBuilder var music: some View {
         if let p = m.nowPlaying {
             let pos = p.livePosition(at: m.now)
-            // iPhone layout: artwork + title on top, progress below, controls centred at the bottom.
+            // iPhone layout: artwork + title on top, progress below, ⏮ ⏯ ⏭ centred and the output
+            // button at the right end of that row.
             VStack(spacing: 6) {
                 HStack(spacing: 11) {
                     artworkView(size: 42, corner: 9)
@@ -472,10 +473,9 @@ struct IslandView: View {
                 .foregroundColor(.white.opacity(0.78))
                 .padding(.vertical, 2)
                 HStack(spacing: 0) {
-                    // Left: shuffle (lit when on)
-                    IconButton(symbol: "shuffle", size: 13) { actions.toggleShuffle() }
-                        .foregroundColor(p.shuffle ? Color(nsColor: m.artColor) : .gray)
-                        .frame(width: 38)                                 // centred under the elapsed time
+                    // iPhone layout: no shuffle; an empty column the width of the output button keeps
+                    // ⏮ ⏯ ⏭ exactly centred.
+                    Color.clear.frame(width: 38, height: 1)
                     Spacer()
                     HStack(spacing: 28) {
                         IconButton(symbol: "backward.fill", size: 15) { actions.previous() }
