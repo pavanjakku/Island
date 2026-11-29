@@ -1786,8 +1786,6 @@ final class LoudnessProbe {
     /// We've seen this app silent (or watched it start), so its next sound is a fresh start:
     /// a resumed video, not one that was already playing when you pressed play on the music.
     var armed = false
-    /// You started the music while this app was already playing: leave it alone until it closes.
-    var overlay = false
 
     init?(process: AudioObjectID) {
         self.process = process
@@ -2481,9 +2479,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Like iPhone: when another app (Stremio, a browser video…) starts playing, pause the music.
     /// Its real loudness is checked, so a notification beep doesn't count: about 2 s of continuous
-    /// sound is needed. A video paused for 3 s or more and played again pauses the music again,
-    /// even though browsers keep their sound channel open in between. Never resumes the music by
-    /// itself, and a video that keeps playing while you press play on the music is left alone.
+    /// sound is needed. A video paused (silent) for 3 s or more and played again pauses the music
+    /// again, even though browsers and players keep their sound channel open in between. Never
+    /// resumes the music by itself; a video that keeps playing while you press play is left alone
+    /// until it goes silent.
     private func checkOtherAudio(now: Date) {
         guard pauseForOtherAudio else { stopLoudnessProbes(); return }
         let sources = OtherAudio.playing()
@@ -2527,10 +2526,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let soundNow = p.recent.count >= 4
                         && p.recent.reduce(0, +) / Double(p.recent.count) >= 0.4
                         && p.recent.filter({ $0 > 0.15 }).count >= 3
-                    if p.quietTicks >= 6 { p.sounding = false; p.armed = !p.overlay }   // 3 s of silence
+                    if p.quietTicks >= 6 { p.sounding = false; p.armed = true }   // 3 s of real silence (video paused)
+                    // Music just (re)started and this app is silent right now (video paused):
+                    // its next sound is a resume, even if that comes within 3 s.
+                    if !p.armed, !p.sounding, p.quietTicks >= 1, p.recent.count <= 2 { p.armed = true }
                     if soundNow, !p.sounding {
                         p.sounding = true
-                        if !p.armed, now.timeIntervalSince(p.started) < 4 { p.overlay = true }
                         startedNow = p.armed
                         p.armed = false
                     }
@@ -2629,7 +2630,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let text = OtherAudio.playing().map { src -> String in
                 var line = "\(src.bundle) \(OtherAudio.name(of: src))"
                 if let p = loudnessProbes[src.id] {
-                    line += " recent=\(p.recent.map { String(format: "%.2f", $0) }.joined(separator: ",")) sounding=\(p.sounding) armed=\(p.armed) overlay=\(p.overlay)"
+                    line += " recent=\(p.recent.map { String(format: "%.2f", $0) }.joined(separator: ",")) sounding=\(p.sounding) armed=\(p.armed)"
                 }
                 return line
             }.joined(separator: "\n") + "\n"
