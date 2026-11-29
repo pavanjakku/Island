@@ -119,7 +119,7 @@ final class IslandModel: ObservableObject {
     /// Wing width beside the notch for what's showing (music is slimmer than % readouts).
     var activeWing: CGFloat { primary == .music ? musicWing : wing }
     let noticeWing: CGFloat = 100   // alerts (charging, AirPods…) widen the closed island briefly
-    let hoverWing: CGFloat = 130    // pointer resting on the island during music: room for the song name
+    let hoverWing: CGFloat = 108    // pointer resting on the island during music: room for the song name (was 130)
 
     /// Pointer resting on the closed island while music shows: reveal title and artist.
     var showsSongPeek: Bool { lifted && primary == .music }
