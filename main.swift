@@ -492,11 +492,16 @@ struct IslandView: View {
                     .padding(.leading, -7.5)          // the icon's own transparent margin, too
                     .frame(width: 38, alignment: .leading)
                     Spacer()
+                    // Ambient: the same colour as the progress bar (the artwork's, mixed with white so
+                    // they stay crisp) and its soft glow; changes with each song.
                     HStack(spacing: 28) {
                         IconButton(symbol: "backward.fill", size: 15) { actions.previous() }
                         IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 20) { actions.playPause() }
                         IconButton(symbol: "forward.fill", size: 15) { actions.next() }
                     }
+                    .foregroundColor(Color(nsColor: ambientControlColor(m.artColor)))
+                    .shadow(color: Color(nsColor: m.artColor).opacity(0.3), radius: 3)
+                    .animation(.easeInOut(duration: 0.6), value: m.artColor)
                     Spacer()
                     // Right: where the sound is playing (AirPods, speakers…); click to switch
                     IconButton(symbol: outputSymbol(name: m.outputName, kind: m.outputKind), size: 14) {
@@ -1320,6 +1325,13 @@ func sizeText(_ bytes: Int64) -> String {
     f.countStyle = .file
     f.allowsNonnumericFormatting = false
     return f.string(fromByteCount: bytes)
+}
+
+/// Control-button colour that matches the progress bar: the artwork's colour, mixed with white.
+func ambientControlColor(_ tint: NSColor) -> NSColor {
+    let t = tint.usingColorSpace(.sRGB) ?? .white
+    return NSColor(srgbRed: t.redComponent * 0.3 + 0.7, green: t.greenComponent * 0.3 + 0.7,
+                   blue: t.blueComponent * 0.3 + 0.7, alpha: 1)       // 30% the song's colour, 70% white
 }
 
 /// The music app's icon for the player row (cached; it never changes).
