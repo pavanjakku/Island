@@ -903,9 +903,9 @@ final class AudioLevelTap {
         // sounds don't move the bars. Fall back to all audio if they can't be found.
         let processes = audioProcesses(bundlePrefix: bundleID)
         startLog = "procs=\(processes.count)"
-        let desc = processes.isEmpty
-            ? CATapDescription(stereoGlobalTapButExcludeProcesses: [])
-            : CATapDescription(stereoMixdownOfProcesses: processes)
+        // Not making sound yet (just launched): try again shortly rather than listening to everything.
+        guard !processes.isEmpty else { self.bundleID = nil; return false }
+        let desc = CATapDescription(stereoMixdownOfProcesses: processes)
         desc.uuid = UUID()
         desc.muteBehavior = .unmuted
         desc.isPrivate = true
@@ -1682,7 +1682,8 @@ enum OtherAudio {
     /// Apple apps whose sound counts as "watching or listening to something else".
     private static let appleApps = ["com.apple.Safari", "com.apple.WebKit", "com.apple.QuickTimePlayerX",
                                     "com.apple.TV", "com.apple.podcasts", "com.apple.FaceTime",
-                                    "com.apple.Photos", "com.apple.iBooksX", "com.apple.mobilephone"]
+                                    "com.apple.Photos", "com.apple.iBooksX", "com.apple.mobilephone",
+                                    "com.apple.avconferenced"]
     /// The music players themselves, and Island.
     private static let ownMusic = ["com.spotify.client", "com.apple.Music", "local.island"]
 
@@ -1720,6 +1721,7 @@ enum OtherAudio {
         var n = NSRunningApplication(processIdentifier: s.pid)?.localizedName ?? s.bundle
         if let r = n.range(of: " Helper") { n = String(n[..<r.lowerBound]) }
         if s.bundle.hasPrefix("com.apple.WebKit") { n = "Safari" }
+        if s.bundle == "com.apple.avconferenced" { n = "Call" }
         return n
     }
 
@@ -1879,6 +1881,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var otherAudioSince: [AudioObjectID: Date] = [:]
     private var otherAudioHandled: Set<AudioObjectID> = []
     private var loudnessProbes: [AudioObjectID: LoudnessProbe] = [:]
+    private var probeFailed: Set<AudioObjectID> = []
+    private var hotKeyStatus: OSStatus = 0
     /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
     private var liveBars: Bool { UserDefaults.standard.object(forKey: "liveBars") as? Bool ?? true }
     private var leftSince: Date?
@@ -2008,7 +2012,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let state = model.state
 
         let inside = islandRect(state).insetBy(dx: -6, dy: -6).contains(p)
-        panel.ignoresMouseEvents = !inside
+        if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
 
         switch state {
         case .expanded:
@@ -2053,7 +2057,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         let id = EventHotKeyID(signature: OSType(0x49534C44), id: 1)   // 'ISLD'
-        RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+        hotKeyStatus = RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
     }
 
     private func openSearch() {
@@ -2160,6 +2164,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Music normally updates from Spotify/Music's own announcements; poll only as a backup,
         // or every 2 s while the island is open so the progress bar stays exact.
         if (model.expanded && ticks % 2 == 0) || ticks % 30 == 0 { refreshMusic() }
+        // Listener couldn't start (player not making sound yet): retry every 3 s while music plays.
+        if !audioTap.isRunning, ticks % 3 == 0, liveBars, model.nowPlaying?.isPlaying == true { updateAudioTap() }
 
         // A tap that gets no audio at all never calls levelsArrived; watch for that here.
         if audioTap.isRunning, Date().timeIntervalSince(lastLevelsAt) > 6 {
@@ -2474,6 +2480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ids = Set(sources.map(\.id))
         otherAudioSince = otherAudioSince.filter { ids.contains($0.key) }
         otherAudioHandled.formIntersection(ids)
+        probeFailed.formIntersection(ids)
         for (id, probe) in loudnessProbes where !ids.contains(id) { probe.stop(); loudnessProbes[id] = nil }
 
         let musicPlaying = model.nowPlaying?.isPlaying == true
@@ -2491,10 +2498,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             var playingForReal = false
             if liveBars {
-                if loudnessProbes[src.id] == nil {
+                if loudnessProbes[src.id] == nil, !probeFailed.contains(src.id) {
                     if let p = LoudnessProbe(process: src.id) { loudnessProbes[src.id] = p }
-                    else { playingForReal = now.timeIntervalSince(since) >= 4 }   // can't measure: wait longer
+                    else { probeFailed.insert(src.id) }
                 }
+                if probeFailed.contains(src.id) { playingForReal = now.timeIntervalSince(since) >= 4 }   // can't measure: wait longer
                 if let p = loudnessProbes[src.id] {
                     if let share = p.takeLoudShare() { p.score = share > 0.6 ? p.score + 1 : max(0, p.score - 2) }
                     playingForReal = p.score >= 4                                     // ~2 s of sound
@@ -2588,7 +2596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "stall":   // simulate a stuck listener: point it at a running but silent process
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "status":
-            let text = "refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = "hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
