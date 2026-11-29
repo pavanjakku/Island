@@ -316,7 +316,7 @@ struct IslandView: View {
         case .music: MusicBars(color: m.artColor)
         case .download:
             // The ring already shows the %, so beside the notch show how much has downloaded.
-            if let d = m.download { compactValue(ByteCountFormatter.string(fromByteCount: d.bytes, countStyle: .file),
+            if let d = m.download { compactValue(sizeText(d.bytes),
                                                   tint: downloadTint) }
         case .custom:
             if let c = m.custom { compactValue(customValue(c), tint: .cyan) }
@@ -334,14 +334,14 @@ struct IslandView: View {
 
     func downloadValue(_ d: DownloadInfo) -> String {
         if let f = d.fraction { return "\(Int((f * 100).rounded()))%" }
-        return ByteCountFormatter.string(fromByteCount: d.bytes, countStyle: .file)
+        return sizeText(d.bytes)
     }
 
     /// Open island: how much has downloaded, and of how much when known ("23.4 MB / 100 MB").
     func downloadSize(_ d: DownloadInfo) -> String {
-        let done = ByteCountFormatter.string(fromByteCount: d.bytes, countStyle: .file)
+        let done = sizeText(d.bytes)
         guard let t = d.total, t > 0 else { return done }
-        return "\(done) / \(ByteCountFormatter.string(fromByteCount: t, countStyle: .file))"
+        return "\(done) / \(sizeText(t))"
     }
 
     func customValue(_ c: CustomActivity) -> String {
@@ -1192,6 +1192,14 @@ func appIcon(atPath path: String) -> NSImage {
     NSWorkspace.shared.icon(forFile: URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
 }
 
+/// File size like Finder shows it ("104.9 MB"), but "0 KB" rather than "Zero KB".
+func sizeText(_ bytes: Int64) -> String {
+    let f = ByteCountFormatter()
+    f.countStyle = .file
+    f.allowsNonnumericFormatting = false
+    return f.string(fromByteCount: bytes)
+}
+
 /// Short everyday app names, so they fit beside the icon ("Brave Browser" → "Brave").
 func shortAppName(_ n: String) -> String {
     var n = n
@@ -1698,6 +1706,9 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
     /// Browsers publish progress on the file for Finder's progress bar; read the same value.
     private func progress(of url: URL) -> (Double?, Int64, Int64?) {
         if url.pathExtension == "download" {                     // Safari: a bundle
+            let inner = ((try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
+                .compactMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize }.map(Int64.init).max() ?? 0
+            if let (f, total) = publishedProgress(near: inner) { return (f, inner, total) }
             let info = NSDictionary(contentsOf: url.appendingPathComponent("Info.plist"))
             var so = (info?["DownloadEntryProgressBytesSoFar"] as? NSNumber)?.int64Value ?? 0
             let total = (info?["DownloadEntryProgressTotalToLoad"] as? NSNumber)?.int64Value ?? 0
@@ -1708,7 +1719,7 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
             var buf = [CChar](repeating: 0, count: 64)
             let n = getxattr(url.path, "com.apple.progress.fractionCompleted", &buf, buf.count - 1, 0, 0)
             if n > 0, let f = Double(String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)), f > 0 {   // 0 = not reported yet
-                return (min(f, 1), so, Int64(Double(so) / f))
+                return (min(f, 1), so, nil)          // % only; a total estimated from it can be far off
             }
             return (nil, so, nil)
         }
@@ -1716,17 +1727,20 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
         var buf = [CChar](repeating: 0, count: 64)
         let n = getxattr(url.path, "com.apple.progress.fractionCompleted", &buf, buf.count - 1, 0, 0)
         if n > 0, let f = Double(String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)), f > 0 {   // 0 = not reported yet
-            return (min(f, 1), bytes, Int64(Double(bytes) / f))
+            return (min(f, 1), bytes, publishedProgress(near: bytes)?.1)
         }
-        // Chromium: the progress it publishes for Finder. It doesn't say which file it's for, so take
-        // the one whose byte count is closest to this file's size.
-        let candidates = published.filter { !$0.isFinished && $0.totalUnitCount > 0 }
-        if let best = candidates.min(by: { abs($0.completedUnitCount - bytes) < abs($1.completedUnitCount - bytes) }),
-           candidates.count == 1 || abs(best.completedUnitCount - bytes) < 8_000_000 {
-            let f = Double(best.completedUnitCount) / Double(best.totalUnitCount)
-            if f > 0 { return (min(f, 1), bytes, best.totalUnitCount) }
-        }
+        if let (f, total) = publishedProgress(near: bytes) { return (f, bytes, total) }
         return (nil, bytes, nil)
+    }
+
+    /// The progress a browser publishes for Finder (Chromium always, Safari too). It doesn't say
+    /// which file it's for, so take the one whose byte count is closest to this file's size.
+    private func publishedProgress(near bytes: Int64) -> (Double, Int64)? {
+        let candidates = published.filter { !$0.isFinished && $0.totalUnitCount > 0 }
+        guard let best = candidates.min(by: { abs($0.completedUnitCount - bytes) < abs($1.completedUnitCount - bytes) }),
+              candidates.count == 1 || abs(best.completedUnitCount - bytes) < 8_000_000 else { return nil }
+        let f = Double(best.completedUnitCount) / Double(best.totalUnitCount)
+        return f > 0 ? (min(f, 1), best.totalUnitCount) : nil
     }
 }
 
@@ -2615,13 +2629,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         downloads.onChange = { [weak self] d in
             guard let self else { return }
             if self.downloadFinishing { self.pendingDownload = .some(d); return }   // let the ring close first
+            if d == nil, let last = self.model.download { self.lastDownload = last; self.lastDownloadGone = Date() }
             if self.model.download != d { self.model.download = d }
         }
         downloads.onFinished = { [weak self] name in
             guard let self else { return }
             // Close the ring: fill it to 100% for a moment, then show "Downloaded ✓".
-            if var d = self.model.download {
+            // Safari removes its download a moment before the finished file appears: use what was showing.
+            let recent = Date().timeIntervalSince(self.lastDownloadGone) < 3 ? self.lastDownload : nil
+            if var d = self.model.download ?? recent {
                 d.fraction = 1
+                if let t = d.total { d.bytes = t }          // show the full size as it closes
                 self.downloadFinishing = true
                 self.model.download = d
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
@@ -2644,6 +2662,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var customExpiry: Timer?
     private var downloadFinishing = false
     private var pendingDownload: DownloadInfo?? = nil
+    private var lastDownload: DownloadInfo?
+    private var lastDownloadGone = Date.distantPast
 
     /// Listens for `island show|done|clear …` (see the `island` script in the project).
     /// Shows your own activity, remembers it across a restart, and drops it after 10 minutes
