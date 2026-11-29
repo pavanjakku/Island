@@ -79,7 +79,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 - **AirPods automatic switching:** while the live bars listen, macOS treats the AirPods as busy, so they won't switch to the iPhone automatically during Mac music — tap **Move to iPhone** on the iPhone (or turn **Live Music Bars** off in the right-click menu). ScreenCaptureKit avoided this but was removed because it keeps a screen capture running.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
 - Downloads idle for 30 s (paused Safari downloads, a crashed browser's leftovers) are hidden.
-- Only on a screen with a notch; hides on displays without one, while the screen saver runs, or when the Mac is locked.
+- Only on a screen with a notch; hides on displays without one, while the screen saver runs, when the Mac is locked or the display sleeps — and then stops all listening too, so the recording dot goes off (it checks every second that you're still away, in case macOS misses telling it).
 - Drawn at the highest window level because macOS 27 tints anything lower. The window is click-through except where the island is.
 - With a very full menu bar, macOS may place status icons right beside the notch; the compact wings (~54 pt) can cover part of one while an activity shows. macOS doesn't reveal status-icon positions without Accessibility permission.
 

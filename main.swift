@@ -2523,12 +2523,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Hide while the screen saver runs or the Mac is locked (the island sits above those layers).
         let dnc = DistributedNotificationCenter.default()
-        for (name, visible) in [("com.apple.screensaver.didstart", false), ("com.apple.screensaver.didstop", true),
-                                ("com.apple.screenIsLocked", false), ("com.apple.screenIsUnlocked", true)] {
+        // …and while you're away (screen saver, locked, display asleep) stop all listening too, so
+        // macOS's recording dot goes off; everything starts again when you're back.
+        for (name, flag, on) in [("com.apple.screensaver.didstart", 0, true), ("com.apple.screensaver.didstop", 0, false),
+                                 ("com.apple.screenIsLocked", 1, true), ("com.apple.screenIsUnlocked", 1, false)] {
             dnc.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
-                self?.panel.animator().alphaValue = visible ? 1 : 0
+                self?.setAway(flag, on)
             }
         }
+        let wsnc = NSWorkspace.shared.notificationCenter
+        wsnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.setAway(2, true) }
+        wsnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.setAway(2, false) }
 
         // Test hook: `./test.sh <state>` (see test.sh).
         dnc.addObserver(forName: Notification.Name("local.island.test"), object: nil, queue: .main) { [weak self] n in
@@ -2718,6 +2723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func everySecond() {
         ticks += 1
+        recheckAway()
         let now = Date()
         // Redraw the clock only while the music progress bar is on screen (keeps CPU near zero otherwise).
         if model.expanded || ticks % 30 == 0 { model.now = now }
@@ -2775,7 +2781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Run the level meter only while music is playing in the island.
     private func updateAudioTap() {
-        guard model.showMusic, liveBars, let np = model.nowPlaying, np.isPlaying else {
+        guard model.showMusic, liveBars, !screenAway, let np = model.nowPlaying, np.isPlaying else {
             if audioTap.isRunning { audioTap.stop() }
             WaveformDriver.shared.setLive(false)
             return
@@ -2809,7 +2815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// If music is playing but the tap has heard nothing for 6 s (Spotify restarted, Mac woke from
     /// sleep, output changed), reconnect it. At most once every 20 s.
     private func restartTapIfStuck(quietFor: TimeInterval) {
-        guard quietFor > 6, Date().timeIntervalSince(lastTapRestart) > 20, liveBars,
+        guard quietFor > 6, Date().timeIntervalSince(lastTapRestart) > 20, liveBars, !screenAway,
               let np = model.nowPlaying, np.isPlaying, model.showMusic else { return }
         lastTapRestart = Date()
         audioTap.stop()
@@ -3096,7 +3102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// resumes the music by itself; a video that keeps playing while you press play is left alone
     /// until it goes silent.
     private func checkOtherAudio(now: Date) {
-        guard pauseForOtherAudio else { stopLoudnessProbes(); return }
+        guard pauseForOtherAudio, !screenAway else { stopLoudnessProbes(); return }
         // Asking macOS which apps are making sound costs its sound service a little each time:
         // ask once a second (every other tick); loudness checks still run twice a second.
         otherAudioTick += 1
@@ -3333,6 +3339,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         exit(0)
     }
 
+    // MARK: Away (screen saver / locked / display asleep)
+
+    private var awayReasons: Set<Int> = []        // 0 screen saver, 1 locked, 2 display asleep
+    private var screenAway: Bool { !awayReasons.isEmpty }
+
+    /// macOS doesn't always announce the end (a screen saver that quits or crashes, a missed
+    /// unlock): while "away", check once a second whether it's really still so.
+    private func recheckAway() {
+        guard screenAway else { return }
+        if awayReasons.contains(0),
+           NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.ScreenSaver.Engine").isEmpty,
+           !NSWorkspace.shared.runningApplications.contains(where: { $0.localizedName == "ScreenSaverEngine" }) {
+            setAway(0, false)
+        }
+        if awayReasons.contains(1) {
+            let session = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
+            if (session["CGSSessionScreenIsLocked"] as? Bool) != true { setAway(1, false) }
+        }
+    }
+
+    private func setAway(_ reason: Int, _ on: Bool) {
+        let was = screenAway
+        if on { awayReasons.insert(reason) } else { awayReasons.remove(reason) }
+        guard was != screenAway else { return }
+        panel.animator().alphaValue = screenAway ? 0 : 1
+        if screenAway {
+            audioTap.stop()                          // music bars stop listening
+            stopLoudnessProbes()                     // video check stops listening
+            WaveformDriver.shared.setLive(false)
+        } else {
+            lastLevelsAt = Date(); silentSince = nil
+            updateAudioTap()                         // back: bars listen again if music plays
+            refreshMusic()
+        }
+    }
+
     // MARK: Test hook
 
     private func runTest(_ what: String) {
@@ -3402,6 +3444,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .joined(separator: "\n") + "\nbutton shows: " + model.outputName + "\n"
             try? text.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt"),
                             atomically: true, encoding: .utf8)
+        case "away": setAway(0, true)           // simulate the screen saver starting
+        case "back": setAway(0, false)          // …and stopping
         case "audioapps":
             let text = OtherAudio.playing().map { src -> String in
                 var line = "\(src.bundle) \(OtherAudio.name(of: src))"
