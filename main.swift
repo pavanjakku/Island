@@ -683,7 +683,7 @@ struct SongProgress: NSViewRepresentable {
 
     func makeNSView(context: Context) -> SongProgressView { SongProgressView() }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SongProgressView, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? 200, height: 3)        // a 3 pt line; the handle overflows it
+        CGSize(width: proposal.width ?? 200, height: 4)        // a 4 pt line; the handle overflows it
     }
     func updateNSView(_ v: SongProgressView, context: Context) {
         v.set(fraction: min(max(fraction, 0), 1), tint: NSColor(tint), playing: playing)
@@ -736,7 +736,7 @@ final class SongProgressView: NSView {
     }
 
     private func layoutBar() {
-        let b = bounds, h: CGFloat = 3, y = b.midY - h / 2
+        let b = bounds, h: CGFloat = 4, y = b.midY - h / 2
         let w = max(b.width * fraction, 4)
         track.frame = CGRect(x: 0, y: y, width: b.width, height: h); track.cornerRadius = h / 2
         fill.frame = CGRect(x: 0, y: y, width: w, height: h); fill.cornerRadius = h / 2
@@ -746,7 +746,7 @@ final class SongProgressView: NSView {
         gradient.frame = CGRect(x: 0, y: 0, width: w, height: h)
         gradient.colors = [tint.withAlphaComponent(0.85).cgColor, NSColor(white: 1, alpha: 0.95).cgColor]
         sweep.frame = CGRect(x: -36, y: 0, width: 36, height: h)
-        knob.bounds = CGRect(x: 0, y: 0, width: 7, height: 7); knob.cornerRadius = 3.5
+        knob.bounds = CGRect(x: 0, y: 0, width: 8, height: 8); knob.cornerRadius = 4
         knob.position = CGPoint(x: w, y: b.midY)
         knob.shadowColor = tint.cgColor
     }
