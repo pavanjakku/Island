@@ -1786,6 +1786,8 @@ final class LoudnessProbe {
     /// We've seen this app silent (or watched it start), so its next sound is a fresh start:
     /// a resumed video, not one that was already playing when you pressed play on the music.
     var armed = false
+    /// Last time this app was silent (checked even while the music is paused, for the app that paused it).
+    var lastSilentAt = Date.distantPast
 
     init?(process: AudioObjectID) {
         self.process = process
@@ -1889,6 +1891,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var otherAudioHandled: Set<AudioObjectID> = []
     private var loudnessProbes: [AudioObjectID: LoudnessProbe] = [:]
     private var probeFailed: Set<AudioObjectID> = []
+    /// Apps Island paused the music for; they're still measured while the music is off.
+    private var pausedFor: Set<AudioObjectID> = []
+    private var musicWasPlaying = false
     private var hotKeyStatus: OSStatus = 0
     /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
     private var liveBars: Bool { UserDefaults.standard.object(forKey: "liveBars") as? Bool ?? true }
@@ -2490,11 +2495,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         otherAudioSince = otherAudioSince.filter { ids.contains($0.key) }
         otherAudioHandled.formIntersection(ids)
         probeFailed.formIntersection(ids)
+        pausedFor.formIntersection(ids)
         for (id, probe) in loudnessProbes where !ids.contains(id) { probe.stop(); loudnessProbes[id] = nil }
 
-        // Nothing to pause: listen to nothing.
-        guard model.nowPlaying?.isPlaying == true else {
-            stopLoudnessProbes()
+        // Nothing to pause: listen to nothing, except the app Island paused the music for —
+        // its silences (video paused) are noted so a quick pause → play music → resume still counts.
+        let musicPlaying = model.nowPlaying?.isPlaying == true
+        defer { musicWasPlaying = musicPlaying }
+        guard musicPlaying else {
+            for (id, probe) in loudnessProbes {
+                if pausedFor.contains(id) {
+                    if let share = probe.takeLoudShare(), share < 0.05 { probe.lastSilentAt = now }
+                } else { probe.stop(); loudnessProbes[id] = nil }
+            }
             for src in sources where otherAudioSince[src.id] == nil { otherAudioSince[src.id] = now }
             otherAudioHandled.formUnion(ids)     // already playing before the music: not a fresh start
             return
@@ -2518,7 +2531,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     } else { probeFailed.insert(src.id) }
                 }
                 if let p = probe {
+                    if !musicWasPlaying {
+                        // Music just started again. If this app was silent a moment ago (video paused),
+                        // its sound now is a resume: start fresh and pause the music again.
+                        p.recent = []; p.sounding = false; p.quietTicks = 0
+                        if now.timeIntervalSince(p.lastSilentAt) < 5 { p.armed = true }
+                    }
                     if let share = p.takeLoudShare() {
+                        if share < 0.05 { p.lastSilentAt = now }
                         p.recent = Array((p.recent + [share]).suffix(5))
                         p.quietTicks = share < 0.05 ? p.quietTicks + 1 : 0
                     }
@@ -2543,6 +2563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             guard startedNow else { continue }
             otherAudioHandled.insert(src.id)
+            pausedFor.insert(src.id)
             guard let np = model.nowPlaying, np.isPlaying else { continue }
             media.command("pause", app: np.app)
             show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "",
