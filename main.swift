@@ -421,13 +421,16 @@ struct IslandView: View {
     var expanded: some View {
         VStack(spacing: 8) {
             // Top band beside the notch: search on the left, Siri on the right.
+            // Every row shares the same left edge (the artwork's) and right edge (the bars').
+            // Icon buttons have 5 pt of tap area around the glyph; the -5 puts the glyph on the edge.
             HStack {
                 IconButton(symbol: "magnifyingglass", size: 14) { actions.openSearch() }
+                    .padding(.leading, -5)
                 Spacer()
                 SiriButton(size: 18) { actions.openSiri() }
+                    .padding(.trailing, -5)
             }
             .frame(height: m.notchHeight - 6)
-            .padding(.horizontal, 2)
 
             activityRows
             if m.showMusic { music } else { Spacer().frame(height: 4) }
@@ -464,10 +467,10 @@ struct IslandView: View {
                 }
                 // elapsed · bar · total length on one line, bar shorter than the panel.
                 HStack(spacing: 10) {
-                    Text(timeText(pos)).frame(width: 38)                 // same column as shuffle below
+                    Text(timeText(pos)).frame(width: 38, alignment: .leading)      // on the left edge
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
                                  tint: Color(nsColor: m.artColor), playing: p.isPlaying)
-                    Text(timeText(p.duration)).frame(width: 38)          // total length; same column as output below
+                    Text(timeText(p.duration)).frame(width: 38, alignment: .trailing) // total; on the right edge
                 }
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundColor(.white.opacity(0.78))
@@ -489,7 +492,8 @@ struct IslandView: View {
                     }
                     .foregroundColor(.gray)
                     .help(m.outputName)
-                    .frame(width: 38)                                     // centred under the total time
+                    .padding(.trailing, -5)
+                    .frame(width: 38, alignment: .trailing)               // on the right edge
                 }
             }
         } else {
