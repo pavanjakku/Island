@@ -647,6 +647,7 @@ struct SpinningArc: NSViewRepresentable {
         arc.fillColor = nil; arc.lineWidth = 2.2; arc.lineCap = .round
         arc.strokeStart = 0; arc.strokeEnd = 0.25
         let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
         spin.fromValue = 0; spin.toValue = -2 * Double.pi
         spin.duration = 1; spin.repeatCount = .infinity
         arc.add(spin, forKey: "spin")
@@ -824,15 +825,18 @@ final class SongProgressView: NSView {
         knob.shadowRadius = 2
         guard playing, bounds.width > 0 else { return }
         let move = CABasicAnimation(keyPath: "position.x")
+        move.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
         move.fromValue = -18; move.toValue = bounds.width + 18
         move.duration = 2.4; move.repeatCount = .infinity
         sweep.add(move, forKey: "sweep")
         let breathe = CABasicAnimation(keyPath: "transform.scale")
+        breathe.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
         breathe.fromValue = 0.88; breathe.toValue = 1.12
         breathe.duration = 0.98; breathe.autoreverses = true; breathe.repeatCount = .infinity
         breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         knob.add(breathe, forKey: "breathe")
         let halo = CABasicAnimation(keyPath: "shadowRadius")
+        halo.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
         halo.fromValue = 1.5; halo.toValue = 4.5
         halo.duration = 0.98; halo.autoreverses = true; halo.repeatCount = .infinity
         halo.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
@@ -908,6 +912,7 @@ struct MusicBars: NSViewRepresentable {
         // Each move eases in and out, like a bar bouncing to the beat (not a slow drift).
         a.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: patterns[i].count - 1)
         a.timeOffset = Double(i) * 0.29
+        a.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
         a.isRemovedOnCompletion = false
         return a
     }
@@ -1060,9 +1065,10 @@ final class WaveformDriver {
         guard live else { return }
         let sets = allBars
         guard !sets.isEmpty else { return }
+        // No glide between readings: each glide made macOS redraw the bars at the display's full
+        // rate (120 Hz on ProMotion), costing ~8% of WindowServer. 30 readings a second look as smooth.
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.05)      // glide between readings
-        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        CATransaction.setDisableActions(true)
         for bars in sets {
             for (i, bar) in bars.enumerated() where i < levels.count {
                 let scale = CGFloat(0.2 + 0.72 * min(max(levels[i], 0), 1))    // like Apple: ~20–92% of full height
