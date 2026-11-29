@@ -729,12 +729,16 @@ final class SongProgressView: NSView {
     /// While dragging, and briefly after letting go, the bar follows the pointer, not the player.
     private var held: Double?
     private var heldUntil = Date.distantPast
+    private var lastDrag = Date.distantPast
+    /// True while the bar is being dragged: the island stays open even if the pointer slips off it.
+    static var dragging = false
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { drag(event) }
     override func mouseDragged(with event: NSEvent) { drag(event) }
     override func mouseUp(with event: NSEvent) {
         drag(event)
+        Self.dragging = false
         if let f = held { onSeek(f) }
         heldUntil = Date().addingTimeInterval(1.5)            // until the player reports the new spot
     }
@@ -743,6 +747,8 @@ final class SongProgressView: NSView {
         let f = min(max(Double(x / max(bounds.width, 1)), 0), 1)
         held = f
         heldUntil = .distantFuture
+        lastDrag = Date()
+        Self.dragging = true
         CATransaction.begin(); CATransaction.setDisableActions(true)
         fraction = f; layoutBar()
         CATransaction.commit()
@@ -767,6 +773,8 @@ final class SongProgressView: NSView {
 
     func set(fraction incoming: Double, tint t: NSColor, playing p: Bool) {
         var f = incoming
+        // A release that never arrived (pointer left the island mid-drag): let go after 2 s.
+        if heldUntil == .distantFuture, Date().timeIntervalSince(lastDrag) > 2 { heldUntil = .distantPast; Self.dragging = false }
         if let h = held {
             if Date() < heldUntil && abs(incoming - h) > 0.01 { f = h } else { held = nil }
         }
@@ -2537,7 +2545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .expanded:
             if inside { leftSince = nil }
             else if leftSince == nil { leftSince = Date() }
-            else if !outputMenuOpen, Date().timeIntervalSince(leftSince!) > 0.5 {
+            else if !outputMenuOpen, !SongProgressView.dragging, Date().timeIntervalSince(leftSince!) > 0.5 {
                 model.expanded = false; leftSince = nil
             }
         case .idle, .compact:
