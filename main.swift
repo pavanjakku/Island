@@ -1741,6 +1741,14 @@ final class MediaWatcher {
         }
     }
 
+    /// The player's own volume (0–100), or nil if it can't be read. Runs on the player queue.
+    func playerVolume(app: String, _ done: @escaping (Int?) -> Void) {
+        queue.async {
+            let v = self.run("tell application \"\(app)\" to sound volume")?.int32Value
+            DispatchQueue.main.async { done(v.map(Int.init)) }
+        }
+    }
+
     func command(_ verb: String, app: String) {
         queue.async { _ = self.run("tell application \"\(app)\" to \(verb)") }
     }
@@ -2151,6 +2159,24 @@ func outputDevices() -> [OutputDevice] {
     }
 }
 
+/// Is the current output muted or at volume 0? (Reads the device's settings; listens to nothing.)
+func outputIsSilent() -> Bool {
+    let dev = defaultOutputID()
+    guard dev != 0 else { return false }
+    var muted: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput,
+                                       mElement: kAudioObjectPropertyElementMain)
+    if AudioObjectHasProperty(dev, &a), AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &muted) == noErr, muted != 0 { return true }
+    var vol: Float32 = 1
+    size = UInt32(MemoryLayout<Float32>.size)
+    a.mSelector = kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+    if AudioObjectHasProperty(dev, &a), AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &vol) == noErr { return vol < 0.005 }
+    a.mSelector = kAudioDevicePropertyVolumeScalar; a.mElement = 1                   // fallback: left channel
+    if AudioObjectHasProperty(dev, &a), AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &vol) == noErr { return vol < 0.005 }
+    return false
+}
+
 func defaultOutputID() -> AudioObjectID {
     var id = AudioObjectID(0)
     _ = audioProperty(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, &id)
@@ -2451,6 +2477,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var otherAudioPrimed = false
     private var musicWasPlaying = false
     private var resumeQuietSince: Date?
+    private var restTick = 0
+    private var playerMuted = false
     private var otherAudioTick = 0
     private var lastSources: [OtherAudio.Source]?
     private var hotKeyStatus: OSStatus = 0
@@ -2817,6 +2845,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var recording: [[Float]]?
     /// The listener has heard real sound since it started (so later silence is real silence).
     private var heardMusic = false
+    private var levelCount = 0
+    private var macSilent = false
 
     private func levelsArrived(_ levels: [Float]) {
         if recording != nil {
@@ -2833,6 +2863,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard liveBars, audioTap.isRunning else { WaveformDriver.shared.setLive(false); return }
         lastLevels = levels
         lastLevelsAt = Date()
+        // The listener hears Spotify before the Mac's volume is applied: if the Mac is muted or at
+        // 0 you hear nothing, so the bars rest too (checked a few times a second, not every reading).
+        levelCount += 1
+        if levelCount % 8 == 0 { macSilent = outputIsSilent() }
+        if macSilent { WaveformDriver.shared.setLive(true); WaveformDriver.shared.show([0, 0, 0, 0, 0]); return }
         if levels.contains(where: { $0 > 0.02 }) {
             silentSince = nil
             heardMusic = true
@@ -3322,7 +3357,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateResting() {
         if !liveBars, let np = model.nowPlaying, np.isPlaying, np.duration > 0 {
             let pos = np.livePosition(at: Date())
-            WaveformDriver.shared.setResting(np.duration - pos < 2.5 && pos > 1)
+            // Silent on purpose too: the Mac muted / at 0, or the player's own volume at 0.
+            restTick += 1
+            if restTick % 6 == 0 { media.playerVolume(app: np.app) { [weak self] v in self?.playerMuted = (v ?? 100) == 0 } }
+            let silent = outputIsSilent() || playerMuted
+            WaveformDriver.shared.setResting(silent || (np.duration - pos < 2.5 && pos > 1))
         } else if WaveformDriver.shared.resting {
             WaveformDriver.shared.setResting(false)
         }
