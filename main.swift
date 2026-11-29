@@ -228,9 +228,9 @@ struct IslandView: View {
     var body: some View {
         let state = m.state
         let size = m.size(for: state)
-        // Closed: the notch's own curve. Open: up to 30 pt, but never more than ~30% of the height,
-        // so a short island (e.g. just search & Siri) doesn't turn into a pill.
-        let radius: CGFloat = [.idle, .compact, .notice].contains(state) ? 10 : min(30, size.height * 0.3)
+        // Closed: the notch's own curve. Open: ~30% of the height, between 14 and 30 pt — the
+        // short search & Siri bar gets soft 14 pt corners without turning into a pill.
+        let radius: CGFloat = [.idle, .compact, .notice].contains(state) ? 10 : min(30, max(14, size.height * 0.3))
 
         ZStack(alignment: .top) {
             ZStack(alignment: .top) {
