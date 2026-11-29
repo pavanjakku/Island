@@ -1721,10 +1721,131 @@ enum OtherAudio {
         return n
     }
 
+    /// UID of the Mac's built-in speakers (only used as a silent clock), else the current output.
+    static func builtInSpeakersUID() -> String? {
+        var addr = prop(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(sys, &addr, 0, nil, &size) == noErr else { return nil }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(sys, &addr, 0, nil, &size, &ids) == noErr else { return nil }
+        func uid(_ id: AudioObjectID) -> String? {
+            var a = prop(kAudioDevicePropertyDeviceUID)
+            var u: Unmanaged<CFString>?
+            var sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &u) == noErr, let u else { return nil }
+            return u.takeRetainedValue() as String
+        }
+        for id in ids {
+            var a = prop(kAudioDevicePropertyTransportType)
+            var t: UInt32 = 0
+            var sz = UInt32(MemoryLayout<UInt32>.size)
+            AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &t)
+            var out = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                 mScope: kAudioObjectPropertyScopeOutput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+            var outSize: UInt32 = 0
+            AudioObjectGetPropertyDataSize(id, &out, 0, nil, &outSize)
+            if t == kAudioDeviceTransportTypeBuiltIn, outSize > 0, let u = uid(id) { return u }
+        }
+        var d = AudioObjectID(0)
+        var dsz = UInt32(MemoryLayout<AudioObjectID>.size)
+        var da = prop(kAudioHardwarePropertyDefaultOutputDevice)
+        guard AudioObjectGetPropertyData(sys, &da, 0, nil, &dsz, &d) == noErr else { return nil }
+        return uid(d)
+    }
+
     private static func prop(_ sel: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
                                    mElement: kAudioObjectPropertyElementMain)
     }
+}
+
+/// Measures how loud one other app really is, for a short while, so a notification beep
+/// (which can leave an app's sound channel open for seconds) isn't mistaken for a video.
+/// Only a loudness number is kept; the sound itself is thrown away.
+final class LoudnessProbe {
+    let process: AudioObjectID
+    let started = Date()
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var aggregateID = AudioObjectID(kAudioObjectUnknown)
+    private var procID: AudioDeviceIOProcID?
+    private let queue = DispatchQueue(label: "island.loudness", qos: .utility)
+    private let lock = NSLock()
+    private var loudFrames = 0, allFrames = 0
+    /// Running score: up while sound keeps going, down in silence.
+    var score = 0
+
+    init?(process: AudioObjectID) {
+        self.process = process
+        let desc = CATapDescription(stereoMixdownOfProcesses: [process])
+        desc.uuid = UUID()
+        desc.muteBehavior = .unmuted
+        desc.isPrivate = true
+        var tap = AudioObjectID(kAudioObjectUnknown)
+        guard AudioHardwareCreateProcessTap(desc, &tap) == noErr else { return nil }
+        tapID = tap
+        guard let clock = OtherAudio.builtInSpeakersUID() else { stop(); return nil }
+        let aggregate: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "Island Loudness Check",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceMainSubDeviceKey: clock,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: clock]],
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
+                                               kAudioSubTapUIDKey: desc.uuid.uuidString]],
+        ]
+        var agg = AudioObjectID(kAudioObjectUnknown)
+        guard AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &agg) == noErr else { stop(); return nil }
+        aggregateID = agg
+        var proc: AudioDeviceIOProcID?
+        let st = AudioDeviceCreateIOProcIDWithBlock(&proc, agg, queue) { [weak self] _, input, _, _, _ in
+            self?.measure(UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input)))
+        }
+        guard st == noErr, let proc else { stop(); return nil }
+        procID = proc
+        guard AudioDeviceStart(agg, proc) == noErr else { stop(); return nil }
+    }
+
+    private func measure(_ list: UnsafeMutableAudioBufferListPointer) {
+        var loudest: Float = 0
+        var frames = 0
+        for buf in list {
+            guard let data = buf.mData else { continue }
+            let count = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+            guard count > 0 else { continue }
+            var rms: Float = 0
+            vDSP_rmsqv(data.assumingMemoryBound(to: Float.self), 1, &rms, vDSP_Length(count))
+            loudest = max(loudest, rms)
+            frames = max(frames, count / max(Int(buf.mNumberChannels), 1))
+        }
+        lock.lock()
+        allFrames += frames
+        if loudest > 0.004 { loudFrames += frames }
+        lock.unlock()
+    }
+
+    /// Share of the time since the last call that had real sound (0…1), or nil if no audio arrived.
+    func takeLoudShare() -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        defer { loudFrames = 0; allFrames = 0 }
+        return allFrames > 0 ? Double(loudFrames) / Double(allFrames) : nil
+    }
+
+    func stop() {
+        if let procID, aggregateID != kAudioObjectUnknown {
+            AudioDeviceStop(aggregateID, procID)
+            AudioDeviceDestroyIOProcID(aggregateID, procID)
+        }
+        procID = nil
+        if aggregateID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggregateID) }
+        aggregateID = AudioObjectID(kAudioObjectUnknown)
+        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
+        tapID = AudioObjectID(kAudioObjectUnknown)
+    }
+    deinit { stop() }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -1755,6 +1876,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// When each other app's sound started, and which starts were already handled.
     private var otherAudioSince: [AudioObjectID: Date] = [:]
     private var otherAudioHandled: Set<AudioObjectID> = []
+    private var loudnessProbes: [AudioObjectID: LoudnessProbe] = [:]
     /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
     private var liveBars: Bool { UserDefaults.standard.object(forKey: "liveBars") as? Bool ?? true }
     private var leftSince: Date?
@@ -2340,26 +2462,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
     }
 
-    /// Like iPhone: when another app (Stremio, a browser video…) starts making sound, pause the music.
-    /// Only on the moment it starts, held 1.5 s so alert sounds don't count. Never resumes by itself,
-    /// and pressing play again while the video runs is left alone.
+    /// Like iPhone: when another app (Stremio, a browser video…) starts playing, pause the music.
+    /// Its real loudness is checked, so a notification beep (which can keep an app's sound channel
+    /// open for seconds) doesn't count: about 2 s of continuous sound is needed. Never resumes by
+    /// itself, and pressing play again while the video runs is left alone.
     private func checkOtherAudio(now: Date) {
-        guard pauseForOtherAudio else { return }
+        guard pauseForOtherAudio else { stopLoudnessProbes(); return }
         let sources = OtherAudio.playing()
         let ids = Set(sources.map(\.id))
         otherAudioSince = otherAudioSince.filter { ids.contains($0.key) }
         otherAudioHandled.formIntersection(ids)
+        for (id, probe) in loudnessProbes where !ids.contains(id) { probe.stop(); loudnessProbes[id] = nil }
+
+        let musicPlaying = model.nowPlaying?.isPlaying == true
         for src in sources {
             let since = otherAudioSince[src.id] ?? now
             otherAudioSince[src.id] = since
-            guard now.timeIntervalSince(since) >= 1.5, !otherAudioHandled.contains(src.id) else { continue }
+            guard !otherAudioHandled.contains(src.id) else { continue }
+            // Nothing to pause: don't listen at all, and let a video that was already playing
+            // when you press play on the music keep sharing the speakers.
+            guard musicPlaying else {
+                otherAudioHandled.insert(src.id)
+                loudnessProbes[src.id]?.stop(); loudnessProbes[src.id] = nil
+                continue
+            }
+
+            var playingForReal = false
+            if liveBars {
+                if loudnessProbes[src.id] == nil {
+                    if let p = LoudnessProbe(process: src.id) { loudnessProbes[src.id] = p }
+                    else { playingForReal = now.timeIntervalSince(since) >= 4 }   // can't measure: wait longer
+                }
+                if let p = loudnessProbes[src.id] {
+                    if let share = p.takeLoudShare() { p.score = share > 0.6 ? p.score + 1 : max(0, p.score - 2) }
+                    playingForReal = p.score >= 4                                     // ~2 s of sound
+                    if !playingForReal, now.timeIntervalSince(p.started) > 60 {      // quiet for a minute: stop checking
+                        p.stop(); loudnessProbes[src.id] = nil; otherAudioHandled.insert(src.id)
+                    }
+                }
+            } else {
+                // Live Music Bars off = no listening at all; go by how long the app keeps its sound on.
+                playingForReal = now.timeIntervalSince(since) >= 4
+            }
+            guard playingForReal else { continue }
             otherAudioHandled.insert(src.id)
+            loudnessProbes[src.id]?.stop(); loudnessProbes[src.id] = nil
             guard let np = model.nowPlaying, np.isPlaying else { continue }
             media.command("pause", app: np.app)
             show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "",
                         trailing: OtherAudio.name(of: src), trailingTint: .gray), for: 3)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
         }
+    }
+
+    private func stopLoudnessProbes() {
+        loudnessProbes.values.forEach { $0.stop() }
+        loudnessProbes.removeAll()
     }
 
     // MARK: Settings (right-click)
