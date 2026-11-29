@@ -44,6 +44,7 @@ struct Notice: Equatable {
     var subtitle: String
     var trailing: String = ""
     var trailingTint: Color = .white
+    var trailingIcon: NSImage? = nil     // app icon shown just before the trailing text
 }
 
 struct BatteryInfo: Equatable { var percent: Int; var charging: Bool; var onAC: Bool }
@@ -370,10 +371,19 @@ struct IslandView: View {
             .frame(width: m.noticeWing - 12, alignment: .leading)
             .padding(.leading, 12)
             Spacer(minLength: m.notchWidth)
-            Text(n.trailing).font(.system(size: 12, weight: .semibold).monospacedDigit())
-                .foregroundColor(n.trailingTint).lineLimit(1).minimumScaleFactor(0.8)
-                .frame(width: m.noticeWing - 12, alignment: .trailing)
-                .padding(.trailing, 12)
+            // Mirrors the left side: text, then the app icon at the outer edge (like the symbol on the
+            // left). App icons carry ~10% transparent margin, so 16 pt reads as the 13 pt symbol's size;
+            // the negative padding takes that margin back so the edge gaps match.
+            HStack(spacing: 4) {
+                Text(n.trailing).font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundColor(n.trailingTint).lineLimit(1).minimumScaleFactor(0.8)
+                if let icon = n.trailingIcon {
+                    Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
+                        .padding(.trailing, -1)
+                }
+            }
+            .frame(width: m.noticeWing - 12, alignment: .trailing)
+            .padding(.trailing, 12)
         }
         .frame(height: m.notchHeight)
     }
@@ -1139,6 +1149,54 @@ func waveformColor(for image: NSImage?) -> NSColor {
     return NSColor(hue: h, saturation: min(1, max(0.45, sat * 1.3)), brightness: max(0.85, b), alpha: 1)
 }
 
+/// An app's icon without the shortcut-arrow badge: on recent macOS some apps (Safari) are only a
+/// symlink in /Applications, and asking for the link's icon adds the arrow.
+func appIcon(atPath path: String) -> NSImage {
+    NSWorkspace.shared.icon(forFile: URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
+}
+
+/// Short everyday app names, so they fit beside the icon ("Brave Browser" → "Brave").
+func shortAppName(_ n: String) -> String {
+    var n = n
+    for (long, short) in [("Google Chrome", "Chrome"), ("Microsoft Edge", "Edge"), ("Brave Browser", "Brave"),
+                          ("QuickTime Player", "QuickTime"), ("Firefox Developer Edition", "Firefox")] where n == long {
+        n = short
+    }
+    if n == "iPhone Mirroring" { n = "iPhone" }
+    if n.hasPrefix("Microsoft ") { n = String(n.dropFirst(10)) }     // Microsoft Word → Word
+    if n.hasSuffix(" Browser") { n = String(n.dropLast(8)) }
+    return n
+}
+
+/// An app's own colour, taken from its icon: the most common vivid hue (ignores transparent
+/// corners, greys and the icon's background), brightened to read well on the black island.
+func appColor(for icon: NSImage?) -> NSColor {
+    guard let icon, let cg = icon.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return .white }
+    let n = 32
+    var px = [UInt8](repeating: 0, count: n * n * 4)
+    guard let ctx = CGContext(data: &px, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return .white }
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: n, height: n))
+    var buckets = [(weight: CGFloat, r: CGFloat, g: CGFloat, b: CGFloat)](repeating: (0, 0, 0, 0), count: 12)
+    for i in stride(from: 0, to: px.count, by: 4) where px[i + 3] > 200 {
+        let r = CGFloat(px[i]) / 255, g = CGFloat(px[i + 1]) / 255, b = CGFloat(px[i + 2]) / 255
+        var h: CGFloat = 0, sat: CGFloat = 0, v: CGFloat = 0, a: CGFloat = 0
+        NSColor(srgbRed: r, green: g, blue: b, alpha: 1).getHue(&h, saturation: &sat, brightness: &v, alpha: &a)
+        guard sat > 0.35, v > 0.3 else { continue }
+        let k = min(11, Int(h * 12))
+        let w = sat * v
+        buckets[k].weight += w; buckets[k].r += r * w; buckets[k].g += g * w; buckets[k].b += b * w
+    }
+    guard let best = buckets.max(by: { $0.weight < $1.weight }), best.weight > 3 else {
+        return NSColor(white: 0.92, alpha: 1)                    // grey/white icon → soft white
+    }
+    let c = NSColor(srgbRed: best.r / best.weight, green: best.g / best.weight, blue: best.b / best.weight, alpha: 1)
+    var h: CGFloat = 0, sat: CGFloat = 0, v: CGFloat = 0, a: CGFloat = 0
+    c.getHue(&h, saturation: &sat, brightness: &v, alpha: &a)
+    return NSColor(hue: h, saturation: min(0.85, max(0.5, sat)), brightness: max(0.9, v), alpha: 1)
+}
+
 /// AppKit text field (SwiftUI's focus handling needs macros the command-line SDK lacks).
 /// ↑/↓ move the selection, Return opens it, Esc closes search.
 struct SearchField: NSViewRepresentable {
@@ -1279,7 +1337,7 @@ final class SearchEngine {
             .prefix(4)
         instant += matches.map {
             SearchResult(kind: .app, name: $0.name, detail: "Application",
-                         icon: NSWorkspace.shared.icon(forFile: $0.url.path), url: $0.url)
+                         icon: appIcon(atPath: $0.url.path), url: $0.url)
         }
         let web = SearchResult(kind: .web, name: "Search the web for “\(q)”", detail: "Web", icon: nil,
                                url: URL(string: "https://www.google.com/search?q=" +
@@ -1727,13 +1785,29 @@ enum OtherAudio {
         }
     }
 
+    /// The app's icon (for a helper process, the main app that contains it); nil for calls.
+    static func icon(of s: Source) -> NSImage? {
+        if s.bundle == "com.apple.avconferenced" { return nil }
+        if s.bundle.hasPrefix("com.apple.WebKit") { return appIcon(atPath: "/Applications/Safari.app") }
+        guard let path = NSRunningApplication(processIdentifier: s.pid)?.bundleURL?.path else { return nil }
+        // ".../Google Chrome.app/Contents/Frameworks/.../Google Chrome Helper.app" → the outer app
+        let outer = path.range(of: ".app/").map { String(path[..<$0.lowerBound]) + ".app" } ?? path
+        return appIcon(atPath: outer)
+    }
+
+    /// The app's colour, from its icon (green for calls).
+    static func color(of s: Source) -> NSColor {
+        if s.bundle == "com.apple.avconferenced" { return .systemGreen }
+        return appColor(for: icon(of: s))
+    }
+
     /// A readable app name ("Stremio", "Google Chrome"), not the helper process's.
     static func name(of s: Source) -> String {
         var n = NSRunningApplication(processIdentifier: s.pid)?.localizedName ?? s.bundle
         if let r = n.range(of: " Helper") { n = String(n[..<r.lowerBound]) }
         if s.bundle.hasPrefix("com.apple.WebKit") { n = "Safari" }
         if s.bundle == "com.apple.avconferenced" { n = "Call" }
-        return n
+        return shortAppName(n)
     }
 
     /// UID of the Mac's built-in speakers (only used as a silent clock), else the current output.
@@ -2642,7 +2716,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             np.isPlaying = false
             model.nowPlaying = np               // paused now, not 0.4 s later: no second pause / notice
             show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "",
-                        trailing: OtherAudio.name(of: src), trailingTint: .gray), for: 3)
+                        trailing: OtherAudio.name(of: src), trailingTint: Color(nsColor: OtherAudio.color(of: src)),
+                        trailingIcon: OtherAudio.icon(of: src)), for: 3)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
         }
     }
@@ -2722,6 +2797,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
+        case _ where what.hasPrefix("pausedby:"):
+            // Preview: ./test.sh pausedby:/Applications/Stremio.app
+            let path = String(what.dropFirst(9))
+            let name = shortAppName(FileManager.default.displayName(atPath: path).replacingOccurrences(of: ".app", with: ""))
+            let icon = appIcon(atPath: path)
+            show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "", trailing: name,
+                        trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon), for: 3)
         case "audioapps":
             let text = OtherAudio.playing().map { src -> String in
                 var line = "\(src.bundle) \(OtherAudio.name(of: src))"
