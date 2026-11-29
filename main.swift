@@ -2539,6 +2539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var resumeQuietSince: Date?
     private var restTick = 0
     private var playerMuted = false
+    private var lastEndCheck = Date.distantPast
     private var otherAudioTick = 0
     private var lastSources: [OtherAudio.Source]?
     private var hotKeyStatus: OSStatus = 0
@@ -3421,6 +3422,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             restTick += 1
             if restTick % 6 == 0 { media.playerVolume(app: np.app) { [weak self] v in self?.playerMuted = (v ?? 100) == 0 } }
             let silent = outputIsSilent() || playerMuted
+            // Near the end by our count? Confirm with the player first (you may have skipped around
+            // inside Spotify, which it doesn't announce) — once every 2 s at most, only near the end.
+            if np.duration - pos < 4, Date().timeIntervalSince(lastEndCheck) > 2 {
+                lastEndCheck = Date(); refreshMusic()
+            }
             WaveformDriver.shared.setResting(silent || (np.duration - pos < 2.5 && pos > 1))
         } else if WaveformDriver.shared.resting {
             WaveformDriver.shared.setResting(false)
