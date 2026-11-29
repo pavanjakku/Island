@@ -463,10 +463,10 @@ struct IslandView: View {
                 }
                 // elapsed · bar · total length on one line, bar shorter than the panel.
                 HStack(spacing: 10) {
-                    Text(timeText(pos)).frame(width: 34, alignment: .trailing)
+                    Text(timeText(pos)).frame(width: 38)                 // same column as shuffle below
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
                                  tint: Color(nsColor: m.artColor), playing: p.isPlaying)
-                    Text(timeText(p.duration)).frame(width: 38, alignment: .leading)   // total length
+                    Text(timeText(p.duration)).frame(width: 38)          // total length; same column as output below
                 }
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundColor(.white.opacity(0.78))
@@ -475,6 +475,7 @@ struct IslandView: View {
                     // Left: shuffle (lit when on)
                     IconButton(symbol: "shuffle", size: 13) { actions.toggleShuffle() }
                         .foregroundColor(p.shuffle ? Color(nsColor: m.artColor) : .gray)
+                        .frame(width: 38)                                 // centred under the elapsed time
                     Spacer()
                     HStack(spacing: 28) {
                         IconButton(symbol: "backward.fill", size: 15) { actions.previous() }
@@ -488,6 +489,7 @@ struct IslandView: View {
                     }
                     .foregroundColor(.gray)
                     .help(m.outputName)
+                    .frame(width: 38)                                     // centred under the total time
                 }
             }
         } else {
