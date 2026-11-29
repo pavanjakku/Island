@@ -137,6 +137,8 @@ final class IslandModel: ObservableObject {
         return list
     }
     var primary: Activity? { activities.first }
+    /// Rows shown in the open island and in search: an alert, your own activity, a download.
+    var activityRowCount: Int { (notice != nil ? 1 : 0) + (custom != nil ? 1 : 0) + (download != nil ? 1 : 0) }
 
     var state: IslandState {
         if searching { return .search }
@@ -157,13 +159,15 @@ final class IslandModel: ObservableObject {
         case .expanded:
             // No music app running (or stopped): no music card, just search and Siri.
             let hasMusic = showMusic && nowPlaying != nil
-            let rows = CGFloat((notice != nil ? 1 : 0) + (custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
+            let rows = CGFloat(activityRowCount)
             // (+6: the search/Siri row is the menu bar's full height, so its icons line up with it.)
             let musicHeight: CGFloat = hasMusic ? 98 : (rows > 0 ? 12 : 0)   // no music, nothing else: level with the notch
             return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
         case .search:
             let rows = CGFloat(min(results.count, 6))
-            return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
+            let live = CGFloat(activityRowCount)
+            return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0)
+                                             + (live > 0 ? live * 30 + (rows > 0 ? 2 : 6) : 0))
         }
     }
 }
@@ -571,6 +575,13 @@ struct IslandView: View {
             }
             .padding(.horizontal, 18)
             .frame(height: 40)
+
+            // Live activities (downloads, your own, alerts) stay in view while you search.
+            if m.activityRowCount > 0 {
+                VStack(spacing: 4) { activityRows }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, m.results.isEmpty ? 6 : 0)
+            }
 
             if !m.results.isEmpty {
                 VStack(spacing: 2) {
