@@ -18,7 +18,7 @@ Right-click the island: **Live Music Bars (listens to the music)** and **Turn Of
 
 **Auto-pause (always on):** when Bluetooth headphones disconnect while Spotify/Apple Music plays (e.g. AirPods move to the iPhone) and macOS falls back to the speakers, the music pauses, like iPhone. Switching output yourself (Control Centre, Sound settings or the island’s output button) doesn’t pause — it only pauses when the headphones are no longer connected to the Mac.
 
-**Pause for other sound (always on):** when another app starts playing sound (Stremio, a video in Brave/Chrome/Safari, QuickTime, IINA, VLC, a call…) for about 2 s, Spotify/Apple Music pauses, like iPhone, and the island shows "Paused · Stremio". It never starts the music again by itself; press play when you want it back. Pause the video and switch back and forth: the music pauses again when the video resumes, in whichever order you press things, as long as the music is started within about 15 s of the video being paused or resumed. If you start the music over a video that has kept playing longer than that, it's left alone until the video is paused. Notification and alert sounds don't count: while music plays and another app opens its sound, Island briefly measures that app's loudness (same "System Audio Recording Only" permission as the bars; only a loudness number, nothing kept) and pauses only for continuous sound. This works the same with **Live Music Bars** on or off. Turn off with `defaults write local.island.notch pauseForOtherAudio -bool false`.
+**Pause for other sound (always on):** when another app starts playing sound (Stremio, a video in Brave/Chrome/Safari, QuickTime, IINA, VLC, a call…) for about 2 s, Spotify/Apple Music pauses, like iPhone, and the island shows "Paused · Stremio". It never starts the music again by itself; press play when you want it back. Pause the video and switch back and forth: the music pauses again when the video resumes, in whichever order you press things, as long as the music is started within about 15 s of the video being paused or resumed. If you start the music over a video that has kept playing longer than that, it's left alone until the video is paused. Notification and alert sounds don't count: while music plays and another app opens its sound, Island briefly measures that app's loudness (same "System Audio Recording Only" permission as the bars; only a loudness number, nothing kept) and pauses only for continuous sound. With **Live Music Bars** off, each check lasts at most 15 s (so macOS's recording dot goes away): a video starting, and pausing → play music → resuming the video right after, still pause the music; resuming a browser video much later, after its sound stayed open, may not. Turn off with `defaults write local.island.notch pauseForOtherAudio -bool false`.
 
 ## What Apple's version does that this can't
 
@@ -89,7 +89,7 @@ All passed on a 14" MacBook Pro (M4), macOS 27.2:
   - pause the video, then play music and resume the video in either order → the music pauses again
   - music started over a video that has kept playing → left alone
   - WhatsApp and other notification sounds → ignored
-  - all of the above with Live Music Bars on or off
+  - with Live Music Bars off: checks stop after 15 s, so no recording dot stays on
 - **Never stays off by accident:** restarts after any exit; Turn Off keeps it off
 - **Play/pause never waits on the network** (artwork downloads separately)
 - **Resources:** CPU ~1.8% with music, ~1.0% idle; ~40 MB memory

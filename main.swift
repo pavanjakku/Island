@@ -1904,6 +1904,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var probeFailed: Set<AudioObjectID> = []
     /// Apps Island paused the music for; they're still measured while the music is off.
     private var pausedFor: Set<AudioObjectID> = []
+    /// Live Music Bars off: apps already checked for this play session (checks are kept short).
+    private var probeDone: Set<AudioObjectID> = []
     private var musicWasPlaying = false
     private var hotKeyStatus: OSStatus = 0
     /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
@@ -2251,6 +2253,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Live bars once real sound arrives; back to the idle loop if the tap hears only silence
     /// (e.g. audio permission declined).
     private func levelsArrived(_ levels: [Float]) {
+        // A reading still on its way when the listener was switched off: ignore it, or the bars
+        // would flip back to "live" with nothing following and freeze.
+        guard liveBars, audioTap.isRunning else { WaveformDriver.shared.setLive(false); return }
         lastLevels = levels
         lastLevelsAt = Date()
         if levels.contains(where: { $0 > 0.02 }) {
@@ -2521,8 +2526,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let musicPlaying = model.nowPlaying?.isPlaying == true
         defer { musicWasPlaying = musicPlaying }
         guard musicPlaying else {
+            probeDone.removeAll()
             for (id, probe) in loudnessProbes {
-                if pausedFor.contains(id) {
+                if pausedFor.contains(id), liveBars {      // with Live Music Bars off, no listening while paused
                     if let share = probe.takeLoudShare(), share < 0.05 { probe.lastSilentAt = now }
                 } else { probe.stop(); loudnessProbes[id] = nil }
             }
@@ -2537,7 +2543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             otherAudioSince[src.id] = since
             var startedNow = false
 
-            if !probeFailed.contains(src.id) {
+            if !probeFailed.contains(src.id), !probeDone.contains(src.id) {
                 var probe = loudnessProbes[src.id]
                 if probe == nil {
                     if let p = LoudnessProbe(process: src.id) {
@@ -2577,6 +2583,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
+            // Live Music Bars off: each check lasts at most 15 s (enough to tell a video from a beep and
+            // to catch a resume right after you press play), so macOS's recording dot goes away.
+            if !liveBars, !startedNow, let p = loudnessProbes[src.id], now.timeIntervalSince(p.started) > 15 {
+                p.stop(); loudnessProbes[src.id] = nil; probeDone.insert(src.id)
+            }
             if probeFailed.contains(src.id) {
                 // Measuring couldn't start: go by how long the sound is on.
                 if !otherAudioHandled.contains(src.id), now.timeIntervalSince(since) >= 4 { startedNow = true }
@@ -2584,6 +2595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard startedNow else { continue }
             otherAudioHandled.insert(src.id)
             pausedFor.insert(src.id)
+            if !liveBars { loudnessProbes[src.id]?.stop(); loudnessProbes[src.id] = nil; probeDone.insert(src.id) }
             guard let np = model.nowPlaying, np.isPlaying else { continue }
             media.command("pause", app: np.app)
             show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "",
