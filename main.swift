@@ -1517,11 +1517,19 @@ final class DownloadWatcher {
         for n in names where Self.suffixes.contains(where: { n.hasSuffix($0) }) {
             now[n] = folder.appendingPathComponent(n)
         }
-        // Finished = an in-progress file vanished and its final file is there.
-        for (old, _) in inProgress where now[old] == nil {
-            let done = finalName(old)
+        // Finished = an in-progress file vanished and its final file is there. Chromium browsers
+        // download to "Unconfirmed 12345.crdownload" and rename to the real name only at the end,
+        // so for those use the name the file says it came from.
+        for (old, url) in inProgress where now[old] == nil {
+            var done = finalName(old)
+            if old.hasPrefix("Unconfirmed "), let real = realNames[old] { done = real }
             if names.contains(done) { onFinished?(done) }
+            else if old.hasPrefix("Unconfirmed "), let newest = Self.newestFile(in: folder, names: names) {
+                onFinished?(newest)                                   // renamed to something else (e.g. "x (1).dat")
+            }
+            _ = url
         }
+        realNames = realNames.filter { now[$0.key] != nil }
         inProgress = now
         appCache = appCache.filter { now[$0.key] != nil }
         if now.isEmpty {
@@ -1553,6 +1561,37 @@ final class DownloadWatcher {
     /// browsers tag the file with their name (quarantine) — else the one Chromium browser running,
     /// else the app holding the file open. Worked out once per file.
     private var appCache: [String: (NSImage, NSColor)] = [:]
+    /// "Unconfirmed 12345.crdownload" → "100Mb.dat" (from where the file was downloaded).
+    private var realNames: [String: String] = [:]
+
+    /// The real name of a Chromium download still called "Unconfirmed …", from the file's
+    /// "where from" record (the address it was downloaded from).
+    private func realName(_ url: URL) -> String? {
+        if let n = realNames[url.lastPathComponent] { return n }
+        let attr = "com.apple.metadata:kMDItemWhereFroms"
+        let size = getxattr(url.path, attr, nil, 0, 0, 0)
+        guard size > 0 else { return nil }
+        var data = Data(count: size)
+        let got = data.withUnsafeMutableBytes { getxattr(url.path, attr, $0.baseAddress, size, 0, 0) }
+        guard got > 0, let list = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String],
+              let first = list.first, let u = URL(string: first) else { return nil }
+        let name = u.lastPathComponent
+        guard !name.isEmpty, name != "/" else { return nil }
+        realNames[url.lastPathComponent] = name
+        return name
+    }
+
+    /// The most recently changed finished file (changed in the last 10 s), if any.
+    private static func newestFile(in folder: URL, names: [String]) -> String? {
+        let finished = names.filter { n in !suffixes.contains(where: { n.hasSuffix($0) }) && !n.hasPrefix(".") }
+        let dated = finished.compactMap { n -> (String, Date)? in
+            let d = (try? folder.appendingPathComponent(n).resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate
+            return d.map { (n, $0) }
+        }
+        guard let best = dated.max(by: { $0.1 < $1.1 }), Date().timeIntervalSince(best.1) < 10 else { return nil }
+        return best.0
+    }
     private var lookingUp: Set<String> = []
     private func downloadingApp(_ url: URL) -> (NSImage, NSColor)? {
         if let c = appCache[url.lastPathComponent] { return c }
@@ -1568,7 +1607,8 @@ final class DownloadWatcher {
                 let agent = String(cString: buf).split(separator: ";", omittingEmptySubsequences: false)
                 let tag = agent.count > 2 ? String(agent[2]) : ""
                 if !tag.isEmpty, let app = NSWorkspace.shared.runningApplications.first(where: {
-                    $0.localizedName == tag || ($0.localizedName ?? "").hasSuffix(" " + tag)   // "Chrome" → Google Chrome
+                    let n = $0.localizedName ?? ""
+                    return n == tag || n.hasSuffix(" " + tag) || n.hasPrefix(tag + " ")   // "Chrome" → Google Chrome, "Brave" → Brave Browser
                 }) { path = app.bundleURL?.path }
             }
             if path == nil {
@@ -1626,7 +1666,7 @@ final class DownloadWatcher {
         // Show the download that most recently changed.
         guard let (url, _) = active.max(by: { $0.1 < $1.1 }) else { onChange?(nil); return }
         var name = finalName(url.lastPathComponent)
-        if name.hasPrefix("Unconfirmed ") { name = "Downloading…" }
+        if name.hasPrefix("Unconfirmed ") { name = realName(url) ?? "Downloading…" }
         let (fraction, bytes) = progress(of: url)
         let app = downloadingApp(url)
         onChange?(DownloadInfo(name: name, fraction: fraction, bytes: bytes, count: active.count,
