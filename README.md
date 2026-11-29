@@ -77,24 +77,23 @@ Service: `~/Library/LaunchAgents/local.island.notch.plist`
 
 ## Final test (2026-11-28, v3.0)
 
-All passed on a 14" MacBook Pro (M4), macOS 27.2:
+All passed on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars both on and off:
 
-- **Closed island:** music artwork + live bars; idle bars (Live Music Bars off) bounce ~6 times a second; hover peek after 1 s
-- **Open island:** search · Siri · download row · player with `elapsed · bar · total`, shuffle, ⏮⏯⏭, output device
-- **Alerts:** charging, low battery, Low Power Mode, non-Apple headphones (AirPods/Beats left to macOS's own popup)
-- **Live Activities:** downloads with the browser's icon and colour (tested with real 100 MB downloads in Brave, Chrome and Safari), `island show/done/clear`
-- **Search:** maths (`12*7+3 = 87`), apps, web
-- **Pause for other sound**, tested in Stremio and QuickTime:
+- **Closed island:** artwork + bars (idle bars bounce when Live Music Bars is off); hover peek after 1 s; corners follow the notch's 10 pt curve
+- **Open island:** search · Siri · activity rows · player with `elapsed · bar · total`, shuffle, ⏮⏯⏭, output device
+- **Notices** slide in from the edges: charging, low battery, Low Power Mode, non-Apple headphones (AirPods/Beats left to macOS's popup)
+- **Paused notice:** the app's icon at the edge and its name in its colour (checked on 24 apps); click it within 4 s to bring the music back
+- **Downloads:** the browser's icon and colour, tested with real 100 MB downloads in Brave, Chrome and Safari (Safari downloads were never shown before — fixed)
+- **Your activities:** `island show/done/clear`, kept across restarts
+- **Search:** maths (`12*7+3 = 87`), apps, files, web
+- **Pause for other sound** (Stremio, browser videos, calls), tested in Stremio and QuickTime:
   - a video starts → music pauses in ~2 s
-  - pause the video, then play music and resume the video in either order → the music pauses again
-  - music started over a video that has kept playing → left alone
-  - WhatsApp and other notification sounds → ignored
-  - all of the above with Live Music Bars on and off; the recording dot goes away within ~15 s
-- **Never stays off by accident:** restarts after any exit; Turn Off keeps it off
-- **Restarts are invisible:** a video already playing at launch doesn't pause your music; your own `island show` activity comes back
-- **Play/pause never waits on the network** (artwork downloads separately)
-- **Recording dot:** goes away ~15 s after the island pauses your music (on while music plays only if Live Music Bars is on)
-- **Resources:** CPU ~0.5–1.8% with music, ~1.0% idle; ~40 MB memory
+  - pause the video, then play music and resume it in either order → the music pauses again
+  - music over a video that keeps playing → left alone
+  - notification sounds → ignored
+  - restarts don't pause music playing over a video
+  - the recording dot goes away ~15 s after a pause; nothing is measured while you've paused the music
+- **Resources:** CPU ~0.4–0.6% (higher only while the open island's progress bar animates), ~40 MB memory
 
 ## Signing
 

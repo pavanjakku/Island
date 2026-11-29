@@ -1553,6 +1553,7 @@ final class DownloadWatcher {
     /// browsers tag the file with their name (quarantine) — else the one Chromium browser running,
     /// else the app holding the file open. Worked out once per file.
     private var appCache: [String: (NSImage, NSColor)] = [:]
+    private var lookingUp: Set<String> = []
     private func downloadingApp(_ url: URL) -> (NSImage, NSColor)? {
         if let c = appCache[url.lastPathComponent] { return c }
         var path: String?
@@ -1575,9 +1576,24 @@ final class DownloadWatcher {
                                 "company.thebrowser.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera"]
                 let running = NSWorkspace.shared.runningApplications.filter { chromium.contains($0.bundleIdentifier ?? "") }
                 if running.count == 1 { path = running[0].bundleURL?.path }
-                else if !running.isEmpty, let pid = Self.pidHolding(url) {
-                    let p = NSRunningApplication(processIdentifier: pid)?.bundleURL?.path ?? ""
-                    path = p.range(of: ".app/").map { String(p[..<$0.lowerBound]) + ".app" } ?? p
+                else if !running.isEmpty, !lookingUp.contains(url.lastPathComponent) {
+                    // Several Chromium browsers open: ask which one holds the file, off the main
+                    // thread (lsof takes a moment); the ring is plain blue until the answer comes.
+                    let key = url.lastPathComponent
+                    lookingUp.insert(key)
+                    DispatchQueue.global(qos: .utility).async {
+                        let pid = Self.pidHolding(url)
+                        DispatchQueue.main.async {
+                            self.lookingUp.remove(key)
+                            guard let pid, self.inProgress[key] != nil else { return }
+                            let p = NSRunningApplication(processIdentifier: pid)?.bundleURL?.path ?? ""
+                            let app = p.range(of: ".app/").map { String(p[..<$0.lowerBound]) + ".app" } ?? p
+                            guard !app.isEmpty else { return }
+                            let icon = appIcon(atPath: app)
+                            self.appCache[key] = (icon, appColor(for: icon))
+                            self.update()
+                        }
+                    }
                 }
             }
         }
