@@ -1065,14 +1065,23 @@ final class WaveformDriver {
         guard live else { return }
         let sets = allBars
         guard !sets.isEmpty else { return }
-        // No glide between readings: each glide made macOS redraw the bars at the display's full
-        // rate (120 Hz on ProMotion), costing ~8% of WindowServer. 30 readings a second look as smooth.
+        // Glide smoothly from where each bar is now to the new reading, at up to 60 fps. (A plain
+        // implicit glide ran at the display's full 120 Hz on ProMotion — costly; no glide looked jerky.)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for bars in sets {
             for (i, bar) in bars.enumerated() where i < levels.count {
                 let scale = CGFloat(0.2 + 0.72 * min(max(levels[i], 0), 1))    // like Apple: ~20–92% of full height
-                bar.transform = CATransform3DMakeScale(1, scale, 1)
+                let from = bar.presentation()?.transform ?? bar.transform
+                let to = CATransform3DMakeScale(1, scale, 1)
+                bar.transform = to
+                let glide = CABasicAnimation(keyPath: "transform")
+                glide.fromValue = NSValue(caTransform3D: from)
+                glide.toValue = NSValue(caTransform3D: to)
+                glide.duration = 0.07                                         // a little longer than one reading
+                glide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                glide.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                bar.add(glide, forKey: "glide")
             }
         }
         CATransaction.commit()
