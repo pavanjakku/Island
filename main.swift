@@ -2567,22 +2567,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         defer { musicWasPlaying = musicPlaying }
         guard musicPlaying else {
             probeDone.removeAll()
-            // (After a restart the probe for the app the music was paused for has to be started again.)
-            if liveBars {
-                for src in sources where pausedFor.contains(src.id) && loudnessProbes[src.id] == nil
-                    && !probeFailed.contains(src.id) {
-                    if let p = LoudnessProbe(process: src.id) { loudnessProbes[src.id] = p } else { probeFailed.insert(src.id) }
-                }
-            }
-            for (id, probe) in loudnessProbes where now.timeIntervalSince(probe.started) > 600 && pausedFor.contains(id) {
-                probe.stop(); loudnessProbes[id] = nil; pausedFor.remove(id)   // 10 min: stop (no dot all film long)
-                savePausedFor(sources)
-            }
             for (id, probe) in loudnessProbes {
-                // Bars on: watch the app the music was paused for (up to 10 min). Bars off: only for
-                // 60 s after the pause, enough to catch a quick switch back, then the recording dot goes.
-                let watch = pausedFor.contains(id)
-                    && (liveBars || now.timeIntervalSince(pausedAt[id] ?? .distantPast) < 60)
+                // Watch the app the music was paused for only 15 s after the pause (catches a quick
+                // pause → resume of the video), then stop so macOS's recording dot goes away.
+                let watch = pausedFor.contains(id) && now.timeIntervalSince(pausedAt[id] ?? .distantPast) < 15
                 if watch {
                     if let share = probe.takeLoudShare(), share < 0.05 { probe.lastSilentAt = now }
                 } else { probe.stop(); loudnessProbes[id] = nil }
@@ -2639,9 +2627,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
-            // Live Music Bars off: each check lasts at most 15 s (enough to tell a video from a beep and
+            // Live Music Bars off: each check lasts at most 8 s (enough to tell a video from a beep and
             // to catch a resume right after you press play), so macOS's recording dot goes away.
-            if !liveBars, !startedNow, let p = loudnessProbes[src.id], now.timeIntervalSince(p.windowStart) > 15 {
+            if !liveBars, !startedNow, let p = loudnessProbes[src.id], now.timeIntervalSince(p.windowStart) > 8 {
                 p.stop(); loudnessProbes[src.id] = nil; probeDone.insert(src.id)
             }
             if probeFailed.contains(src.id) {
