@@ -156,7 +156,7 @@ final class IslandModel: ObservableObject {
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
             // No music app running (or stopped): no music card, just search and Siri.
-            let musicHeight: CGFloat = showMusic && nowPlaying != nil ? 92 : 8
+            let musicHeight: CGFloat = showMusic && nowPlaying != nil ? 82 : 8   // was 92
             let rows = CGFloat((custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
             return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
         case .search:
@@ -444,7 +444,7 @@ struct IslandView: View {
             if m.showMusic, m.nowPlaying != nil { music } else { Spacer().frame(height: 0) }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, 8)
+        .padding(.bottom, 6)
     }
 
     @ViewBuilder func artworkView(size: CGFloat, corner: CGFloat) -> some View {
@@ -463,9 +463,9 @@ struct IslandView: View {
             let pos = p.livePosition(at: m.now)
             // iPhone layout: artwork + title on top, progress below, ⏮ ⏯ ⏭ centred and the output
             // button at the right end of that row.
-            VStack(spacing: 5) {
+            VStack(spacing: 3) {
                 HStack(spacing: 11) {
-                    artworkView(size: 36, corner: 8)
+                    artworkView(size: 32, corner: 7)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(p.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                         Text(p.artist).font(.system(size: 11)).foregroundColor(.gray).lineLimit(1)
@@ -503,9 +503,9 @@ struct IslandView: View {
                     // Ambient: the same colour as the progress bar (the artwork's, mixed with white so
                     // they stay crisp) and its soft glow; changes with each song.
                     HStack(spacing: 28) {
-                        IconButton(symbol: "backward.fill", size: 15) { actions.previous() }
-                        IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 20) { actions.playPause() }
-                        IconButton(symbol: "forward.fill", size: 15) { actions.next() }
+                        IconButton(symbol: "backward.fill", size: 14) { actions.previous() }
+                        IconButton(symbol: p.isPlaying ? "pause.fill" : "play.fill", size: 18) { actions.playPause() }
+                        IconButton(symbol: "forward.fill", size: 14) { actions.next() }
                     }
                     .foregroundColor(Color(nsColor: ambientControlColor(m.artColor)))
                     .shadow(color: Color(nsColor: m.artColor).opacity(0.3), radius: 3)
@@ -523,7 +523,7 @@ struct IslandView: View {
             }
         } else {
             HStack(spacing: 11) {
-                artworkView(size: 36, corner: 8)
+                artworkView(size: 32, corner: 7)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Not Playing").font(.system(size: 13, weight: .semibold))
                     Text("Spotify or Apple Music").font(.system(size: 11)).foregroundColor(.gray)
@@ -2692,7 +2692,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .expanded:
             if inside { leftSince = nil }
             else if leftSince == nil { leftSince = Date() }
-            else if !outputMenuOpen, !SongProgressView.dragging, Date().timeIntervalSince(leftSince!) > 0.5 {
+            else if !outputMenuOpen, !SongProgressView.dragging, Date() > holdOpenUntil,
+                    Date().timeIntervalSince(leftSince!) > 0.5 {
                 model.expanded = false; leftSince = nil
             }
         case .idle, .compact:
@@ -2966,6 +2967,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var outputMenuOpen = false
+    /// Test hook "hold": keep the open island open a few seconds without the pointer on it.
+    private var holdOpenUntil = Date.distantPast
 
     /// iPhone-style AirPlay menu: pick where the sound plays.
     private func showOutputMenu() {
@@ -3613,6 +3616,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "away": setAway(0, true)           // simulate the screen saver starting
         case "back": setAway(0, false)          // …and stopping
         case "nomusic": model.nowPlaying = nil           // preview: as if no music app is running
+        case "hold": holdOpenUntil = Date().addingTimeInterval(4); expand()
+        case "samplemusic":                              // preview the player with a sample song (no app needed)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                self.model.nowPlaying = NowPlaying(app: "Spotify", title: "Sample Song", artist: "Sample Artist",
+                                                   isPlaying: false, position: 72, duration: 200, fetchedAt: Date(),
+                                                   artworkURL: "")
+            }
         case "recordlevels": recording = []
         case "audioapps":
             let text = OtherAudio.playing().map { src -> String in
