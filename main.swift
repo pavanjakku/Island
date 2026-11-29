@@ -3461,6 +3461,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Settings (right-click)
 
     private func showSettings(_ event: NSEvent) {
+        // The options (Live Music Bars, Turn Off) only on the open island — a right-click on the
+        // closed island does nothing, so they can't be hit by accident.
+        guard model.state == .expanded else { return }
         let menu = NSMenu()
         let live = NSMenuItem(title: "Live Music Bars (listens to the music)", action: #selector(toggleLiveBars),
                               keyEquivalent: "")
@@ -3470,7 +3473,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(live)
         menu.addItem(.separator())
         menu.addItem(off)
-        NSMenu.popUpContextMenu(menu, with: event, for: host)
+        outputMenuOpen = true                       // keep the island open while the menu is up
+        NSMenu.popUpContextMenu(menu, with: event, for: host)   // returns when the menu closes
+        outputMenuOpen = false
+        leftSince = nil
     }
 
     @objc private func toggleLiveBars() {

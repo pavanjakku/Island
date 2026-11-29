@@ -14,11 +14,11 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title, artist and live bars; `elapsed ━━●── total` progress line (slim bar in the artwork colour with a soft light sweep and breathing playhead — click or drag it to jump in the song); music app icon at the left (click: opens Spotify / Apple Music) · ⏮ ⏯ ⏭ centred · output device at the right (AirPods, speakers… click to switch). Closes when the pointer leaves |
 | **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes |
 
-Right-click the island: **Live Music Bars (listens to the music)** and **Turn Off Dynamic Island**. Turning Live Music Bars off stops listening to the music (bars loop a lively idle animation instead); the video check below still works.
+Right-click the **open** island (click it first; a right-click on the closed island does nothing): **Live Music Bars (listens to the music)** and **Turn Off Dynamic Island**. Turning Live Music Bars off stops listening to the music (bars loop a lively idle animation instead); the video check below still works.
 
 ### Turned it off? Turn it back on
 
-**Turn Off Dynamic Island** (right-click menu) keeps it off, even after restarting the Mac, until you turn it on again. To turn it back on, open **Terminal** and run:
+**Turn Off Dynamic Island** (right-click the open island) keeps it off, even after restarting the Mac, until you turn it on again. To turn it back on, open **Terminal** and run:
 
 ```bash
 "$HOME/Claude Projects/Island/enable.sh"
