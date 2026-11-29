@@ -157,7 +157,7 @@ final class IslandModel: ObservableObject {
         case .expanded:
             // No music app running (or stopped): no music card, just search and Siri.
             let hasMusic = showMusic && nowPlaying != nil
-            let rows = CGFloat((custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
+            let rows = CGFloat((notice != nil ? 1 : 0) + (custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
             // (+6: the search/Siri row is the menu bar's full height, so its icons line up with it.)
             let musicHeight: CGFloat = hasMusic ? 98 : (rows > 0 ? 12 : 0)   // no music, nothing else: level with the notch
             return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
@@ -362,6 +362,9 @@ struct IslandView: View {
     // MARK: Activity rows (open island)
 
     @ViewBuilder var activityRows: some View {
+        // An alert (charging, low battery…) that arrives while the island is open: a row of its own,
+        // since the open island covers the spot beside the notch where it would otherwise show.
+        if let n = m.notice { noticeRow(n) }
         if let c = m.custom {
             activityRow(symbol: c.symbol, tint: .cyan, title: c.title, fraction: c.fraction,
                         value: customValue(c), fractionKnown: c.fraction != nil)
@@ -372,6 +375,26 @@ struct IslandView: View {
                         fraction: d.fraction, value: downloadSize(d), fractionKnown: d.fraction != nil,
                         icon: d.appIcon)
         }
+    }
+
+    func noticeRow(_ n: Notice) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: n.symbol).font(.system(size: 14, weight: .semibold)).foregroundColor(n.tint)
+                .frame(width: 26, height: 26)
+            Text(n.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+            Spacer(minLength: 6)
+            HStack(spacing: 4) {
+                Text(n.trailing).font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundColor(n.trailingTint).lineLimit(1)
+                if let icon = n.trailingIcon {
+                    Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
+                }
+            }
+        }
+        .frame(height: 26)
+        .contentShape(Rectangle())
+        .onTapGesture { if n.undoable { actions.undoPause() } }
+        .transition(.opacity)
     }
 
     func activityRow(symbol: String, tint: Color, title: String, fraction: Double?, value: String,
@@ -446,7 +469,7 @@ struct IslandView: View {
             if m.showMusic, m.nowPlaying != nil { music }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, (m.showMusic && m.nowPlaying != nil) || m.download != nil || m.custom != nil ? 8 : 0)
+        .padding(.bottom, (m.showMusic && m.nowPlaying != nil) || m.download != nil || m.custom != nil || m.notice != nil ? 8 : 0)
     }
 
     @ViewBuilder func artworkView(size: CGFloat, corner: CGFloat) -> some View {
