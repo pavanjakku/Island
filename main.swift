@@ -2537,7 +2537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             otherAudioSince[src.id] = since
             var startedNow = false
 
-            if liveBars, !probeFailed.contains(src.id) {
+            if !probeFailed.contains(src.id) {
                 var probe = loudnessProbes[src.id]
                 if probe == nil {
                     if let p = LoudnessProbe(process: src.id) {
@@ -2577,8 +2577,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
-            if !liveBars || probeFailed.contains(src.id) {
-                // No measuring (Live Music Bars off, or it couldn't start): go by how long the sound is on.
+            if probeFailed.contains(src.id) {
+                // Measuring couldn't start: go by how long the sound is on.
                 if !otherAudioHandled.contains(src.id), now.timeIntervalSince(since) >= 4 { startedNow = true }
             }
             guard startedNow else { continue }
@@ -2601,7 +2601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showSettings(_ event: NSEvent) {
         let menu = NSMenu()
-        let live = NSMenuItem(title: "Live Music Bars (listens to audio)", action: #selector(toggleLiveBars),
+        let live = NSMenuItem(title: "Live Music Bars (listens to the music)", action: #selector(toggleLiveBars),
                               keyEquivalent: "")
         live.state = liveBars ? .on : .off
         let off = NSMenuItem(title: "Turn Off Dynamic Island", action: #selector(turnOff), keyEquivalent: "")
