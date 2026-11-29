@@ -474,7 +474,7 @@ struct IslandView: View {
                 HStack(spacing: 10) {
                     Text(timeText(pos)).frame(width: 38, alignment: .leading)      // on the left edge
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
-                                 tint: Color(nsColor: m.artColor), playing: p.isPlaying,
+                                 tint: Color(nsColor: m.artColor), playing: p.isPlaying, duration: p.duration,
                                  onSeek: { f in actions.seek(f) })
                     Text(timeText(p.duration)).padding(.trailing, -1.5)               // digits' side bearing
                         .frame(width: 38, alignment: .trailing)                        // total; on the right edge
@@ -709,6 +709,7 @@ struct SongProgress: NSViewRepresentable {
     let fraction: Double
     let tint: Color
     let playing: Bool
+    var duration: Double = 0
     var onSeek: (Double) -> Void = { _ in }
 
     func makeNSView(context: Context) -> SongProgressView { SongProgressView() }
@@ -718,7 +719,7 @@ struct SongProgress: NSViewRepresentable {
     }
     func updateNSView(_ v: SongProgressView, context: Context) {
         v.onSeek = onSeek
-        v.set(fraction: min(max(fraction, 0), 1), tint: NSColor(tint), playing: playing)
+        v.set(fraction: min(max(fraction, 0), 1), tint: NSColor(tint), playing: playing, duration: duration)
     }
 }
 
@@ -726,6 +727,8 @@ final class SongProgressView: NSView {
     private let track = CALayer(), glow = CALayer(), fill = CALayer(), gradient = CAGradientLayer()
     private let sweep = CAGradientLayer(), knob = CALayer()
     private var fraction = 0.0, playing = false, tint = NSColor.white, shown = false
+    /// Constant-speed playback: where the bar was aimed from (fraction + time) and the song length.
+    private var anchorFraction = 0.0, anchorDate = Date.distantPast, songLength = 0.0, running = false
     var onSeek: (Double) -> Void = { _ in }
     /// While dragging, and briefly after letting go, the bar follows the pointer, not the player.
     private var held: Double?
@@ -740,7 +743,10 @@ final class SongProgressView: NSView {
     override func mouseUp(with event: NSEvent) {
         drag(event)
         Self.dragging = false
-        if let f = held { onSeek(f) }
+        if let f = held {
+            onSeek(f)
+            run(from: f)                                      // jump there and carry on at song speed
+        }
         heldUntil = Date().addingTimeInterval(1.5)            // until the player reports the new spot
     }
     private func drag(_ event: NSEvent) {
@@ -750,6 +756,7 @@ final class SongProgressView: NSView {
         heldUntil = .distantFuture
         lastDrag = Date()
         Self.dragging = true
+        stopRunning()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         fraction = f; layoutBar()
         CATransaction.commit()
@@ -767,37 +774,89 @@ final class SongProgressView: NSView {
         sweep.colors = [NSColor.clear.cgColor, NSColor(white: 1, alpha: 0.7).cgColor, NSColor.clear.cgColor]
         knob.backgroundColor = NSColor.white.cgColor
         knob.shadowOpacity = 0.9; knob.shadowOffset = .zero
+        for l in [fill, glow, gradient] as [CALayer] { l.anchorPoint = CGPoint(x: 0, y: 0.5) }   // grow rightwards
         fill.addSublayer(gradient); fill.addSublayer(sweep)
         [track, glow, fill, knob].forEach { layer?.addSublayer($0) }
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func set(fraction incoming: Double, tint t: NSColor, playing p: Bool) {
-        var f = incoming
+    func set(fraction incoming: Double, tint t: NSColor, playing p: Bool, duration: Double) {
         // A release that never arrived (pointer left the island mid-drag): let go after 2 s.
         if heldUntil == .distantFuture, Date().timeIntervalSince(lastDrag) > 2 { heldUntil = .distantPast; Self.dragging = false }
-        if let h = held {
-            if Date() < heldUntil && abs(incoming - h) > 0.01 { f = h } else { held = nil }
-        }
-        let animate = shown && f != fraction
         let playingChanged = p != playing || !shown
-        fraction = f; tint = t; playing = p
-        CATransaction.begin()
-        if animate {
-            CATransaction.setAnimationDuration(p ? 1 : 0.25)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: p ? .linear : .easeOut))
-        } else { CATransaction.setDisableActions(true) }
-        layoutBar()
-        CATransaction.commit()
+        let tintChanged = t != tint
+        tint = t; playing = p; songLength = duration
+        if Self.dragging { return }                           // the pointer is in charge
+        if held != nil, Date() < heldUntil { shown = true; if playingChanged { updateMotion() }; return }  // just seeked
+        held = nil
+        if p && duration > 1 {
+            // Already running at song speed and still on time (within ¾ s)? Leave it alone —
+            // re-aiming every second is what made it speed up and slow down.
+            let expected = anchorFraction + Date().timeIntervalSince(anchorDate) / duration
+            if !running || playingChanged || abs(incoming - expected) * duration > 0.75 {
+                run(from: incoming)
+            } else if tintChanged {
+                CATransaction.begin(); CATransaction.setDisableActions(true); recolour(); CATransaction.commit()
+            }
+        } else {
+            stopRunning()
+            CATransaction.begin()
+            if shown && abs(incoming - fraction) * max(duration, 1) < 3 {
+                CATransaction.setAnimationDuration(0.25)           // small settle when paused
+            } else { CATransaction.setDisableActions(true) }      // big change (seek, new song): jump
+            fraction = incoming; layoutBar()
+            CATransaction.commit()
+        }
         if playingChanged { updateMotion() }
         shown = true
     }
 
+    /// Jump to `f` and move from there to the end of the song at exactly the song's speed
+    /// (one Core Animation run — smooth and constant, no per-second steps).
+    private func run(from f: Double) {
+        stopRunning()
+        fraction = f
+        CATransaction.begin(); CATransaction.setDisableActions(true); layoutBar(); CATransaction.commit()
+        guard playing, songLength > 1, bounds.width > 0 else { return }
+        anchorFraction = f; anchorDate = Date(); running = true
+        let remaining = max(0.1, (1 - f) * songLength)
+        let wNow = max(bounds.width * f, 4), wEnd = bounds.width
+        func grow(_ key: String, _ from: CGFloat, _ to: CGFloat) -> CABasicAnimation {
+            let a = CABasicAnimation(keyPath: key)
+            a.fromValue = from; a.toValue = to; a.duration = remaining
+            a.fillMode = .forwards; a.isRemovedOnCompletion = false
+            a.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30)
+            return a
+        }
+        for l in [fill, glow, gradient] as [CALayer] { l.add(grow("bounds.size.width", wNow, wEnd), forKey: "progress") }
+        knob.add(grow("position.x", wNow, wEnd), forKey: "progress")
+    }
+
+    private func stopRunning() {
+        // Keep what's on screen while stopping (no jump back).
+        if running, let pf = fill.presentation()?.bounds.width, bounds.width > 0 {
+            fraction = min(max(Double(pf / bounds.width), 0), 1)
+        }
+        running = false
+        for l in [fill, glow, gradient, knob] as [CALayer] { l.removeAnimation(forKey: "progress") }
+    }
+
+    private func recolour() {
+        glow.shadowColor = tint.cgColor
+        gradient.colors = [tint.withAlphaComponent(0.85).cgColor, NSColor(white: 1, alpha: 0.95).cgColor]
+        knob.shadowColor = tint.cgColor
+    }
+
     override func layout() {
         super.layout()
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        layoutBar()
-        CATransaction.commit()
+        if running {
+            let now = anchorFraction + Date().timeIntervalSince(anchorDate) / max(songLength, 1)
+            run(from: min(max(now, 0), 1))
+        } else {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            layoutBar()
+            CATransaction.commit()
+        }
         updateMotion()
     }
 
@@ -820,7 +879,8 @@ final class SongProgressView: NSView {
     /// The sweep (every 2.4 s across the bar, visible only over the filled part) and the breathing
     /// handle run only while the song plays.
     private func updateMotion() {
-        sweep.removeAllAnimations(); knob.removeAllAnimations()
+        sweep.removeAllAnimations()
+        knob.removeAnimation(forKey: "breathe"); knob.removeAnimation(forKey: "halo")
         sweep.opacity = playing ? 1 : 0
         knob.shadowRadius = 2
         guard playing, bounds.width > 0 else { return }
