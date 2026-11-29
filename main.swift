@@ -210,6 +210,7 @@ struct IslandActions {
     var moveSelection: (Int) -> Void
     var openSelected: () -> Void
     var undoPause: () -> Void
+    var openPlayer: () -> Void
 }
 
 // MARK: - Views
@@ -476,9 +477,19 @@ struct IslandView: View {
                 .foregroundColor(.white.opacity(0.78))
                 .padding(.vertical, 2)
                 HStack(spacing: 0) {
-                    // iPhone layout: no shuffle; an empty column the width of the output button keeps
-                    // ⏮ ⏯ ⏭ exactly centred.
-                    Color.clear.frame(width: 38, height: 1)
+                    // Left: the music app's own icon (Spotify / Apple Music); click to bring it to the
+                    // front for everything the island doesn't do (playlists, likes, lyrics, queue).
+                    // Mirrors the output button on the right, so ⏮ ⏯ ⏭ stay exactly centred.
+                    Button(action: { actions.openPlayer() }) {
+                        Image(nsImage: playerIcon(p.app)).resizable().interpolation(.high)
+                            .frame(width: 18, height: 18)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressFade())
+                    .help("Open \(p.app)")
+                    .padding(.leading, -5)
+                    .frame(width: 38, alignment: .leading)
                     Spacer()
                     HStack(spacing: 28) {
                         IconButton(symbol: "backward.fill", size: 15) { actions.previous() }
@@ -1308,6 +1319,17 @@ func sizeText(_ bytes: Int64) -> String {
     f.countStyle = .file
     f.allowsNonnumericFormatting = false
     return f.string(fromByteCount: bytes)
+}
+
+/// The music app's icon for the player row (cached; it never changes).
+private var playerIcons: [String: NSImage] = [:]
+func playerIcon(_ app: String) -> NSImage {
+    if let i = playerIcons[app] { return i }
+    let id = app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
+    let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { appIcon(atPath: $0.path) }
+        ?? NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)!
+    playerIcons[app] = icon
+    return icon
 }
 
 /// Short everyday app names, so they fit beside the icon ("Brave Browser" → "Brave").
@@ -2343,7 +2365,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queryChanged: { [weak self] q in self?.runSearch(q) },
             moveSelection: { [weak self] d in self?.moveSelection(d) },
             openSelected: { [weak self] in self?.openSelected() },
-            undoPause: { [weak self] in self?.undoPause() })
+            undoPause: { [weak self] in self?.undoPause() },
+            openPlayer: { [weak self] in self?.openPlayer() })
 
         panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -3099,6 +3122,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
     }
 
+    /// Brings the music app that's playing (Spotify or Apple Music) to the front.
+    private func openPlayer() {
+        guard let app = model.nowPlaying?.app else { return }
+        let id = app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+        model.expanded = false
+        NSWorkspace.shared.openApplication(at: url, configuration: .init())
+    }
+
     private func stopLoudnessProbes() {
         loudnessProbes.values.forEach { $0.stop() }
         loudnessProbes.removeAll()
@@ -3194,6 +3226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "tap:next": mediaCommand("next track")
         case "tap:previous": mediaCommand("previous track")
         case "tap:search": openSearch()
+        case "tap:openplayer": openPlayer()
         case "outputs":      // what the output button's menu would list, ✓ = current
             let current = defaultOutputID()
             let text = outputDevices().map { ($0.id == current ? "✓ " : "  ") + $0.name + " [" + outputSymbol(name: $0.name, kind: $0.kind) + "]" }

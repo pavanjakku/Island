@@ -11,7 +11,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | **Download** | a file downloading in Brave/Chrome/Safari/Firefox (in ~/Downloads) | closed island: the browser's icon in a progress ring (the ring shows the %) + the size downloaded so far, both in the browser's colour (Brave and Chrome report their % only to Finder, which the island now reads too; they show "Downloading…" until they name the file at the end, because the real name isn't known before then); open island: a row with name, a progress bar in that colour and the size on the right (e.g. `42 MB / 100 MB`); "Downloaded ✓" when done |
 | **Your activity** | `island show "Title" 45` from Terminal or a Shortcut | closed island: ring + %; open island: a row with progress; `island done "…"` shows ✓ and removes it |
 | **Notice** | charger in/out · fully charged · low battery 20/10/5% · Low Power Mode on/off · non-Apple Bluetooth headphones connected (with battery; AirPods/Beats are left to macOS's own popup) · music paused because headphones disconnected | shown in the closed island for a few seconds, iPhone-style: icon + label left of the camera, value right of it; both slide in from the edges and fade in |
-| **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title, artist and live bars; `elapsed ━━●── total` progress line (slim bar in the artwork colour with a soft light sweep and breathing playhead); ⏮ ⏯ ⏭ centred · output device at the right (iPhone layout, no shuffle) (AirPods, speakers… click to switch). Closes when the pointer leaves |
+| **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title, artist and live bars; `elapsed ━━●── total` progress line (slim bar in the artwork colour with a soft light sweep and breathing playhead); music app icon at the left (click: opens Spotify / Apple Music) · ⏮ ⏯ ⏭ centred · output device at the right (AirPods, speakers… click to switch). Closes when the pointer leaves |
 | **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes |
 
 Right-click the island: **Live Music Bars (listens to the music)** and **Turn Off Dynamic Island**. Turning Live Music Bars off stops listening to the music (bars loop a lively idle animation instead); the video check below still works.
@@ -80,7 +80,7 @@ Service: `~/Library/LaunchAgents/local.island.notch.plist`
 All passed on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars both on and off:
 
 - **Closed island:** artwork + bars (idle bars bounce when Live Music Bars is off); hover peek after 1 s; corners follow the notch's 10 pt curve
-- **Open island:** search · Siri · activity rows · player with `elapsed · bar · total`, ⏮⏯⏭ centred and the output device at the right (iPhone layout)
+- **Open island:** search · Siri · activity rows · player with `elapsed · bar · total`, music app button left, ⏮⏯⏭ centred, output device right
 - **Notices** slide in from the edges: charging, low battery, Low Power Mode, non-Apple headphones (AirPods/Beats left to macOS's popup)
 - **Paused notice:** the app's icon at the edge and its name in its colour (checked on 24 apps); click it within 4 s to bring the music back
 - **Downloads:** the browser's icon and colour, tested with real 100 MB downloads in Brave, Chrome and Safari (Safari downloads were never shown before — fixed)
