@@ -45,6 +45,7 @@ struct Notice: Equatable {
     var trailing: String = ""
     var trailingTint: Color = .white
     var trailingIcon: NSImage? = nil     // app icon shown just before the trailing text
+    var undoable = false                 // clicking it undoes what it reports (resumes the music)
 }
 
 struct BatteryInfo: Equatable { var percent: Int; var charging: Bool; var onAC: Bool }
@@ -102,6 +103,7 @@ final class IslandModel: ObservableObject {
     @Published var lifted = false {        // pointer resting on the island
         didSet { if lifted != oldValue { debugHoverLog(lifted ? "lift" : "drop") } }
     }
+    @Published var noticeShown = false     // drives the notice's slide-in
     @Published var searching = false
     @Published var query = ""
     @Published var results: [SearchResult] = []
@@ -206,6 +208,7 @@ struct IslandActions {
     var queryChanged: (String) -> Void
     var moveSelection: (Int) -> Void
     var openSelected: () -> Void
+    var undoPause: () -> Void
 }
 
 // MARK: - Views
@@ -231,7 +234,10 @@ struct IslandView: View {
             .frame(width: size.width, height: size.height)
             .clipped()
             .contentShape(Rectangle())
-            .onTapGesture { if [.idle, .compact, .notice].contains(state) { actions.expand() } }
+            .onTapGesture {
+                if state == .notice, m.notice?.undoable == true { actions.undoPause() }   // "Paused" → play again
+                else if [.idle, .compact, .notice].contains(state) { actions.expand() }
+            }
 
         }
         .animation(springy, value: state)
@@ -377,6 +383,8 @@ struct IslandView: View {
             }
             .frame(width: m.noticeWing - 12, alignment: .leading)
             .padding(.leading, 12)
+            .offset(x: m.noticeShown ? 0 : -14)
+            .opacity(m.noticeShown ? 1 : 0)
             Spacer(minLength: m.notchWidth)
             // Mirrors the left side: text, then the app icon at the outer edge (like the symbol on the
             // left). App icons carry ~10% transparent margin, so 16 pt reads as the 13 pt symbol's size;
@@ -391,8 +399,11 @@ struct IslandView: View {
             }
             .frame(width: m.noticeWing - 12, alignment: .trailing)
             .padding(.trailing, 12)
+            .offset(x: m.noticeShown ? 0 : 14)
+            .opacity(m.noticeShown ? 1 : 0)
         }
         .frame(height: m.notchHeight)
+        .animation(.spring(response: 0.45, dampingFraction: 0.82), value: m.noticeShown)
     }
 
     // MARK: Expanded
@@ -1956,6 +1967,9 @@ final class LoudnessProbe {
     /// We've seen this app silent (or watched it start), so its next sound is a fresh start:
     /// a resumed video, not one that was already playing when you pressed play on the music.
     var armed = false
+    /// You brought the music back over this app (clicked the Paused notice): leave it alone until
+    /// it goes silent for 3 s (a real pause), then normal rules again.
+    var keepMusic = false
     /// Last time this app was silent (checked even while the music is paused, for the app that paused it).
     var lastSilentAt = Date.distantPast
 
@@ -2097,7 +2111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             open: { [weak self] r in self?.open(r) },
             queryChanged: { [weak self] q in self?.runSearch(q) },
             moveSelection: { [weak self] d in self?.moveSelection(d) },
-            openSelected: { [weak self] in self?.openSelected() })
+            openSelected: { [weak self] in self?.openSelected() },
+            undoPause: { [weak self] in self?.undoPause() })
 
         panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -2495,7 +2510,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Notices
 
     private func show(_ n: Notice, for seconds: Double) {
+        model.noticeShown = false
         model.notice = n
+        // Next frame: the label and value slide in from the island's edges and fade in, like iPhone.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            if self?.model.notice?.id == n.id { self?.model.noticeShown = true }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             if self?.model.notice?.id == n.id { self?.model.notice = nil }
         }
@@ -2752,7 +2772,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     } else { probeFailed.insert(src.id) }
                 }
                 if let p = probe {
-                    if !musicWasPlaying {
+                    if !musicWasPlaying, !p.keepMusic {
                         // Music just started again. If this app was silent a moment ago (video paused),
                         // its sound now is a resume: start fresh and pause the music again.
                         p.recent = []; p.sounding = false; p.quietTicks = 0; p.windowStart = now
@@ -2770,10 +2790,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let soundNow = p.recent.count >= 4
                         && p.recent.reduce(0, +) / Double(p.recent.count) >= 0.4
                         && p.recent.filter({ $0 > 0.15 }).count >= 3
-                    if p.quietTicks >= 6 { p.sounding = false; p.armed = true }   // 3 s of real silence (video paused)
+                    if p.quietTicks >= 6 { p.sounding = false; p.armed = true; p.keepMusic = false }   // 3 s of real silence (video paused)
                     // Music just (re)started and this app is silent right now (video paused):
                     // its next sound is a resume, even if that comes within 3 s.
-                    if !p.armed, !p.sounding, p.quietTicks >= 1, p.recent.count <= 2 { p.armed = true }
+                    if !p.armed, !p.sounding, !p.keepMusic, p.quietTicks >= 1, p.recent.count <= 2 { p.armed = true }
                     if soundNow, !p.sounding {
                         p.sounding = true
                         startedNow = p.armed
@@ -2800,9 +2820,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.nowPlaying = np               // paused now, not 0.4 s later: no second pause / notice
             show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "",
                         trailing: OtherAudio.name(of: src), trailingTint: Color(nsColor: OtherAudio.color(of: src)),
-                        trailingIcon: OtherAudio.icon(of: src)), for: 3)
+                        trailingIcon: OtherAudio.icon(of: src), undoable: true), for: 4)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
         }
+    }
+
+    /// Clicked the "Paused" notice: the pause was unwanted. Play the music again and leave the
+    /// app that caused it alone (until it's really paused, then normal rules again).
+    private func undoPause() {
+        model.notice = nil
+        for id in pausedFor {
+            otherAudioSince[id] = .distantPast
+            otherAudioHandled.insert(id)
+            if let p = loudnessProbes[id] {
+                p.keepMusic = true; p.armed = false; p.sounding = true; p.lastSilentAt = .distantPast
+            }
+        }
+        pausedFor.removeAll(); pausedAt.removeAll()
+        guard var np = model.nowPlaying else { return }
+        media.command("play", app: np.app)
+        np.isPlaying = true
+        model.nowPlaying = np
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
     }
 
     private func stopLoudnessProbes() {
@@ -2887,12 +2926,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let name = shortAppName(FileManager.default.displayName(atPath: path).replacingOccurrences(of: ".app", with: ""))
             let icon = appIcon(atPath: path)
             show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "", trailing: name,
-                        trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon), for: 3)
+                        trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon), for: 4)
         case _ where what.hasPrefix("downloadfrom:"):
             // Preview: ./test.sh "downloadfrom:/Applications/Brave Browser.app"
             let icon = appIcon(atPath: String(what.dropFirst(13)))
             model.download = DownloadInfo(name: "macOS-Wallpapers.zip", fraction: 0.42, bytes: 42_000_000, count: 1,
                                           appIcon: icon, appTint: appColor(for: icon))
+        case "undo": undoPause()
         case "audioapps":
             let text = OtherAudio.playing().map { src -> String in
                 var line = "\(src.bundle) \(OtherAudio.name(of: src))"
