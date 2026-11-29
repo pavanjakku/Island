@@ -1152,7 +1152,7 @@ final class AudioLevelTap {
             kAudioAggregateDeviceIsStackedKey: false,
             kAudioAggregateDeviceTapAutoStartKey: true,
             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
-            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: false,
                                                kAudioSubTapUIDKey: desc.uuid.uuidString]],
         ]
         var agg = AudioObjectID(kAudioObjectUnknown)
@@ -1174,6 +1174,12 @@ final class AudioLevelTap {
         }
         guard status == noErr, let proc else { stop(); return false }
         procID = proc
+        // Bigger chunks = far fewer wake-ups of macOS's sound service (the bars need ~30 readings/s).
+        var frames: UInt32 = 2048
+        var fAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize,
+                                               mScope: kAudioObjectPropertyScopeGlobal,
+                                               mElement: kAudioObjectPropertyElementMain)
+        AudioObjectSetPropertyData(agg, &fAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &frames)
         let startStatus = AudioDeviceStart(agg, proc)
         startLog += " start=\(startStatus)"
         guard startStatus == noErr else { stop(); return false }
@@ -2318,7 +2324,7 @@ final class LoudnessProbe {
             kAudioAggregateDeviceIsStackedKey: false,
             kAudioAggregateDeviceTapAutoStartKey: true,
             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: clock]],
-            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: false,
                                                kAudioSubTapUIDKey: desc.uuid.uuidString]],
         ]
         var agg = AudioObjectID(kAudioObjectUnknown)
