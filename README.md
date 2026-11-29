@@ -91,9 +91,10 @@ All passed on a 14" MacBook Pro (M4), macOS 27.2:
   - WhatsApp and other notification sounds → ignored
   - all of the above with Live Music Bars on and off; the recording dot goes away within ~15 s
 - **Never stays off by accident:** restarts after any exit; Turn Off keeps it off
-- **Restarts are invisible:** a video already playing at launch doesn't pause your music; which video paused the music, and your own `island show` activity, are remembered
+- **Restarts are invisible:** a video already playing at launch doesn't pause your music; your own `island show` activity comes back
 - **Play/pause never waits on the network** (artwork downloads separately)
-- **Resources:** CPU ~1.8% with music, ~1.0% idle; ~40 MB memory
+- **Recording dot:** goes away ~15 s after the island pauses your music (on while music plays only if Live Music Bars is on)
+- **Resources:** CPU ~0.5–1.8% with music, ~1.0% idle; ~40 MB memory
 
 ## Signing
 

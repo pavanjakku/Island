@@ -2543,15 +2543,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ids = Set(sources.map(\.id))
         if !otherAudioPrimed {
             // Just launched (login, rebuild, restart): a video that's already playing isn't starting
-            // now, so don't pause the music for it. Remember which one the music was paused for.
+            // now, so don't pause the music for it.
             otherAudioPrimed = true
-            let saved = UserDefaults.standard.dictionary(forKey: "pausedFor") as? [String: Double] ?? [:]
+            UserDefaults.standard.removeObject(forKey: "pausedFor")      // left by older versions
             for src in sources {
                 otherAudioSince[src.id] = .distantPast
                 otherAudioHandled.insert(src.id)
-                if let t = saved["\(src.bundle)|\(src.pid)"], Date().timeIntervalSince1970 - t < 3600 {
-                    pausedFor.insert(src.id)
-                }
             }
         }
         otherAudioSince = otherAudioSince.filter { ids.contains($0.key) }
@@ -2639,7 +2636,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard startedNow else { continue }
             otherAudioHandled.insert(src.id)
             pausedFor.insert(src.id)
-            savePausedFor(sources)
             pausedAt[src.id] = now
             guard var np = model.nowPlaying, np.isPlaying else { continue }
             media.command("pause", app: np.app)
@@ -2649,14 +2645,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         trailing: OtherAudio.name(of: src), trailingTint: .gray), for: 3)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
         }
-    }
-
-    /// Which app the music was paused for, kept across a restart (by app + process, 1 hour).
-    private func savePausedFor(_ sources: [OtherAudio.Source]) {
-        let now = Date().timeIntervalSince1970
-        var d: [String: Double] = [:]
-        for src in sources where pausedFor.contains(src.id) { d["\(src.bundle)|\(src.pid)"] = now }
-        UserDefaults.standard.set(d, forKey: "pausedFor")
     }
 
     private func stopLoudnessProbes() {
