@@ -2535,7 +2535,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         // Music just started again. If this app was silent a moment ago (video paused),
                         // its sound now is a resume: start fresh and pause the music again.
                         p.recent = []; p.sounding = false; p.quietTicks = 0
-                        if now.timeIntervalSince(p.lastSilentAt) < 5 { p.armed = true }
+                        // Also if it started or resumed in the last 10 s (Stremio closes its sound while
+                        // paused, so a resume shows up as a fresh start): you're switching back to the video.
+                        if now.timeIntervalSince(p.lastSilentAt) < 5 || now.timeIntervalSince(since) < 10 { p.armed = true }
                     }
                     if let share = p.takeLoudShare() {
                         if share < 0.05 { p.lastSilentAt = now }
