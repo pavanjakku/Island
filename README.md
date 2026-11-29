@@ -44,7 +44,7 @@ Activities not updated for 10 minutes disappear on their own. Priority beside th
 ## Permissions (asked once)
 
 - **Automation → Spotify / Music**: to read the song and use the buttons
-- **System Audio Recording Only**: so the bars follow the music. Island taps only Spotify/Music's audio (Core Audio process tap, timed from the built-in speakers, nothing played), measures 5 frequency bands ~45×/s and throws the sound away — nothing is recorded or saved. No screen capture. Without it, or with **Live Music Bars** off, the bars loop an idle animation. (macOS shows its purple recording dot while music plays.)
+- **System Audio Recording Only**: so the bars follow the music. Island taps only Spotify/Music's audio (Core Audio process tap, timed from the built-in speakers, nothing played), measures 5 frequency bands ~30×/s and throws the sound away — nothing is recorded or saved. No screen capture. Without it, or with **Live Music Bars** off, the bars loop an idle animation. (macOS shows its purple recording dot while music plays.)
 - **Downloads folder**: to show download progress
 
 Thanks to the fixed signing certificate, permissions survive rebuilds. If a permission ever gets stuck (e.g. after moving the app), run `tccutil reset AudioCapture local.island.notch` and allow again when a song plays.
@@ -52,7 +52,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 ## Notes
 
 - Music: Spotify and Apple Music only (recent macOS blocks reading browser/YouTube playback). Updates come from the players' own announcements, not constant polling.
-- CPU: about 1.5% idle, ~3.5% while music plays with live bars (audio analysed with Accelerate's FFT; bars are Core Animation layers). ~100 MB memory.
+- CPU (measured 2026-11-29): ~0.4% idle, ~1.5% with music and Live Music Bars on, ~0.3% with them off, ~2% with the island open, ~1% during a download. ~30 MB memory. Everything that moves (bars, progress bar sweep and playhead, download rings, spinners) is Core Animation, so the GPU animates it without redrawing the island.
 - **AirPods automatic switching:** while the live bars listen, macOS treats the AirPods as busy, so they won't switch to the iPhone automatically during Mac music — tap **Move to iPhone** on the iPhone (or turn **Live Music Bars** off in the right-click menu). ScreenCaptureKit avoided this but was removed because it keeps a screen capture running.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
 - Downloads idle for 30 s (paused Safari downloads, a crashed browser's leftovers) are hidden.
@@ -93,7 +93,7 @@ All passed on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars both on a
   - notification sounds → ignored
   - restarts don't pause music playing over a video
   - the recording dot goes away ~15 s after a pause; nothing is measured while you've paused the music
-- **Resources:** CPU ~0.4–0.6% (higher only while the open island's progress bar animates), ~40 MB memory
+- **Resources:** ~0.4% CPU idle, ~1.5% with music (bars on), ~2% open, ~1% downloading; ~30 MB memory
 
 ## Signing
 

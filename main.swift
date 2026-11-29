@@ -562,17 +562,10 @@ struct ProgressRing: View {
         ZStack {
             Circle().stroke(tint.opacity(0.25), lineWidth: 2.2)
             if let f = fraction {
-                Circle().trim(from: 0, to: max(0.02, min(f, 1)))
-                    .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .animation(.easeOut(duration: 0.3), value: f)
+                RingFill(fraction: max(0.02, min(f, 1)), color: NSColor(tint))   // eased by Core Animation
             } else {
-                // % unknown (Brave/Chrome report only the size): a quarter arc spinning, about one turn a second.
-                TimelineView(.animation(minimumInterval: 1 / 30)) { ctx in
-                    Circle().trim(from: 0, to: 0.25)
-                        .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                        .rotationEffect(.degrees(ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1) * 360))
-                }
+                // % unknown: a quarter arc spinning about once a second (Core Animation: no redraws).
+                SpinningArc(color: NSColor(tint))
             }
             if let icon {
                 Image(nsImage: icon).resizable().interpolation(.high).frame(width: 13, height: 13)
@@ -582,6 +575,60 @@ struct ProgressRing: View {
         }
         .frame(width: 18, height: 18)
     }
+}
+
+/// The filled part of a progress ring; Core Animation eases it to each new value (no redraws).
+struct RingFill: NSViewRepresentable {
+    let fraction: Double
+    let color: NSColor
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
+        v.wantsLayer = true
+        let ring = CAShapeLayer()
+        ring.frame = v.bounds
+        // Start at 12 o'clock, clockwise (the view's layer is flipped vs. SwiftUI's).
+        let path = CGMutablePath()
+        path.addArc(center: CGPoint(x: 9, y: 9), radius: 7.9, startAngle: .pi / 2, endAngle: .pi / 2 - 2 * .pi, clockwise: true)
+        ring.path = path
+        ring.fillColor = nil; ring.lineWidth = 2.2; ring.lineCap = .round
+        ring.strokeEnd = 0
+        v.layer?.addSublayer(ring)
+        return v
+    }
+    func updateNSView(_ v: NSView, context: Context) {
+        guard let ring = v.layer?.sublayers?.first as? CAShapeLayer else { return }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.3)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        ring.strokeColor = color.cgColor
+        ring.strokeEnd = CGFloat(fraction)
+        CATransaction.commit()
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? { CGSize(width: 18, height: 18) }
+}
+
+/// A quarter arc that spins once a second, drawn and turned by Core Animation.
+struct SpinningArc: NSViewRepresentable {
+    let color: NSColor
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
+        v.wantsLayer = true
+        let arc = CAShapeLayer()
+        arc.frame = v.bounds
+        arc.path = CGPath(ellipseIn: v.bounds.insetBy(dx: 1.1, dy: 1.1), transform: nil)
+        arc.fillColor = nil; arc.lineWidth = 2.2; arc.lineCap = .round
+        arc.strokeStart = 0; arc.strokeEnd = 0.25
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = 0; spin.toValue = -2 * Double.pi
+        spin.duration = 1; spin.repeatCount = .infinity
+        arc.add(spin, forKey: "spin")
+        v.layer?.addSublayer(arc)
+        return v
+    }
+    func updateNSView(_ v: NSView, context: Context) {
+        (v.layer?.sublayers?.first as? CAShapeLayer)?.strokeColor = color.cgColor
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? { CGSize(width: 18, height: 18) }
 }
 
 struct IconButton: View {
@@ -626,48 +673,105 @@ struct PressFade: ButtonStyle {
 }
 
 /// Song progress: slim bar with a gradient in the artwork's colour flowing into white. While the
-/// song plays a soft light sweeps along the filled part and the handle gently breathes. Runs only
-/// while the island is open, so it costs nothing the rest of the time.
-struct SongProgress: View {
+/// song plays a soft light sweeps along the filled part and the handle gently breathes.
+/// Core Animation layers (like the music bars): the sweep and breathing run on the graphics
+/// hardware, so the open island isn't redrawn 30 times a second (that cost ~15% CPU).
+struct SongProgress: NSViewRepresentable {
     let fraction: Double
     let tint: Color
     let playing: Bool
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !playing)) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate
-            GeometryReader { g in
-                let f = min(max(fraction, 0), 1)
-                let w = max(g.size.width * f, 4)
-                let sweep = (t.truncatingRemainder(dividingBy: 2.4)) / 2.4      // 0…1 every 2.4 s
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.13))
-                    Capsule()
-                        .fill(LinearGradient(colors: [tint.opacity(0.85), .white.opacity(0.95)],
-                                             startPoint: .leading, endPoint: .trailing))
-                        .frame(width: w)
-                        .overlay(alignment: .leading) {
-                            // moving highlight, clipped to the filled part
-                            LinearGradient(colors: [.clear, .white.opacity(playing ? 0.7 : 0), .clear],
-                                           startPoint: .leading, endPoint: .trailing)
-                                .frame(width: 36)
-                                .offset(x: CGFloat(sweep) * (w + 36) - 36)
-                        }
-                        .clipShape(Capsule())
-                        .shadow(color: tint.opacity(0.45), radius: 3)
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 6, height: 6)
-                        .scaleEffect(playing ? 1 + 0.12 * sin(t * 3.2) : 1)            // gentle breathing
-                        .shadow(color: tint.opacity(0.9), radius: playing ? 3 + 1.5 * sin(t * 3.2) : 2)
-                        .offset(x: w - 3)
-                }
-                // Keep everything centred on the bar's own line (the handle is taller than the bar;
-                // without this the bar sat 2 pt below the times).
-                .frame(width: g.size.width, height: g.size.height)
-                .animation(playing ? .linear(duration: 1) : .easeOut(duration: 0.25), value: f)
-            }
-        }
-        .frame(height: 2)
+
+    func makeNSView(context: Context) -> SongProgressView { SongProgressView() }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: SongProgressView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 200, height: 2)        // a 2 pt line; the handle overflows it
+    }
+    func updateNSView(_ v: SongProgressView, context: Context) {
+        v.set(fraction: min(max(fraction, 0), 1), tint: NSColor(tint), playing: playing)
+    }
+}
+
+final class SongProgressView: NSView {
+    private let track = CALayer(), glow = CALayer(), fill = CALayer(), gradient = CAGradientLayer()
+    private let sweep = CAGradientLayer(), knob = CALayer()
+    private var fraction = 0.0, playing = false, tint = NSColor.white, shown = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        track.backgroundColor = NSColor(white: 1, alpha: 0.13).cgColor
+        glow.shadowOpacity = 0.45; glow.shadowRadius = 3; glow.shadowOffset = .zero
+        fill.masksToBounds = true
+        gradient.startPoint = CGPoint(x: 0, y: 0.5); gradient.endPoint = CGPoint(x: 1, y: 0.5)
+        sweep.startPoint = CGPoint(x: 0, y: 0.5); sweep.endPoint = CGPoint(x: 1, y: 0.5)
+        sweep.colors = [NSColor.clear.cgColor, NSColor(white: 1, alpha: 0.7).cgColor, NSColor.clear.cgColor]
+        knob.backgroundColor = NSColor.white.cgColor
+        knob.shadowOpacity = 0.9; knob.shadowOffset = .zero
+        fill.addSublayer(gradient); fill.addSublayer(sweep)
+        [track, glow, fill, knob].forEach { layer?.addSublayer($0) }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func set(fraction f: Double, tint t: NSColor, playing p: Bool) {
+        let animate = shown && f != fraction
+        let playingChanged = p != playing || !shown
+        fraction = f; tint = t; playing = p
+        CATransaction.begin()
+        if animate {
+            CATransaction.setAnimationDuration(p ? 1 : 0.25)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: p ? .linear : .easeOut))
+        } else { CATransaction.setDisableActions(true) }
+        layoutBar()
+        CATransaction.commit()
+        if playingChanged { updateMotion() }
+        shown = true
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        layoutBar()
+        CATransaction.commit()
+        updateMotion()
+    }
+
+    private func layoutBar() {
+        let b = bounds, h: CGFloat = 2, y = b.midY - h / 2
+        let w = max(b.width * fraction, 4)
+        track.frame = CGRect(x: 0, y: y, width: b.width, height: h); track.cornerRadius = h / 2
+        fill.frame = CGRect(x: 0, y: y, width: w, height: h); fill.cornerRadius = h / 2
+        glow.frame = fill.frame; glow.cornerRadius = h / 2
+        glow.backgroundColor = tint.withAlphaComponent(0.01).cgColor
+        glow.shadowColor = tint.cgColor
+        gradient.frame = CGRect(x: 0, y: 0, width: w, height: h)
+        gradient.colors = [tint.withAlphaComponent(0.85).cgColor, NSColor(white: 1, alpha: 0.95).cgColor]
+        sweep.frame = CGRect(x: -36, y: 0, width: 36, height: h)
+        knob.bounds = CGRect(x: 0, y: 0, width: 6, height: 6); knob.cornerRadius = 3
+        knob.position = CGPoint(x: w, y: b.midY)
+        knob.shadowColor = tint.cgColor
+    }
+
+    /// The sweep (every 2.4 s across the bar, visible only over the filled part) and the breathing
+    /// handle run only while the song plays.
+    private func updateMotion() {
+        sweep.removeAllAnimations(); knob.removeAllAnimations()
+        sweep.opacity = playing ? 1 : 0
+        knob.shadowRadius = 2
+        guard playing, bounds.width > 0 else { return }
+        let move = CABasicAnimation(keyPath: "position.x")
+        move.fromValue = -18; move.toValue = bounds.width + 18
+        move.duration = 2.4; move.repeatCount = .infinity
+        sweep.add(move, forKey: "sweep")
+        let breathe = CABasicAnimation(keyPath: "transform.scale")
+        breathe.fromValue = 0.88; breathe.toValue = 1.12
+        breathe.duration = 0.98; breathe.autoreverses = true; breathe.repeatCount = .infinity
+        breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        knob.add(breathe, forKey: "breathe")
+        let halo = CABasicAnimation(keyPath: "shadowRadius")
+        halo.fromValue = 1.5; halo.toValue = 4.5
+        halo.duration = 0.98; halo.autoreverses = true; halo.repeatCount = .infinity
+        halo.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        knob.add(halo, forKey: "halo")
     }
 }
 
@@ -886,7 +990,7 @@ final class WaveformDriver {
         }
     }
 
-    /// Levels 0…1 for each bar, ~45 times a second.
+    /// Levels 0…1 for each bar, ~30 times a second.
     func show(_ levels: [Float]) {
         guard live else { return }
         let sets = allBars
@@ -1110,7 +1214,7 @@ final class AudioLevelTap {
         }
 
         let now = Date()
-        guard now.timeIntervalSince(lastSent) >= 1.0 / 45 else { return }   // UI at ~45 fps
+        guard now.timeIntervalSince(lastSent) >= 1.0 / 30 else { return }   // UI at ~30 fps (bars glide between)
         lastSent = now
         // Bar order on screen.
         let order = [0, 1, 2, 3, 4]           // like Apple's: bass on the left, treble on the right
@@ -1697,7 +1801,10 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
         guard let (url, _) = active.max(by: { $0.1 < $1.1 }) else { onChange?(nil); return }
         var name = finalName(url.lastPathComponent)
         if name.hasPrefix("Unconfirmed ") { name = realName(url) ?? "Downloading…" }
-        let (fraction, bytes, total) = progress(of: url)
+        var (fraction, bytes, total) = progress(of: url)
+        // Round to what's visible (0.1 MB, 1%), so the island only redraws when the text or ring changes.
+        bytes = bytes / 100_000 * 100_000
+        fraction = fraction.map { ($0 * 100).rounded(.down) / 100 }
         let app = downloadingApp(url)
         onChange?(DownloadInfo(name: name, fraction: fraction, bytes: bytes, count: active.count,
                                appIcon: app?.0, appTint: app?.1, total: total))
@@ -1950,6 +2057,12 @@ enum OtherAudio {
     /// The music players themselves, and Island.
     private static let ownMusic = ["com.spotify.client", "com.apple.Music", "local.island"]
 
+    // Who each audio process is never changes, so it's looked up once and remembered; and only
+    // processes that could count (videos, browsers, calls — not the ~50 macOS services) are asked
+    // whether they're making sound. (Asking everything twice a second was the island's biggest
+    // CPU cost. macOS doesn't announce when a process starts or stops sound, so it's still a check.)
+    private static var identity: [AudioObjectID: (bundle: String, pid: pid_t)] = [:]
+
     static func playing() -> [Source] {
         var addr = prop(kAudioHardwarePropertyProcessObjectList)
         var size: UInt32 = 0
@@ -1957,26 +2070,38 @@ enum OtherAudio {
         guard AudioObjectGetPropertyDataSize(sys, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
         var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(sys, &addr, 0, nil, &size, &ids) == noErr else { return [] }
+        let present = Set(ids)
+        identity = identity.filter { present.contains($0.key) }            // forget apps that quit
         return ids.compactMap { id in
-            var running: UInt32 = 0
+            guard let who = identityOf(id), counts(who.bundle) else { return nil }
+            var on: UInt32 = 0
             var sz = UInt32(MemoryLayout<UInt32>.size)
             var a = prop(kAudioProcessPropertyIsRunningOutput)
-            guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &running) == noErr, running != 0 else { return nil }
-            var name: Unmanaged<CFString>?
-            sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            a = prop(kAudioProcessPropertyBundleID)
-            guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &name) == noErr, let n = name else { return nil }
-            let bundle = n.takeRetainedValue() as String
-            if bundle.isEmpty || ownMusic.contains(where: { bundle.hasPrefix($0) }) { return nil }
-            // macOS's own sound daemons (e.g. "systemsoundserverd" plays notification sounds) have no dotted id.
-            if !bundle.contains(".") { return nil }
-            if bundle.hasPrefix("com.apple."), !appleApps.contains(where: { bundle.hasPrefix($0) }) { return nil }
-            var pid: pid_t = 0
-            sz = UInt32(MemoryLayout<pid_t>.size)
-            a = prop(kAudioProcessPropertyPID)
-            AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &pid)
-            return Source(id: id, bundle: bundle, pid: pid)
+            guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &on) == noErr, on != 0 else { return nil }
+            return Source(id: id, bundle: who.bundle, pid: who.pid)
         }
+    }
+
+    private static func counts(_ bundle: String) -> Bool {
+        if bundle.isEmpty || ownMusic.contains(where: { bundle.hasPrefix($0) }) { return false }
+        if !bundle.contains(".") { return false }              // macOS sound daemons (systemsoundserverd)
+        if bundle.hasPrefix("com.apple."), !appleApps.contains(where: { bundle.hasPrefix($0) }) { return false }
+        return true
+    }
+
+    private static func identityOf(_ id: AudioObjectID) -> (bundle: String, pid: pid_t)? {
+        if let i = identity[id] { return i }
+        var name: Unmanaged<CFString>?
+        var sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var a = prop(kAudioProcessPropertyBundleID)
+        guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &name) == noErr, let n = name else { return nil }
+        var pid: pid_t = 0
+        sz = UInt32(MemoryLayout<pid_t>.size)
+        a = prop(kAudioProcessPropertyPID)
+        AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &pid)
+        let i = (n.takeRetainedValue() as String, pid)
+        identity[id] = i
+        return i
     }
 
     /// The app's icon (for a helper process, the main app that contains it); nil for calls.
