@@ -844,7 +844,7 @@ struct MusicBars: NSViewRepresentable {
         v.wantsLayer = true
         for i in 0..<Self.count {
             let bar = CALayer()
-            bar.backgroundColor = Self.appleGrey.cgColor
+            bar.backgroundColor = color.cgColor          // the artwork's colour, like iPhone
             bar.cornerRadius = Self.barWidth / 2
             bar.frame = CGRect(x: CGFloat(i) * (Self.barWidth + Self.gap), y: 0,
                                width: Self.barWidth, height: Self.height)
@@ -873,7 +873,7 @@ struct MusicBars: NSViewRepresentable {
     func updateNSView(_ v: NSView, context: Context) {
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.4)          // fade to the new song's colour
-        v.layer?.sublayers?.forEach { $0.backgroundColor = Self.appleGrey.cgColor }
+        v.layer?.sublayers?.forEach { $0.backgroundColor = color.cgColor }   // fades to the new song's colour
         CATransaction.commit()
     }
 
