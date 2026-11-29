@@ -1777,8 +1777,17 @@ final class LoudnessProbe {
     private let queue = DispatchQueue(label: "island.loudness", qos: .utility)
     private let lock = NSLock()
     private var loudFrames = 0, allFrames = 0
-    /// Running score: up while sound keeps going, down in silence.
-    var score = 0
+    /// Half-second checks in a row with no sound.
+    var quietTicks = 0
+    /// Share of sound in each of the last 5 half-second checks (2.5 s).
+    var recent: [Double] = []
+    /// The app is playing for real right now (after ~2 s of sound).
+    var sounding = false
+    /// We've seen this app silent (or watched it start), so its next sound is a fresh start:
+    /// a resumed video, not one that was already playing when you pressed play on the music.
+    var armed = false
+    /// You started the music while this app was already playing: leave it alone until it closes.
+    var overlay = false
 
     init?(process: AudioObjectID) {
         self.process = process
@@ -2471,9 +2480,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Like iPhone: when another app (Stremio, a browser video…) starts playing, pause the music.
-    /// Its real loudness is checked, so a notification beep (which can keep an app's sound channel
-    /// open for seconds) doesn't count: about 2 s of continuous sound is needed. Never resumes by
-    /// itself, and pressing play again while the video runs is left alone.
+    /// Its real loudness is checked, so a notification beep doesn't count: about 2 s of continuous
+    /// sound is needed. A video paused for 3 s or more and played again pauses the music again,
+    /// even though browsers keep their sound channel open in between. Never resumes the music by
+    /// itself, and a video that keeps playing while you press play on the music is left alone.
     private func checkOtherAudio(now: Date) {
         guard pauseForOtherAudio else { stopLoudnessProbes(); return }
         let sources = OtherAudio.playing()
@@ -2483,40 +2493,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         probeFailed.formIntersection(ids)
         for (id, probe) in loudnessProbes where !ids.contains(id) { probe.stop(); loudnessProbes[id] = nil }
 
-        let musicPlaying = model.nowPlaying?.isPlaying == true
+        // Nothing to pause: listen to nothing.
+        guard model.nowPlaying?.isPlaying == true else {
+            stopLoudnessProbes()
+            for src in sources where otherAudioSince[src.id] == nil { otherAudioSince[src.id] = now }
+            otherAudioHandled.formUnion(ids)     // already playing before the music: not a fresh start
+            return
+        }
+
         for src in sources {
+            let isNew = otherAudioSince[src.id] == nil
             let since = otherAudioSince[src.id] ?? now
             otherAudioSince[src.id] = since
-            guard !otherAudioHandled.contains(src.id) else { continue }
-            // Nothing to pause: don't listen at all, and let a video that was already playing
-            // when you press play on the music keep sharing the speakers.
-            guard musicPlaying else {
-                otherAudioHandled.insert(src.id)
-                loudnessProbes[src.id]?.stop(); loudnessProbes[src.id] = nil
-                continue
-            }
+            var startedNow = false
 
-            var playingForReal = false
-            if liveBars {
-                if loudnessProbes[src.id] == nil, !probeFailed.contains(src.id) {
-                    if let p = LoudnessProbe(process: src.id) { loudnessProbes[src.id] = p }
-                    else { probeFailed.insert(src.id) }
+            if liveBars, !probeFailed.contains(src.id) {
+                var probe = loudnessProbes[src.id]
+                if probe == nil {
+                    if let p = LoudnessProbe(process: src.id) {
+                        // Opened its sound while the music plays: that's a start. An app whose sound was
+                        // already on when the music started must go quiet first.
+                        p.armed = isNew || !otherAudioHandled.contains(src.id)
+                        loudnessProbes[src.id] = p
+                        probe = p
+                    } else { probeFailed.insert(src.id) }
                 }
-                if probeFailed.contains(src.id) { playingForReal = now.timeIntervalSince(since) >= 4 }   // can't measure: wait longer
-                if let p = loudnessProbes[src.id] {
-                    if let share = p.takeLoudShare() { p.score = share > 0.6 ? p.score + 1 : max(0, p.score - 2) }
-                    playingForReal = p.score >= 4                                     // ~2 s of sound
-                    if !playingForReal, now.timeIntervalSince(p.started) > 60 {      // quiet for a minute: stop checking
-                        p.stop(); loudnessProbes[src.id] = nil; otherAudioHandled.insert(src.id)
+                if let p = probe {
+                    if let share = p.takeLoudShare() {
+                        p.recent = Array((p.recent + [share]).suffix(5))
+                        p.quietTicks = share < 0.05 ? p.quietTicks + 1 : 0
+                    }
+                    // Sound in most of the last 2.5 s (speech has short gaps between words; a beep doesn't).
+                    let soundNow = p.recent.count == 5 && p.recent.reduce(0, +) / 5 >= 0.45
+                        && p.recent.filter({ $0 > 0.15 }).count >= 4
+                    if p.quietTicks >= 6 { p.sounding = false; p.armed = !p.overlay }   // 3 s of silence
+                    if soundNow, !p.sounding {
+                        p.sounding = true
+                        if !p.armed, now.timeIntervalSince(p.started) < 4 { p.overlay = true }
+                        startedNow = p.armed
+                        p.armed = false
                     }
                 }
-            } else {
-                // Live Music Bars off = no listening at all; go by how long the app keeps its sound on.
-                playingForReal = now.timeIntervalSince(since) >= 4
             }
-            guard playingForReal else { continue }
+            if !liveBars || probeFailed.contains(src.id) {
+                // No measuring (Live Music Bars off, or it couldn't start): go by how long the sound is on.
+                if !otherAudioHandled.contains(src.id), now.timeIntervalSince(since) >= 4 { startedNow = true }
+            }
+            guard startedNow else { continue }
             otherAudioHandled.insert(src.id)
-            loudnessProbes[src.id]?.stop(); loudnessProbes[src.id] = nil
             guard let np = model.nowPlaying, np.isPlaying else { continue }
             media.command("pause", app: np.app)
             show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "",
@@ -2601,7 +2625,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
         case "audioapps":
-            let text = OtherAudio.playing().map { "\($0.bundle) \(OtherAudio.name(of: $0))" }.joined(separator: "\n") + "\n"
+            let text = OtherAudio.playing().map { src -> String in
+                var line = "\(src.bundle) \(OtherAudio.name(of: src))"
+                if let p = loudnessProbes[src.id] {
+                    line += " recent=\(p.recent.map { String(format: "%.2f", $0) }.joined(separator: ",")) sounding=\(p.sounding) armed=\(p.armed) overlay=\(p.overlay)"
+                }
+                return line
+            }.joined(separator: "\n") + "\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
         case "reset": model.expanded = false
