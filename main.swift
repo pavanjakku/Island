@@ -315,7 +315,9 @@ struct IslandView: View {
         switch a {
         case .music: MusicBars(color: m.artColor)
         case .download:
-            if let d = m.download { compactValue(downloadValue(d), tint: downloadTint) }
+            // The ring already shows the %, so beside the notch show how much has downloaded.
+            if let d = m.download { compactValue(ByteCountFormatter.string(fromByteCount: d.bytes, countStyle: .file),
+                                                  tint: downloadTint) }
         case .custom:
             if let c = m.custom { compactValue(customValue(c), tint: .cyan) }
         case nil: EmptyView()
