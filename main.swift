@@ -2514,7 +2514,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Clock + timer + music, once a second.
         let tick = Timer(timeInterval: 1, target: self, selector: #selector(everySecond), userInfo: nil, repeats: true)
-        let audioTick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkOtherAudio(now: Date()) }
+        let audioTick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.checkOtherAudio(now: Date())
+            self?.updateResting()
+        }
         audioTick.tolerance = 0.1
         RunLoop.main.add(audioTick, forMode: .common)
         RunLoop.main.add(tick, forMode: .common)
@@ -2739,14 +2742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func everySecond() {
         ticks += 1
         recheckAway()
-        // Live Music Bars off: nothing is listened to, but Spotify/Music say where the song is —
-        // let the bars wind down as a song ends and pick up again once the next one is under way.
-        if !liveBars, let np = model.nowPlaying, np.isPlaying, np.duration > 0 {
-            let pos = np.livePosition(at: Date())
-            WaveformDriver.shared.setResting(np.duration - pos < 2.5 || pos < 1.0)
-        } else if WaveformDriver.shared.resting {
-            WaveformDriver.shared.setResting(false)
-        }
+
         let now = Date()
         // Redraw the clock only while the music progress bar is on screen (keeps CPU near zero otherwise).
         if model.expanded || ticks % 30 == 0 { model.now = now }
@@ -3317,6 +3313,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if on != model.videoFullScreen {
             model.videoFullScreen = on
             if on { model.lifted = false; hoverSince = nil }
+        }
+    }
+
+    /// Live Music Bars off: nothing is listened to, but Spotify/Music say where the song is — the
+    /// bars wind down in the last 2.5 s of a song and start again as soon as the next one begins
+    /// (checked twice a second, so within half a second).
+    private func updateResting() {
+        if !liveBars, let np = model.nowPlaying, np.isPlaying, np.duration > 0 {
+            let pos = np.livePosition(at: Date())
+            WaveformDriver.shared.setResting(np.duration - pos < 2.5 && pos > 1)
+        } else if WaveformDriver.shared.resting {
+            WaveformDriver.shared.setResting(false)
         }
     }
 
