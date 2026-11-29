@@ -105,6 +105,8 @@ final class IslandModel: ObservableObject {
         didSet { if lifted != oldValue { debugHoverLog(lifted ? "lift" : "drop") } }
     }
     @Published var noticeShown = false     // drives the notice's slide-in
+    /// A video is playing full screen: keep to the bare notch (alerts still show).
+    @Published var videoFullScreen = false
     @Published var searching = false
     @Published var query = ""
     @Published var results: [SearchResult] = []
@@ -127,6 +129,7 @@ final class IslandModel: ObservableObject {
     /// Live activities shown beside the notch, most important first. Short-lived ones (your own
     /// activity, a download) take the island while they run; music comes back afterwards.
     var activities: [Activity] {
+        if videoFullScreen { return [] }          // watching full screen: no wings beside the notch
         var list: [Activity] = []
         if custom != nil { list.append(.custom) }
         if download != nil { list.append(.download) }
@@ -211,6 +214,7 @@ struct IslandActions {
     var openSelected: () -> Void
     var undoPause: () -> Void
     var openPlayer: () -> Void
+    var seek: (Double) -> Void
 }
 
 // MARK: - Views
@@ -470,7 +474,8 @@ struct IslandView: View {
                 HStack(spacing: 10) {
                     Text(timeText(pos)).frame(width: 38, alignment: .leading)      // on the left edge
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
-                                 tint: Color(nsColor: m.artColor), playing: p.isPlaying)
+                                 tint: Color(nsColor: m.artColor), playing: p.isPlaying,
+                                 onSeek: { f in actions.seek(f) })
                     Text(timeText(p.duration)).padding(.trailing, -1.5)               // digits' side bearing
                         .frame(width: 38, alignment: .trailing)                        // total; on the right edge
                 }
@@ -703,12 +708,15 @@ struct SongProgress: NSViewRepresentable {
     let fraction: Double
     let tint: Color
     let playing: Bool
+    var onSeek: (Double) -> Void = { _ in }
 
     func makeNSView(context: Context) -> SongProgressView { SongProgressView() }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SongProgressView, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? 200, height: 4)        // a 4 pt line; the handle overflows it
+        // A 4 pt line drawn in the middle of a 14 pt strip, so it's easy to click or drag.
+        CGSize(width: proposal.width ?? 200, height: 14)
     }
     func updateNSView(_ v: SongProgressView, context: Context) {
+        v.onSeek = onSeek
         v.set(fraction: min(max(fraction, 0), 1), tint: NSColor(tint), playing: playing)
     }
 }
@@ -717,6 +725,28 @@ final class SongProgressView: NSView {
     private let track = CALayer(), glow = CALayer(), fill = CALayer(), gradient = CAGradientLayer()
     private let sweep = CAGradientLayer(), knob = CALayer()
     private var fraction = 0.0, playing = false, tint = NSColor.white, shown = false
+    var onSeek: (Double) -> Void = { _ in }
+    /// While dragging, and briefly after letting go, the bar follows the pointer, not the player.
+    private var held: Double?
+    private var heldUntil = Date.distantPast
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { drag(event) }
+    override func mouseDragged(with event: NSEvent) { drag(event) }
+    override func mouseUp(with event: NSEvent) {
+        drag(event)
+        if let f = held { onSeek(f) }
+        heldUntil = Date().addingTimeInterval(1.5)            // until the player reports the new spot
+    }
+    private func drag(_ event: NSEvent) {
+        let x = convert(event.locationInWindow, from: nil).x
+        let f = min(max(Double(x / max(bounds.width, 1)), 0), 1)
+        held = f
+        heldUntil = .distantFuture
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        fraction = f; layoutBar()
+        CATransaction.commit()
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -735,7 +765,11 @@ final class SongProgressView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func set(fraction f: Double, tint t: NSColor, playing p: Bool) {
+    func set(fraction incoming: Double, tint t: NSColor, playing p: Bool) {
+        var f = incoming
+        if let h = held {
+            if Date() < heldUntil && abs(incoming - h) > 0.01 { f = h } else { held = nil }
+        }
         let animate = shown && f != fraction
         let playingChanged = p != playing || !shown
         fraction = f; tint = t; playing = p
@@ -2350,6 +2384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// False until the first check after launch: sounds already playing then are not "new".
     private var otherAudioPrimed = false
     private var musicWasPlaying = false
+    private var resumeQuietSince: Date?
     private var hotKeyStatus: OSStatus = 0
     /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
     private var liveBars: Bool { UserDefaults.standard.object(forKey: "liveBars") as? Bool ?? true }
@@ -2379,7 +2414,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             moveSelection: { [weak self] d in self?.moveSelection(d) },
             openSelected: { [weak self] in self?.openSelected() },
             undoPause: { [weak self] in self?.undoPause() },
-            openPlayer: { [weak self] in self?.openPlayer() })
+            openPlayer: { [weak self] in self?.openPlayer() },
+            seek: { [weak self] f in self?.seek(to: f) })
 
         panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -2495,7 +2531,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // React only after the pointer has rested here a moment; leaving reacts at once.
             if inside {
                 if hoverSince == nil { hoverSince = Date(); debugHoverLog("enter") }
-                if !model.lifted, Date().timeIntervalSince(hoverSince!) >= hoverDelay { model.lifted = true }
+                if !model.lifted, !model.videoFullScreen,
+                   Date().timeIntervalSince(hoverSince!) >= hoverDelay { model.lifted = true }
             } else {
                 if hoverSince != nil { debugHoverLog("leave") }
                 hoverSince = nil
@@ -3009,6 +3046,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard pauseForOtherAudio else { stopLoudnessProbes(); return }
         let sources = OtherAudio.playing()
         let ids = Set(sources.map(\.id))
+        if Int(now.timeIntervalSince1970 * 2) % 2 == 0 { updateFullScreenVideo(sources) }   // once a second
         if !otherAudioPrimed {
             // Just launched (login, rebuild, restart): a video that's already playing isn't starting
             // now, so don't pause the music for it.
@@ -3022,6 +3060,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         otherAudioSince = otherAudioSince.filter { ids.contains($0.key) }
         otherAudioHandled.formIntersection(ids)
         probeFailed.formIntersection(ids)
+        // The video the music was paused for closed its sound (ended, closed, or paused a while):
+        // after 10 quiet seconds, offer to bring the music back (never automatic).
+        if !pausedFor.subtracting(ids).isEmpty, model.nowPlaying?.isPlaying == false { resumeQuietSince = now }
         pausedFor.formIntersection(ids)
         pausedAt = pausedAt.filter { ids.contains($0.key) }
         for (id, probe) in loudnessProbes where !ids.contains(id) { probe.stop(); loudnessProbes[id] = nil }
@@ -3030,6 +3071,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // its silences (video paused) are noted so a quick pause → play music → resume still counts.
         let musicPlaying = model.nowPlaying?.isPlaying == true
         defer { musicWasPlaying = musicPlaying }
+        if let q = resumeQuietSince {
+            if musicPlaying || !sources.isEmpty { resumeQuietSince = nil }          // music back, or a video again
+            else if now.timeIntervalSince(q) >= 10, let np = model.nowPlaying {
+                resumeQuietSince = nil
+                let icon = playerIcon(np.app)
+                show(Notice(symbol: "play.circle.fill", tint: .white, title: "Resume", subtitle: "",
+                            trailing: np.app, trailingTint: Color(nsColor: appColor(for: icon)),
+                            trailingIcon: icon, undoable: true), for: 6)        // click: play
+            }
+        }
         guard musicPlaying else {
             probeDone.removeAll()
             for (id, probe) in loudnessProbes {
@@ -3135,6 +3186,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
     }
 
+    /// Is the app in front full screen on the notch screen *and* playing sound (a video)? Window
+    /// sizes and owners are readable without any permission. Only checked while another app plays.
+    private func updateFullScreenVideo(_ sources: [OtherAudio.Source]) {
+        var on = false
+        if !sources.isEmpty, let scr = screen, let front = NSWorkspace.shared.frontmostApplication,
+           let frontPath = front.bundleURL?.path {
+            let playing = sources.contains { src in
+                let p = NSRunningApplication(processIdentifier: src.pid)?.bundleURL?.path ?? ""
+                let outer = p.range(of: ".app/").map { String(p[..<$0.lowerBound]) + ".app" } ?? p
+                return outer == frontPath || (src.bundle.hasPrefix("com.apple.WebKit") && front.bundleIdentifier == "com.apple.Safari")
+            }
+            if playing, let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                               kCGNullWindowID) as? [[String: Any]] {
+                let full = scr.frame.size
+                on = list.contains { w in
+                    guard (w[kCGWindowOwnerPID as String] as? Int32) == front.processIdentifier,
+                          (w[kCGWindowLayer as String] as? Int) == 0,
+                          let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+                    // Full screen: as wide as the screen and as tall as it below the notch (or taller).
+                    return (b["Width"] ?? 0) >= full.width - 1 && (b["Height"] ?? 0) >= full.height - model.notchHeight - 1
+                }
+            }
+        }
+        if on != model.videoFullScreen {
+            model.videoFullScreen = on
+            if on { model.lifted = false; hoverSince = nil }
+        }
+    }
+
+    /// Jump to a point in the song (0…1), from the open island's progress bar.
+    private func seek(to f: Double) {
+        guard var np = model.nowPlaying, np.duration > 0 else { return }
+        let seconds = (min(max(f, 0), 1) * np.duration * 10).rounded() / 10
+        media.command("set player position to \(seconds)", app: np.app)
+        np.position = seconds; np.fetchedAt = Date()        // show it at once
+        model.nowPlaying = np
+        model.now = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.refreshMusic() }
+    }
+
     /// Brings the music app that's playing (Spotify or Apple Music) to the front.
     private func openPlayer() {
         guard let app = model.nowPlaying?.app else { return }
@@ -3216,7 +3307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "status":
             let dl = model.download.map { "download=\($0.name)|app=\($0.appIcon != nil)|tint=\($0.appTint.map { String(format: "%.2f,%.2f,%.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "blue") " } ?? ""
-            let text = dl + "hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = dl + "videoFullScreen=\(model.videoFullScreen) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
@@ -3240,6 +3331,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "tap:previous": mediaCommand("previous track")
         case "tap:search": openSearch()
         case "tap:openplayer": openPlayer()
+        case "resumehint":       // preview the hint
+            if let np = model.nowPlaying {
+                let icon = playerIcon(np.app)
+                show(Notice(symbol: "play.circle.fill", tint: .white, title: "Resume", subtitle: "",
+                            trailing: np.app, trailingTint: Color(nsColor: appColor(for: icon)),
+                            trailingIcon: icon, undoable: true), for: 6)
+            }
+        case _ where what.hasPrefix("seek:"): seek(to: Double(what.dropFirst(5)) ?? 0)
         case "outputs":      // what the output button's menu would list, ✓ = current
             let current = defaultOutputID()
             let text = outputDevices().map { ($0.id == current ? "✓ " : "  ") + $0.name + " [" + outputSymbol(name: $0.name, kind: $0.kind) + "]" }
