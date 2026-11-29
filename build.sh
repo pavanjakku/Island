@@ -47,6 +47,8 @@ cat > "$PLIST" <<EOF
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>      <!-- if it ever crashes at launch, retry every 30 s, not every 10 -->
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
     <key>ProcessType</key>
