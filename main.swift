@@ -437,7 +437,7 @@ struct IslandView: View {
                 IconButton(symbol: "magnifyingglass", size: 14) { actions.openSearch() }
                     .padding(.leading, -5)
                 Spacer()
-                SiriButton(size: 18) { actions.openSiri() }
+                SiriButton(size: 14) { actions.openSiri() }      // same size as the menu bar's icons (~14 pt)
                     .padding(.trailing, -5)
             }
             .frame(height: m.notchHeight)                 // centred like the menu bar's own items
