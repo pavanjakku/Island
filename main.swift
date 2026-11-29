@@ -1034,6 +1034,13 @@ final class WaveformDriver {
     private var allBars: [[CALayer]] {
         views.compactMap { $0.view?.layer?.sublayers }
     }
+    /// Only bars actually on screen (a fading-out or hidden copy needs no updates).
+    private var visibleBars: [[CALayer]] {
+        views.compactMap { w -> [CALayer]? in
+            guard let v = w.view, v.window != nil, !v.isHiddenOrHasHiddenAncestor else { return nil }
+            return v.layer?.sublayers
+        }
+    }
 
     func attach(_ view: NSView) {
         views.removeAll { $0.view == nil || $0.view === view }
@@ -1063,7 +1070,7 @@ final class WaveformDriver {
     /// Levels 0…1 for each bar, ~30 times a second.
     func show(_ levels: [Float]) {
         guard live else { return }
-        let sets = allBars
+        let sets = visibleBars
         guard !sets.isEmpty else { return }
         // Glide smoothly from where each bar is now to the new reading, at up to 60 fps. (A plain
         // implicit glide ran at the display's full 120 Hz on ProMotion — costly; no glide looked jerky.)
@@ -1073,6 +1080,8 @@ final class WaveformDriver {
             for (i, bar) in bars.enumerated() where i < levels.count {
                 let scale = CGFloat(0.2 + 0.72 * min(max(levels[i], 0), 1))    // like Apple: ~20–92% of full height
                 let from = bar.presentation()?.transform ?? bar.transform
+                // Under half a pixel of change (12 pt bar): not worth a redraw.
+                if abs(from.m22 - scale) < 0.025 { continue }
                 let to = CATransform3DMakeScale(1, scale, 1)
                 bar.transform = to
                 let glide = CABasicAnimation(keyPath: "transform")
