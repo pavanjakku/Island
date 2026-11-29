@@ -2535,9 +2535,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         // Music just started again. If this app was silent a moment ago (video paused),
                         // its sound now is a resume: start fresh and pause the music again.
                         p.recent = []; p.sounding = false; p.quietTicks = 0
-                        // Also if it started or resumed in the last 10 s (Stremio closes its sound while
+                        // Also if it started or resumed in the last 15 s (Stremio closes its sound while
                         // paused, so a resume shows up as a fresh start): you're switching back to the video.
-                        if now.timeIntervalSince(p.lastSilentAt) < 5 || now.timeIntervalSince(since) < 10 { p.armed = true }
+                        if now.timeIntervalSince(p.lastSilentAt) < 15 || now.timeIntervalSince(since) < 15 { p.armed = true }
                     }
                     if let share = p.takeLoudShare() {
                         if share < 0.05 { p.lastSilentAt = now }
@@ -2653,7 +2653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let text = OtherAudio.playing().map { src -> String in
                 var line = "\(src.bundle) \(OtherAudio.name(of: src))"
                 if let p = loudnessProbes[src.id] {
-                    line += " recent=\(p.recent.map { String(format: "%.2f", $0) }.joined(separator: ",")) sounding=\(p.sounding) armed=\(p.armed)"
+                    line += " recent=\(p.recent.map { String(format: "%.2f", $0) }.joined(separator: ",")) sounding=\(p.sounding) armed=\(p.armed) silentAgo=\(min(999, Int(Date().timeIntervalSince(p.lastSilentAt))))"
                 }
                 return line
             }.joined(separator: "\n") + "\n"
