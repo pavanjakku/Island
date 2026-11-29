@@ -1687,13 +1687,20 @@ struct Calc {
 }
 
 final class SearchEngine {
+    /// Characters safe inside a query value: "c++", "a&b", "#tag" must be escaped (.urlQueryAllowed keeps them).
+    static let queryValueAllowed = CharacterSet(charactersIn:
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
     private var apps: [(name: String, url: URL)] = []
     private var query: NSMetadataQuery?
     private var observer: NSObjectProtocol?
     private var lastText = ""
 
-    init() {
+    init() { refreshApps() }
+
+    /// Re-reads the Applications folders (called each time search opens, so new apps are found).
+    func refreshApps() {
         let fm = FileManager.default
+        apps = []
         let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications",
                     "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
         var seen = Set<String>()
@@ -1703,6 +1710,14 @@ final class SearchEngine {
                 if seen.insert(name).inserted { apps.append((name, URL(fileURLWithPath: d).appendingPathComponent(item))) }
             }
         }
+    }
+
+    /// Stops a running Spotlight query (search closed).
+    func cancel() {
+        lastText = ""
+        query?.stop(); query = nil
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
     }
 
     /// Results arrive in two steps: instant (maths + apps + web), then files from Spotlight.
@@ -1733,7 +1748,7 @@ final class SearchEngine {
         }
         let web = SearchResult(kind: .web, name: "Search the web for “\(q)”", detail: "Web", icon: nil,
                                url: URL(string: "https://www.google.com/search?q=" +
-                                        (q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q)))
+                                        (q.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? q)))
         update(instant + [web])
 
         // Files and folders (Spotlight index), excluding apps already listed.
@@ -1746,7 +1761,7 @@ final class SearchEngine {
             guard let self, self.lastText == text else { return }
             var files: [SearchResult] = []
             for i in 0..<min(mq.resultCount, 40) {
-                guard files.count < 4, let item = mq.result(at: i) as? NSMetadataItem,
+                guard files.count < min(4, max(0, 5 - instant.count)), let item = mq.result(at: i) as? NSMetadataItem,
                       let path = item.value(forAttribute: NSMetadataItemPathKey) as? String,
                       !path.contains("/Library/") else { continue }
                 let url = URL(fileURLWithPath: path)
@@ -2791,6 +2806,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.selected = 0
         model.searching = true
         searchActiveAt = Date()
+        searchEngine.refreshApps()                  // apps installed since last time
+        if searchKeyMonitor == nil {
+            // Any key in the search bar counts as use (← →, ⌘A, Shift…), not just ones that change the text.
+            searchKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] e in
+                if self?.model.searching == true { self?.searchActiveAt = Date() }
+                return e
+            }
+        }
         panel.allowsKey = true
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKey()
@@ -2814,6 +2837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func closeSearch(restoreFocus: Bool = true) {
         guard model.searching else { return }
+        searchEngine.cancel()                       // stop a Spotlight query still running
         model.searching = false
         model.query = ""
         model.results = []
@@ -3021,6 +3045,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// pointer is resting on it.
     private var searchActiveAt = Date.distantPast
     private let searchIdleClose: TimeInterval = 3
+    private var searchKeyMonitor: Any?
 
     /// iPhone-style AirPlay menu: pick where the sound plays.
     private func showOutputMenu() {
@@ -3584,6 +3609,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard was != screenAway else { return }
         panel.animator().alphaValue = screenAway ? 0 : 1
         if screenAway {
+            closeSearch(restoreFocus: false)         // don't leave an invisible search catching keys
             audioTap.stop()                          // music bars stop listening
             stopLoudnessProbes()                     // video check stops listening
             WaveformDriver.shared.setLive(false)
