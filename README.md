@@ -75,9 +75,24 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 Installed copy: `~/Library/Application Support/Island.noindex/Island.app` (`.noindex` keeps it out of Spotlight, like a system component)
 Service: `~/Library/LaunchAgents/local.island.notch.plist`
 
-## Final test (2026-11-28, v2.0; v2.1 adds pause-for-other-sound, tested with QuickTime)
+## Final test (2026-11-28, v3.0)
 
-All passed on a 14" MacBook Pro (M4), macOS 27.2: live bars (Apple-style) follow Spotify and keep moving after rapid open/close; hover peek after 1 s with scrolling title/artist; open island with inline `elapsed · bar · total` progress; alerts (charging, low battery, AirPods, Low Power); `island` show/done; downloads; search (maths, apps, web); Live Music Bars off/on; auto-pause on real disconnect only (switching to speakers keeps playing); permissions kept across rebuilds. CPU ~3.7%, ~120 MB.
+All passed on a 14" MacBook Pro (M4), macOS 27.2:
+
+- **Closed island:** music artwork + live bars; idle bars (Live Music Bars off) bounce ~6 times a second; hover peek after 1 s
+- **Open island:** search · Siri · download row · player with `elapsed · bar · total`, shuffle, ⏮⏯⏭, output device
+- **Alerts:** charging, low battery, Low Power Mode, non-Apple headphones (AirPods/Beats left to macOS's own popup)
+- **Live Activities:** downloads (ring + %), `island show/done/clear`
+- **Search:** maths (`12*7+3 = 87`), apps, web
+- **Pause for other sound**, tested in Stremio and QuickTime:
+  - a video starts → music pauses in ~2 s
+  - pause the video, then play music and resume the video in either order → the music pauses again
+  - music started over a video that has kept playing → left alone
+  - WhatsApp and other notification sounds → ignored
+  - all of the above with Live Music Bars on or off
+- **Never stays off by accident:** restarts after any exit; Turn Off keeps it off
+- **Play/pause never waits on the network** (artwork downloads separately)
+- **Resources:** CPU ~1.8% with music, ~1.0% idle; ~40 MB memory
 
 ## Signing
 
