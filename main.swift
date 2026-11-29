@@ -155,7 +155,7 @@ final class IslandModel: ObservableObject {
             return CGSize(width: notchWidth + activeWing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
-            let musicHeight: CGFloat = showMusic ? (nowPlaying == nil ? 72 : 112) : 30
+            let musicHeight: CGFloat = showMusic ? (nowPlaying == nil ? 60 : 92) : 30   // was 72 / 112
             let rows = CGFloat((custom != nil ? 1 : 0) + (download != nil ? 1 : 0))
             return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
         case .search:
@@ -424,7 +424,7 @@ struct IslandView: View {
     // MARK: Expanded
 
     var expanded: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 4) {
             // Top band beside the notch: search on the left, Siri on the right.
             // Every row shares the same left edge (the artwork's) and right edge (the bars').
             // Icon buttons have 5 pt of tap area around the glyph; the -5 puts the glyph on the edge.
@@ -441,7 +441,7 @@ struct IslandView: View {
             if m.showMusic { music } else { Spacer().frame(height: 4) }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, 12)
+        .padding(.bottom, 8)
     }
 
     @ViewBuilder func artworkView(size: CGFloat, corner: CGFloat) -> some View {
@@ -460,9 +460,9 @@ struct IslandView: View {
             let pos = p.livePosition(at: m.now)
             // iPhone layout: artwork + title on top, progress below, ⏮ ⏯ ⏭ centred and the output
             // button at the right end of that row.
-            VStack(spacing: 6) {
+            VStack(spacing: 5) {
                 HStack(spacing: 11) {
-                    artworkView(size: 42, corner: 9)
+                    artworkView(size: 36, corner: 8)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(p.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                         Text(p.artist).font(.system(size: 11)).foregroundColor(.gray).lineLimit(1)
@@ -481,7 +481,7 @@ struct IslandView: View {
                 }
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundColor(.white.opacity(0.78))
-                .padding(.vertical, 2)
+                .padding(.vertical, 0)
                 HStack(spacing: 0) {
                     // Left: the music app's own icon (Spotify / Apple Music); click to bring it to the
                     // front for everything the island doesn't do (playlists, likes, lyrics, queue).
@@ -520,7 +520,7 @@ struct IslandView: View {
             }
         } else {
             HStack(spacing: 11) {
-                artworkView(size: 42, corner: 9)
+                artworkView(size: 36, corner: 8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Not Playing").font(.system(size: 13, weight: .semibold))
                     Text("Spotify or Apple Music").font(.system(size: 11)).foregroundColor(.gray)
