@@ -2762,9 +2762,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if model.lifted { model.lifted = false }
             }
         case .search:
-            // Not typing and the pointer isn't on it: close after 3 s, back to the app you were in.
+            // Not in use and the pointer isn't on it: close after 3 s (8 s once something is typed,
+            // so there's time to read the results), back to the app you were in.
+            let idleLimit = model.query.isEmpty ? searchIdleClose : searchIdleCloseTyped
             if inside { searchActiveAt = Date() }
-            else if Date().timeIntervalSince(searchActiveAt) > searchIdleClose { closeSearch() }
+            else if Date().timeIntervalSince(searchActiveAt) > idleLimit { closeSearch() }
             hoverSince = nil
             if model.lifted { model.lifted = false }
         default:
@@ -3041,10 +3043,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var outputMenuOpen = false
     /// Test hook "hold": keep the open island open a few seconds without the pointer on it.
     private var holdOpenUntil = Date.distantPast
-    /// Last sign of use of the search bar (opened, typed, ↑↓). It closes 3 s after that unless the
+    /// Last sign of use of the search bar (opened, typed, ↑↓). It closes 3 s after that (8 s when
+    /// there's a query) unless the
     /// pointer is resting on it.
     private var searchActiveAt = Date.distantPast
     private let searchIdleClose: TimeInterval = 3
+    private let searchIdleCloseTyped: TimeInterval = 8
     private var searchKeyMonitor: Any?
 
     /// iPhone-style AirPlay menu: pick where the sound plays.
