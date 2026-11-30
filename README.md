@@ -75,7 +75,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 ## Notes
 
 - Music: Spotify and Apple Music only (recent macOS blocks reading browser/YouTube playback). Updates come from the players' own announcements, not constant polling.
-- CPU (measured 2026-11-29): ~0.4% idle, ~1.5% with music and Live Music Bars on, ~0.3% with them off, ~2% with the island open, ~1% during a download. ~30 MB memory. Everything that moves (bars, progress bar sweep and playhead, download rings, spinners) is Core Animation, so the GPU animates it without redrawing the island.
+- CPU (measured 2026-11-30): ~0.3% idle, ~2% with music and Live Music Bars on, ~1% with the island open or searching, ~4% with the player open while music plays, ~1% during a download. ~25–40 MB memory. Everything that moves (bars, progress bar sweep and playhead, download rings, spinners) is Core Animation, so the GPU animates it without redrawing the island.
 - **AirPods automatic switching:** while the live bars listen, macOS treats the AirPods as busy, so they won't switch to the iPhone automatically during Mac music — tap **Move to iPhone** on the iPhone (or turn **Live Music Bars** off in the right-click menu). ScreenCaptureKit avoided this but was removed because it keeps a screen capture running.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
 - Downloads idle for 30 s (paused Safari downloads, a crashed browser's leftovers) are hidden.
@@ -98,21 +98,21 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 Installed copy: `~/Library/Application Support/Island.noindex/Island.app` (`.noindex` keeps it out of Spotlight, like a system component)
 Service: `~/Library/LaunchAgents/local.island.notch.plist`
 
-## Final test (2026-11-29, v3.0 — final)
+## Final test (2026-11-30, v3.0 — final)
 
 All passed on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars on and off:
 
 - **Closed island:** artwork + music bars in the song's colour (idle bounce when Live Music Bars is off); hover peek after 1 s with scrolling title and artist; corners follow the notch's 10 pt curve
-- **Open island (312 pt):** 🔍 search · Siri · activity rows · player: artwork, title, bars, `elapsed · 4 pt bar · total` (click or drag to seek), music-app button · ⏮⏸⏭ (30% song colour, soft glow) · output device; every row on the same edges
+- **Open island (312 pt):** 🔍 search · Siri · activity rows · player: artwork, title, bars, `elapsed · 4 pt bar · total` (click or drag to seek; the elapsed time follows the pointer while dragging), music-app button · ⏮⏸⏭ (30% song colour, soft glow) · output device; every row on the same edges
 - **Alerts** (also a row in the open island) slide in from the edges: charging, low battery, Low Power Mode, non-Apple headphones (AirPods/Beats left to macOS's own popup)
 - **Pause for other sound:** videos/calls pause the music (switching back in either order), notification sounds ignored, recording dot gone ~15 s after a pause; **Paused** notice shows the app's icon and its name in its colour (checked on 49 apps; long names shortened); click it to undo
 - **Resume hint:** "▶ Resume · Spotify" 10 s after that video's sound closes; click to play
 - **Full-screen video:** bare notch, alerts only
 - **Downloads:** the browser's icon in a ring that fills (real % for Chrome/Brave/Edge too), size beside it, "42 MB / 100 MB" in the open row, ring closes at the full size, then "Downloaded ✓ name" — real downloads in Brave, Chrome and Safari
 - **Your activities:** `island show/done/clear`, kept across restarts
-- **Search:** maths (`12*7+3 = 87`), apps, files, web; live activities stay beside the notch
+- **Search:** maths (`12*7+3 = 87`), apps, files, web; live activities stay beside the notch; closes by itself after 3 s (8 s once you've typed), and when the screen saver starts or the Mac locks
 - **Never stays off by accident; restarts are invisible**
-- **Resources:** ~0.4% CPU idle, ~1.5% with music, ~2% open, ~1% downloading; ~30 MB memory
+- **Resources (2026-11-30):** ~0.3% CPU idle, ~2% with music, ~1% open or searching, ~4% open with music playing, ~1% downloading; ~25–40 MB memory
 
 ## Signing
 
