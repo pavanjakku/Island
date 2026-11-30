@@ -90,6 +90,8 @@ final class IslandModel: ObservableObject {
     @Published var notchHeight: CGFloat = 32
 
     @Published var nowPlaying: NowPlaying?
+    /// While the progress bar is dragged: the second under the pointer (the elapsed time shows it).
+    @Published var scrubSeconds: Int?
     @Published var artwork: NSImage?
     @Published var artColor: NSColor = .white   // tint for the waveform, taken from the artwork
     @Published var outputName = ""              // current sound output (for the output button icon)
@@ -502,10 +504,15 @@ struct IslandView: View {
                 }
                 // elapsed · bar · total length on one line, bar shorter than the panel.
                 HStack(spacing: 10) {
-                    Text(timeText(pos)).frame(width: 38, alignment: .leading)      // on the left edge
+                    // While dragging, the elapsed time follows the pointer (like iPhone).
+                    Text(timeText(m.scrubSeconds.map(Double.init) ?? pos)).frame(width: 38, alignment: .leading)
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
                                  tint: Color(nsColor: m.artColor), playing: p.isPlaying, duration: p.duration,
-                                 onSeek: { f in actions.seek(f) })
+                                 onSeek: { f in m.scrubSeconds = nil; actions.seek(f) },
+                                 onScrub: { f in
+                                     let s = f.map { Int(($0 * p.duration).rounded(.down)) }
+                                     if m.scrubSeconds != s { m.scrubSeconds = s }    // only when the second changes
+                                 })
                     Text(timeText(p.duration)).padding(.trailing, -1.5)               // digits' side bearing
                         .frame(width: 38, alignment: .trailing)                        // total; on the right edge
                 }
@@ -753,6 +760,7 @@ struct SongProgress: NSViewRepresentable {
     let playing: Bool
     var duration: Double = 0
     var onSeek: (Double) -> Void = { _ in }
+    var onScrub: (Double?) -> Void = { _ in }
 
     func makeNSView(context: Context) -> SongProgressView { SongProgressView() }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SongProgressView, context: Context) -> CGSize? {
@@ -761,6 +769,7 @@ struct SongProgress: NSViewRepresentable {
     }
     func updateNSView(_ v: SongProgressView, context: Context) {
         v.onSeek = onSeek
+        v.onScrub = onScrub
         v.set(fraction: min(max(fraction, 0), 1), tint: NSColor(tint), playing: playing, duration: duration)
     }
 }
@@ -772,6 +781,8 @@ final class SongProgressView: NSView {
     /// Constant-speed playback: where the bar was aimed from (fraction + time) and the song length.
     private var anchorFraction = 0.0, anchorDate = Date.distantPast, songLength = 0.0, running = false
     var onSeek: (Double) -> Void = { _ in }
+    /// Where the pointer is while dragging (nil when the drag ends without a seek).
+    var onScrub: (Double?) -> Void = { _ in }
     /// While dragging, and briefly after letting go, the bar follows the pointer, not the player.
     private var held: Double?
     private var heldUntil = Date.distantPast
@@ -798,6 +809,7 @@ final class SongProgressView: NSView {
         heldUntil = .distantFuture
         lastDrag = Date()
         Self.dragging = true
+        onScrub(f)
         stopRunning()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         fraction = f; layoutBar()
@@ -824,7 +836,10 @@ final class SongProgressView: NSView {
 
     func set(fraction incoming: Double, tint t: NSColor, playing p: Bool, duration: Double) {
         // A release that never arrived (pointer left the island mid-drag): let go after 2 s.
-        if heldUntil == .distantFuture, Date().timeIntervalSince(lastDrag) > 2 { heldUntil = .distantPast; Self.dragging = false }
+        if heldUntil == .distantFuture, Date().timeIntervalSince(lastDrag) > 2 {
+            heldUntil = .distantPast; Self.dragging = false
+            DispatchQueue.main.async { self.onScrub(nil) }   // elapsed time back to the player's
+        }
         let playingChanged = p != playing || !shown
         let tintChanged = t != tint
         tint = t; playing = p; songLength = duration
