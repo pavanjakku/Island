@@ -75,7 +75,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 ## Notes
 
 - Music: Spotify and Apple Music only (recent macOS blocks reading browser/YouTube playback). Updates come from the players' own announcements, not constant polling.
-- CPU (measured 2026-11-30): ~0.3% idle, ~2% with music and Live Music Bars on, ~1% with the island open or searching, ~4% with the player open while music plays, ~1% during a download. ~25–40 MB memory. Everything that moves (bars, progress bar sweep and playhead, download rings, spinners) is Core Animation, so the GPU animates it without redrawing the island.
+- CPU (measured 2026-11-30): ~0.3% idle, ~0.4% with the island open, ~1% searching, ~2.4% with music and Live Music Bars on, ~2.8% with the player open while music plays, ~1% during a download. ~30–40 MB memory. The elapsed time ticks in its own Core Animation text layer and the player is polled every 4 s while open, so SwiftUI doesn't re-lay out the island every second. Everything that moves (bars, progress bar sweep and playhead, download rings, spinners) is Core Animation, so the GPU animates it without redrawing the island.
 - **AirPods automatic switching:** while the live bars listen, macOS treats the AirPods as busy, so they won't switch to the iPhone automatically during Mac music — tap **Move to iPhone** on the iPhone (or turn **Live Music Bars** off in the right-click menu). ScreenCaptureKit avoided this but was removed because it keeps a screen capture running.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
 - Downloads idle for 30 s (paused Safari downloads, a crashed browser's leftovers) are hidden.
@@ -112,7 +112,7 @@ All passed on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars on and of
 - **Your activities:** `island show/done/clear`, kept across restarts
 - **Search:** maths (`12*7+3 = 87`), apps, files, web; live activities stay beside the notch; closes by itself after 3 s (8 s once you've typed), and when the screen saver starts or the Mac locks
 - **Never stays off by accident; restarts are invisible**
-- **Resources (2026-11-30):** ~0.3% CPU idle, ~2% with music, ~1% open or searching, ~4% open with music playing, ~1% downloading; ~25–40 MB memory
+- **Resources (2026-11-30):** ~0.3% CPU idle, ~0.4% open, ~1% searching, ~2.4% with music, ~2.8% open with music playing, ~1% downloading; ~30–40 MB memory (never above 43 MB while every feature was exercised)
 
 ## Signing
 

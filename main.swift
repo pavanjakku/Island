@@ -489,7 +489,7 @@ struct IslandView: View {
 
     @ViewBuilder var music: some View {
         if let p = m.nowPlaying {
-            let pos = p.livePosition(at: m.now)
+            let pos = p.livePosition(at: Date())
             // iPhone layout: artwork + title on top, progress below, ⏮ ⏯ ⏭ centred and the output
             // button at the right end of that row.
             VStack(spacing: 5) {
@@ -505,7 +505,7 @@ struct IslandView: View {
                 // elapsed · bar · total length on one line, bar shorter than the panel.
                 HStack(spacing: 10) {
                     // While dragging, the elapsed time follows the pointer (like iPhone).
-                    Text(timeText(m.scrubSeconds.map(Double.init) ?? pos)).frame(width: 38, alignment: .leading)
+                    ElapsedLabel(song: p, scrub: m.scrubSeconds).frame(width: 38, height: 14)
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
                                  tint: Color(nsColor: m.artColor), playing: p.isPlaying, duration: p.duration,
                                  onSeek: { f in m.scrubSeconds = nil; actions.seek(f) },
@@ -771,6 +771,63 @@ struct SongProgress: NSViewRepresentable {
         v.onSeek = onSeek
         v.onScrub = onScrub
         v.set(fraction: min(max(fraction, 0), 1), tint: NSColor(tint), playing: playing, duration: duration)
+    }
+}
+
+/// The elapsed time beside the progress bar. It ticks by itself in a Core Animation text layer, so
+/// the open island isn't re-laid out by SwiftUI every second (that was most of its CPU).
+struct ElapsedLabel: NSViewRepresentable {
+    let song: NowPlaying
+    let scrub: Int?
+    func makeNSView(context: Context) -> ElapsedLabelView { ElapsedLabelView() }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ElapsedLabelView, context: Context) -> CGSize? {
+        CGSize(width: 38, height: 14)
+    }
+    func updateNSView(_ v: ElapsedLabelView, context: Context) { v.song = song; v.scrub = scrub; v.tick() }
+}
+
+final class ElapsedLabelView: NSView {
+    var song: NowPlaying?
+    var scrub: Int?
+    private let text = CATextLayer()
+    private var timer: Timer?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        text.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        text.fontSize = 11
+        text.foregroundColor = NSColor(white: 1, alpha: 0.78).cgColor
+        text.alignmentMode = .left
+        text.contentsScale = 2
+        text.actions = ["contents": NSNull(), "string": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        layer?.addSublayer(text)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let h: CGFloat = 13
+        text.frame = CGRect(x: 0, y: (bounds.height - h) / 2 - 0.5, width: bounds.width, height: h)
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        text.contentsScale = window?.backingScaleFactor ?? 2
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        timer?.invalidate(); timer = nil
+        guard window != nil else { return }
+        // Twice a second so the change lands within ½ s of the real second; only redraws on change.
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = 0.1
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+    func tick() {
+        guard let song else { return }
+        let s = timeText(scrub.map(Double.init) ?? song.livePosition(at: Date()))
+        if (text.string as? String) != s { text.string = s }
     }
 }
 
@@ -2928,11 +2985,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recheckAway()
 
         let now = Date()
-        // Redraw the clock only while the music progress bar is on screen (keeps CPU near zero otherwise).
-        if model.expanded || ticks % 30 == 0 { model.now = now }
+        // The elapsed time and progress bar tick by themselves (Core Animation), so the island is
+        // not redrawn every second; `now` only refreshes occasionally for anything else that reads it.
+        if ticks % 30 == 0 { model.now = now }
         // Music normally updates from Spotify/Music's own announcements; poll only as a backup,
         // or every 2 s while the island is open so the progress bar stays exact.
-        if (model.expanded && ticks % 2 == 0) || ticks % 30 == 0 { refreshMusic() }
+        if (model.expanded && ticks % 4 == 0) || ticks % 30 == 0 { refreshMusic() }
         // Listener couldn't start (player not making sound yet): retry every 3 s while music plays.
         if !audioTap.isRunning, ticks % 3 == 0, liveBars, model.nowPlaying?.isPlaying == true { updateAudioTap() }
 
@@ -2974,13 +3032,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         media.poll { [weak self] np, art in
             guard let self else { return }
-            if self.model.nowPlaying != np { self.model.nowPlaying = np }
+            if self.model.nowPlaying != np, !Self.sameShown(self.model.nowPlaying, np) { self.model.nowPlaying = np }
             self.updateAudioTap()
             if let art {
                 self.model.artwork = art
                 self.model.artColor = waveformColor(for: art)
             }
         }
+    }
+
+    /// Same song, same state, and the position is where the running clock already says it is
+    /// (within ¾ s): nothing on screen would change, so don't make SwiftUI redraw the island.
+    static func sameShown(_ a: NowPlaying?, _ b: NowPlaying?) -> Bool {
+        guard let a, let b else { return false }
+        var a2 = a; a2.position = b.position; a2.fetchedAt = b.fetchedAt
+        return a2 == b && abs(a.livePosition(at: b.fetchedAt) - b.position) < 0.75
     }
 
     /// Run the level meter only while music is playing in the island.
