@@ -2812,7 +2812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if searchKeyMonitor == nil {
             // Any key in the search bar counts as use (← →, ⌘A, Shift…), not just ones that change the text.
             searchKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] e in
-                if self?.model.searching == true { self?.searchActiveAt = Date() }
+                self?.searchActiveAt = Date()
                 return e
             }
         }
@@ -2840,6 +2840,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func closeSearch(restoreFocus: Bool = true) {
         guard model.searching else { return }
         searchEngine.cancel()                       // stop a Spotlight query still running
+        if let searchKeyMonitor { NSEvent.removeMonitor(searchKeyMonitor) }
+        searchKeyMonitor = nil                      // key watcher only lives while search is open
         model.searching = false
         model.query = ""
         model.results = []
