@@ -1218,6 +1218,7 @@ final class WaveformDriver {
     }
 
     func attach(_ view: NSView) {
+        silent = outputIsSilent()                 // bars just appeared (play pressed): check now
         views.removeAll { $0.view == nil || $0.view === view }
         views.append(Weak(view))
         apply(view.layer?.sublayers ?? [])
@@ -1240,11 +1241,20 @@ final class WaveformDriver {
         allBars.forEach(apply)
     }
 
+    /// The Mac is muted or at volume 0: nothing can be heard, so the bars rest as still dots —
+    /// also in the moment between pressing play and the listener starting (no idle bounce).
+    private(set) var silent = false
+    func setSilent(_ on: Bool) {
+        guard on != silent else { return }
+        silent = on
+        allBars.forEach(apply)
+    }
+
     private func apply(_ bars: [CALayer]) {
         for (i, bar) in bars.enumerated() {
             if live {
                 bar.removeAnimation(forKey: "wave")
-            } else if resting {
+            } else if resting || silent {
                 bar.removeAnimation(forKey: "wave")
                 CATransaction.begin(); CATransaction.setAnimationDuration(0.5)
                 bar.transform = CATransform3DMakeScale(1, 0.2, 1)        // settle to a dot
@@ -3057,7 +3067,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let bundle = np.app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
-        if !audioTap.isRunning { lastLevelsAt = Date(); silentSince = nil; heardMusic = false }   // fresh start: give it time
+        if !audioTap.isRunning {                     // fresh start: give it time
+            lastLevelsAt = Date(); silentSince = nil; heardMusic = false
+            levelCount = 0; macSilent = outputIsSilent()   // first readings already know the Mac is at 0
+        }
+        WaveformDriver.shared.setSilent(outputIsSilent())
         if !audioTap.start(bundleID: bundle) { WaveformDriver.shared.setLive(false) }
     }
 
@@ -3088,7 +3102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The listener hears Spotify before the Mac's volume is applied: if the Mac is muted or at
         // 0 you hear nothing, so the bars rest too (checked a few times a second, not every reading).
         levelCount += 1
-        if levelCount % 8 == 0 { macSilent = outputIsSilent() }
+        if levelCount % 8 == 0 { macSilent = outputIsSilent(); WaveformDriver.shared.setSilent(macSilent) }
         if macSilent { WaveformDriver.shared.setLive(true); WaveformDriver.shared.show([0, 0, 0, 0, 0]); return }
         if levels.contains(where: { $0 > 0.02 }) {
             silentSince = nil
@@ -3591,7 +3605,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Silent on purpose too: the Mac muted / at 0, or the player's own volume at 0.
             restTick += 1
             if restTick % 6 == 0 { media.playerVolume(app: np.app) { [weak self] v in self?.playerMuted = (v ?? 100) == 0 } }
-            let silent = outputIsSilent() || playerMuted
+            let macAtZero = outputIsSilent()
+            WaveformDriver.shared.setSilent(macAtZero)
+            let silent = macAtZero || playerMuted
             // Near the end by our count? Confirm with the player first (you may have skipped around
             // inside Spotify, which it doesn't announce) — once every 2 s at most, only near the end.
             if np.duration - pos < 4, Date().timeIntervalSince(lastEndCheck) > 2 {
