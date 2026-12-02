@@ -21,10 +21,8 @@ let islandWhiteLevel: CGFloat = 246.0 / 255   // a little brighter than menu bar
 /// Wing text uses the menu bar's own font (13 pt regular) so it reads like the menu bar beside it.
 let wingFont = Font.system(size: NSFont.menuBarFont(ofSize: 0).pointSize)   // same face; this form can shrink to fit
 let wingNSFont = NSFont.menuBarFont(ofSize: 0)
-/// Coloured numbers on the right: thin coloured strokes look soft on black, so they get medium weight
-/// and a colour lifted 20% toward white.
+/// Coloured numbers on the right: thin coloured strokes look soft on black, so they get medium weight.
 let wingValueFont = Font.system(size: NSFont.menuBarFont(ofSize: 0).pointSize).weight(.medium).monospacedDigit()
-func crisp(_ c: Color) -> Color { Color(nsColor: (NSColor(c).usingColorSpace(.sRGB) ?? .white).blended(withFraction: 0.2, of: .white) ?? NSColor(c)) }
 let islandWhite = Color(white: islandWhiteLevel)
 
 // MARK: - Model
@@ -355,7 +353,7 @@ struct IslandView: View {
     var downloadTint: Color { m.download?.appTint.map { Color(nsColor: $0) } ?? .blue }
 
     func compactValue(_ text: String, tint: Color) -> some View {
-        Text(text).font(wingValueFont).foregroundColor(crisp(tint))
+        Text(text).font(wingValueFont).foregroundColor(tint)
             .lineLimit(1).minimumScaleFactor(0.7)
     }
 
@@ -451,7 +449,7 @@ struct IslandView: View {
             // the negative padding takes that margin back so the edge gaps match.
             HStack(spacing: 4) {
                 Text(n.trailing).font(wingValueFont)
-                    .foregroundColor(crisp(n.trailingTint)).lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundColor(n.trailingTint).lineLimit(1).minimumScaleFactor(0.8)
                 if let icon = n.trailingIcon {
                     Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
                         .padding(.trailing, -1)
