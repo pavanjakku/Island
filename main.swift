@@ -131,6 +131,8 @@ final class IslandModel: ObservableObject {
     /// Newest first, at most `clipLimit`.
     @Published var clips: [ClipItem] = []
     let clipLimit = 8
+    /// Rows visible at once; scroll for the rest.
+    let clipVisible = 3
     /// The clipboard row under the pointer (lit up).
     @Published var hoverClip: UUID?
 
@@ -187,7 +189,7 @@ final class IslandModel: ObservableObject {
         case .clipboard:
             // Top row (clipboard + Siri), then one 34 pt row per item ("Nothing copied yet" when empty).
             // Alerts, downloads and your activities stay as rows above the list, as on the player page.
-            let rows = CGFloat(max(1, min(clips.count, clipLimit))) + CGFloat(activityRowCount)
+            let rows = CGFloat(max(1, min(clips.count, clipVisible))) + CGFloat(activityRowCount)
             return CGSize(width: 312, height: notchHeight + 4 + rows * 34 + 8)
         }
     }
@@ -603,13 +605,26 @@ struct IslandView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(height: 34)
             } else {
-                ForEach(m.clips.prefix(m.clipLimit)) { c in
-                    ClipRow(item: c, now: m.now, hover: m.hoverClip == c.id)
-                        .contentShape(Rectangle())
-                        .onHover { inside in
-                            if inside { m.hoverClip = c.id } else if m.hoverClip == c.id { m.hoverClip = nil }
+                // Three rows show; the rest scroll (newest at the top).
+                ScrollView(.vertical) {
+                    VStack(spacing: 0) {
+                        ForEach(m.clips.prefix(m.clipLimit)) { c in
+                            ClipRow(item: c, now: m.now, hover: m.hoverClip == c.id)
+                                .contentShape(Rectangle())
+                                .onHover { inside in
+                                    if inside { m.hoverClip = c.id } else if m.hoverClip == c.id { m.hoverClip = nil }
+                                }
+                                .onTapGesture { actions.copyClip(c) }
                         }
-                        .onTapGesture { actions.copyClip(c) }
+                    }
+                }
+                // Rows reach 6 pt past the text on each side for their highlight; the scroll area
+                // must include that or it clips the highlight's edges.
+                .padding(.horizontal, -6)
+                .frame(height: CGFloat(min(m.clips.count, m.clipVisible)) * 34)
+                // Rows move under a still pointer while scrolling, so the lit row would be wrong.
+                .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y }) { _, _ in
+                    if m.hoverClip != nil { m.hoverClip = nil }
                 }
             }
             Spacer(minLength: 0)
@@ -647,7 +662,6 @@ struct ClipRow: View {
         .padding(.horizontal, 6)
         .frame(height: 30)
         .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(hover ? 0.12 : 0)))
-        .padding(.horizontal, -6)
         .frame(height: 34)
     }
 
