@@ -24,6 +24,9 @@ let wingFont = Font.system(size: NSFont.menuBarFont(ofSize: 0).pointSize)   // s
 let wingNSFont = NSFont.menuBarFont(ofSize: 0)
 /// Coloured numbers on the right: thin coloured strokes look soft on black, so they get medium weight.
 let wingValueFont = Font.system(size: NSFont.menuBarFont(ofSize: 0).pointSize).weight(.medium).monospacedDigit()
+/// Clipboard previews on the right ("hello from…", "brave.com"): one quiet size that
+/// never shrinks, so every copy looks the same; too long ends in "…".
+let wingPreviewSize: CGFloat = 12
 let islandWhite = Color(white: islandWhiteLevel)
 
 // MARK: - Model
@@ -56,6 +59,7 @@ struct Notice: Equatable {
     var trailingTint: Color = islandWhite
     var trailingIcon: NSImage? = nil     // app icon shown just before the trailing text
     var leadingIcon: NSImage? = nil      // an app icon in place of the symbol (Pasted/Dropped: where it came from)
+    var trailingIsApp = false            // Pasted/Dropped: "→ App", white and the size of the title (not a small preview)
     var undoable = false                 // clicking it undoes what it reports (resumes the music)
     var opensClipboard = false           // "Copied": clicking it opens the clipboard list
 }
@@ -519,8 +523,10 @@ struct IslandView: View {
             // left). App icons carry ~10% transparent margin, so 16 pt reads as the 13 pt symbol's size;
             // the negative padding takes that margin back so the edge gaps match.
             HStack(spacing: 4) {
-                Text(n.trailing).font(wingValueFont)
-                    .foregroundColor(n.trailingTint).lineLimit(1).minimumScaleFactor(0.8)
+                let preview = n.opensClipboard && !n.trailingIsApp
+                Text(n.trailing).font(n.trailingIsApp ? wingFont : preview ? .system(size: wingPreviewSize) : wingValueFont)
+                    .foregroundColor(n.trailingIsApp ? islandWhite : n.trailingTint).lineLimit(1).truncationMode(.tail)
+                    .minimumScaleFactor(preview ? 1 : 0.8)
                 if let icon = n.trailingIcon {
                     Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
                         .iconEdge()
@@ -3529,12 +3535,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                "com.bitwarden", "com.lastpass", "com.dashlane", "in.sinew.Enpass", "com.keepassium",
                                "org.keepassxc", "com.nordpass", "com.proton.pass", "me.proton.pass"]
 
+    /// A link's site as it fits the wing: search.brave.com → brave.com, news.bbc.co.uk → bbc.co.uk,
+    /// and when even that's too long, without the ending (stackoverflow.com → stackoverflow).
+    static func siteName(_ host: String) -> String {
+        var labels = host.lowercased().split(separator: ".").map(String.init)
+        if labels.count >= 2, labels.allSatisfy({ $0.allSatisfy(\.isNumber) }) { return host }   // an IP address
+        // country endings with a second part (co.uk, com.au, co.in…) keep three parts
+        let keep = labels.count >= 3 && labels.last!.count == 2
+            && ["co", "com", "org", "net", "ac", "gov", "edu", "ne", "or"].contains(labels[labels.count - 2]) ? 3 : 2
+        if labels.count > keep { labels = Array(labels.suffix(keep)) }
+        let full = labels.joined(separator: ".")
+        return fitsWing(full) ? full : labels[0]
+    }
+
+    /// Whether a clipboard preview fits beside the icon in the island's right wing.
+    static func fitsWing(_ text: String) -> Bool {
+        (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: wingPreviewSize)]).width <= 68
+    }
+
     /// A few words for the right wing: the text's start, a link's site, a file's name, or "Image".
     static func copiedPreview(_ c: ClipItem) -> String {
         switch c.kind {
         case .image: return "Image"
-        case .link: return URL(string: c.text.trimmingCharacters(in: .whitespacesAndNewlines))?.host()?
-                .replacingOccurrences(of: "www.", with: "") ?? "Link"
+        case .link: return URL(string: c.text.trimmingCharacters(in: .whitespacesAndNewlines))?.host().map(siteName) ?? "Link"
         case .files:
             let paths = c.text.split(separator: "\n")
             let first = URL(fileURLWithPath: String(paths.first ?? "")).lastPathComponent
@@ -3542,7 +3565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .text:
             if let mask = c.mask { return "•••• " + mask.suffix(4) }    // card / IBAN: just the last 4 (fits the wing)
             let words = c.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            return words.count > 14 ? String(words.prefix(13)) + "…" : words
+            return words.count > 60 ? String(words.prefix(60)) : words     // the wing cuts it with "…"
         }
     }
 
@@ -3706,15 +3729,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         show(Self.moved("Pasted", item, to: app), for: 1.5)
     }
 
-    /// "Pasted" / "Dropped": the app it came from (its icon, left) → the app it went to (right).
+    /// "Pasted" / "Dropped": the app it came from (its icon, left) → the app it went to (right), the
+    /// name white and the size of the title.
     static func moved(_ verb: String, _ c: ClipItem?, to app: NSRunningApplication?) -> Notice {
         let name = app?.localizedName.map(shortAppName)
         // The arrow only when it fits beside the icon (PowerPoint wouldn't): the name matters more.
-        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .medium)
-        let to = name.map { n in ("→ " + n as NSString).size(withAttributes: [.font: font]).width <= 84 ? "→ " + n : n }
+        let to = name.map { n in ("→ " + n as NSString).size(withAttributes: [.font: wingNSFont]).width <= 86 ? "→ " + n : n }
         return Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: verb, subtitle: "",
                       trailing: to ?? c.map(copiedPreview) ?? "", trailingTint: .gray,
-                      trailingIcon: app.flatMap(icon(of:)), leadingIcon: c?.sourceIcon, opensClipboard: true)
+                      trailingIcon: app.flatMap(icon(of:)), leadingIcon: c?.sourceIcon,
+                      trailingIsApp: name != nil, opensClipboard: true)
     }
 
     /// ⌘V to the front app. Its own event source, so a still-held ⌥ (from ⌥-click) isn't added
