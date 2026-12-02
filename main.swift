@@ -55,13 +55,15 @@ struct Notice: Equatable {
     var trailing: String = ""
     var trailingTint: Color = islandWhite
     var trailingIcon: NSImage? = nil     // app icon shown just before the trailing text
+    var leadingIcon: NSImage? = nil      // an app icon in place of the symbol (Pasted/Dropped: where it came from)
     var undoable = false                 // clicking it undoes what it reports (resumes the music)
     var opensClipboard = false           // "Copied": clicking it opens the clipboard list
 }
 
 struct BatteryInfo: Equatable { var percent: Int; var charging: Bool; var onAC: Bool }
 
-/// Something you copied. Kept in memory only (never written to disk), cleared when Island restarts.
+/// Something you copied. Kept in memory only (never written to disk, except a dragged picture
+/// for two minutes), cleared when Island restarts.
 struct ClipItem: Identifiable, Equatable {
     enum Kind { case text, link, image, files }
     let id = UUID()
@@ -450,8 +452,14 @@ struct IslandView: View {
 
     func noticeRow(_ n: Notice) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: n.symbol).font(.system(size: 14, weight: .semibold)).foregroundColor(n.tint)
-                .frame(width: 26, height: 26)
+            Group {
+                if let icon = n.leadingIcon {
+                    Image(nsImage: icon).resizable().interpolation(.high).frame(width: 18, height: 18).iconEdge()
+                } else {
+                    Image(systemName: n.symbol).font(.system(size: 14, weight: .semibold)).foregroundColor(n.tint)
+                }
+            }
+            .frame(width: 26, height: 26)
             Text(n.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
             Spacer(minLength: 6)
             HStack(spacing: 4) {
@@ -492,7 +500,13 @@ struct IslandView: View {
     func noticeView(_ n: Notice) -> some View {
         HStack(spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: n.symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(n.tint)
+                if let icon = n.leadingIcon {      // mirrors the app icon on the right side
+                    Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
+                        .iconEdge()
+                        .padding(.leading, -1)
+                } else {
+                    Image(systemName: n.symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(n.tint)
+                }
                 Text(n.title).font(wingFont).lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
@@ -1797,7 +1811,8 @@ func playerIcon(_ app: String) -> NSImage {
 func shortAppName(_ n: String) -> String {
     var n = n
     for (long, short) in [("Google Chrome", "Chrome"), ("Microsoft Edge", "Edge"), ("Brave Browser", "Brave"),
-                          ("QuickTime Player", "QuickTime"), ("Firefox Developer Edition", "Firefox")] where n == long {
+                          ("QuickTime Player", "QuickTime"), ("Firefox Developer Edition", "Firefox"),
+                          ("System Settings", "Settings"), ("Visual Studio Code", "VS Code")] where n == long {
         n = short
     }
     if n == "iPhone Mirroring" { n = "iPhone" }
@@ -2180,6 +2195,9 @@ final class ClipboardWatcher {
     }
 
     func forgetCurrent() { currentID = nil }
+
+    /// The list item that's on the clipboard right now (nil if something newer hasn't been read yet).
+    var current: UUID? { pb.changeCount == lastCount ? currentID : nil }
 
     /// Swaps what's on the clipboard for a cleaned version of the same link (no new history item).
     func replaceText(_ text: String, for c: ClipItem) {
@@ -3085,6 +3103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        try? FileManager.default.removeItem(at: Self.dragFolder)     // a dragged picture left from last time
         let actions = IslandActions(
             playPause: { [weak self] in self?.mediaCommand("playpause") },
             toggleShuffle: { [weak self] in self?.toggleShuffle() },
@@ -3114,7 +3133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Above the menu bar: macOS draws its menu-bar tint at a high level, so lower levels look brown.
         // Highest level: macOS 27 draws its menu-bar tint above even screen-saver-level windows.
         // The window is transparent and click-through except where the island is drawn.
-        panel.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        panel.level = islandLevel
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = true
         panel.isMovable = false
@@ -3213,8 +3232,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Pointer: lift on hover, collapse when leaving
 
+    private var draggedClip: ClipItem?      // the row being dragged: "Dropped" shows the app it came from
+
+    /// Above everything, menu bar and full-screen apps included.
+    private let islandLevel = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+
     /// Starts dragging a row. The picture under the pointer is the row's text (or picture) only.
     private func startDrag(_ c: ClipItem) {
+        draggedClip = c
+        // macOS draws the drag picture at its dragging level, far below the island's: just under it
+        // for the drag (still above the menu bar and menus), so the picture is in front of the island.
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.draggingWindow)) - 1)
         let picture = ClipRow(item: c, now: model.now, hover: false, dragging: true)
             .foregroundColor(.white)
             .padding(.horizontal, 4)                  // same room on both sides
@@ -3226,13 +3254,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             renderer.scale = NSScreen.main?.backingScaleFactor ?? 2
             return renderer.nsImage
         }
-        guard let image, host.startDrag(ClipSense.dragWriters(c), image: image) else {
-            model.clipDragging = false; return
+        guard let image, host.startDrag(dragWriters(c), image: image) else {
+            panel.level = islandLevel; model.clipDragging = false; draggedClip = nil; return
+        }
+    }
+
+    /// A copied picture has no file, and apps like Claude, Slack or a web upload box only take
+    /// dropped files: so it also goes as a PNG file in Island's private temp folder, deleted again
+    /// two minutes after the drop (and at launch). Apps that take pictures still get the picture.
+    private func dragWriters(_ c: ClipItem) -> [NSPasteboardWriting] {
+        guard c.kind == .image, c.file == nil, let d = c.data else { return ClipSense.dragWriters(c) }
+        let fm = FileManager.default
+        try? fm.removeItem(at: Self.dragFolder)
+        dragFileRound += 1
+        let png = c.dataType == .png ? d : Self.png(d)
+        let url = Self.dragFolder.appendingPathComponent("Image.png")
+        guard let png, (try? fm.createDirectory(at: Self.dragFolder, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])) != nil,
+              (try? png.write(to: url)) != nil
+        else { return ClipSense.dragWriters(c) }
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .fileURL)
+        item.setData(d, forType: c.dataType ?? .png)
+        return [item]
+    }
+
+    static let dragFolder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("Island Drag")
+    private var dragFileRound = 0
+
+    /// The dragged picture's file goes once the receiving app has had time to read it.
+    private func removeDragFile() {
+        let round = dragFileRound
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in
+            guard let self, self.dragFileRound == round else { return }    // a newer drag uses it now
+            try? FileManager.default.removeItem(at: Self.dragFolder)
         }
     }
 
     /// macOS says the drag is over: where it was let go and whether the app took it.
     private func dragEnded(at p: NSPoint, operation: NSDragOperation) {
+        panel.level = islandLevel
+        let dragged = draggedClip; draggedClip = nil      // an image row's data isn't kept past the drag
+        removeDragFile()
         model.clipDragging = false
         model.clipDragEndedAt = Date()      // the click that ended it isn't a click on a row
         if islandRect(model.state).insetBy(dx: -6, dy: -6).contains(p) { return }   // put back: nothing happened
@@ -3240,9 +3303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Only when the app accepted it (dropping on a window's background, or anything an app
         // refuses, says nothing).
         guard !operation.isEmpty, let app = Self.app(at: p) else { return }
-        show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Dropped", subtitle: "",
-                    trailing: app.localizedName.map(shortAppName) ?? "", trailingTint: .gray,
-                    trailingIcon: Self.icon(of: app), opensClipboard: true), for: 1.5)
+        show(Self.moved("Dropped", dragged, to: app), for: 1.5)
     }
 
     /// The app whose window is under a screen point (frontmost first): where a drop lands.
@@ -3418,18 +3479,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// A screenshot saved as a file joins the clipboard list and goes on the clipboard (the file
     /// stays where macOS saved it). Click pastes the picture; ↗ shows the file in Finder.
+    /// The picture as PNG (from JPEG, HEIC, TIFF…).
+    static func png(_ raw: Data) -> Data? {
+        guard let src = CGImageSourceCreateWithData(raw as CFData, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let out = NSMutableData()
+        guard let dst = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dst, img, nil)
+        return CGImageDestinationFinalize(dst) ? out as Data : nil
+    }
+
     private func addScreenshot(_ url: URL) {
         guard let raw = try? Data(contentsOf: url), raw.count <= 25_000_000 else { return }
         // Apps paste PNG most reliably; JPEG/HEIC screenshots are turned into PNG.
         var data = raw
         if url.pathExtension.lowercased() != "png" {
-            guard let src = CGImageSourceCreateWithData(raw as CFData, nil),
-                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
-            let out = NSMutableData()
-            guard let dst = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return }
-            CGImageDestinationAddImage(dst, img, nil)
-            guard CGImageDestinationFinalize(dst) else { return }
-            data = out as Data
+            guard let png = Self.png(raw) else { return }
+            data = png
         }
         guard let thumb = ClipboardWatcher.thumbnail(data) else { return }
         var item = ClipItem(kind: .image, text: "", image: thumb, data: data, dataType: .png, date: Date())
@@ -3603,9 +3669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { Self.pressPaste() }
             // The wings say where it went: the app in front (that's the one that gets the ⌘V).
             let target = NSWorkspace.shared.frontmostApplication
-            if !quiet { show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Pasted as Text" : "Pasted",
-                        subtitle: "", trailing: target?.localizedName.map(shortAppName) ?? Self.copiedPreview(c),
-                        trailingTint: .gray, trailingIcon: target.flatMap(Self.icon(of:)), opensClipboard: true), for: 1.5) }
+            if !quiet { show(Self.moved(plain ? "Pasted as Text" : "Pasted", c, to: target), for: 1.5) }
         } else {
             if !askedForPaste {      // once per launch: macOS shows its own "allow Accessibility" prompt
                 askedForPaste = true
@@ -3638,9 +3702,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !model.expanded, !model.videoFullScreen,
               model.notice == nil || model.notice?.opensClipboard == true else { return }   // never over an alert
         guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
-        show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Pasted", subtitle: "",
-                    trailing: app.localizedName.map(shortAppName) ?? "", trailingTint: .gray,
-                    trailingIcon: Self.icon(of: app), opensClipboard: true), for: 1.5)
+        let item = clipWatcher.current.flatMap { id in model.clips.first { $0.id == id } }
+        show(Self.moved("Pasted", item, to: app), for: 1.5)
+    }
+
+    /// "Pasted" / "Dropped": the app it came from (its icon, left) → the app it went to (right).
+    static func moved(_ verb: String, _ c: ClipItem?, to app: NSRunningApplication?) -> Notice {
+        let name = app?.localizedName.map(shortAppName)
+        // The arrow only when it fits beside the icon (PowerPoint wouldn't): the name matters more.
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .medium)
+        let to = name.map { n in ("→ " + n as NSString).size(withAttributes: [.font: font]).width <= 84 ? "→ " + n : n }
+        return Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: verb, subtitle: "",
+                      trailing: to ?? c.map(copiedPreview) ?? "", trailingTint: .gray,
+                      trailingIcon: app.flatMap(icon(of:)), leadingIcon: c?.sourceIcon, opensClipboard: true)
     }
 
     /// ⌘V to the front app. Its own event source, so a still-held ⌥ (from ⌥-click) isn't added
@@ -4498,6 +4572,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "tap:previous": mediaCommand("previous track")
         case "tap:clipboard": model.showingClipboard.toggle()
         case "key:clipboard": toggleClipboardFromKey()
+        case _ where what.hasPrefix("drop:"):     // item 0 dropped and accepted at screen point x,y (top-left based)
+            let xy = what.dropFirst(5).split(separator: ",").compactMap { Double($0) }
+            if xy.count == 2, !model.clips.isEmpty, let h = NSScreen.screens.first?.frame.height {
+                draggedClip = model.clips[0]
+                dragEnded(at: NSPoint(x: xy[0], y: h - xy[1]), operation: .copy)
+            }
         case _ where what.hasPrefix("copiedfrom:"):    // preview the Copied notice with an app's icon
             let path = String(what.dropFirst(11))
             show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Copied", subtitle: "",
