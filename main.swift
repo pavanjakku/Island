@@ -2824,6 +2824,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let inside = islandRect(state).insetBy(dx: -6, dy: -6).contains(p)
         if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
 
+        // While open, a click anywhere else closes it at once (only watched while it's open;
+        // the click still goes to whatever you clicked).
+        if state == .expanded, outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+                self?.clickedOutside()
+            }
+        } else if state != .expanded, let m = outsideClickMonitor {
+            NSEvent.removeMonitor(m); outsideClickMonitor = nil
+        }
+
         switch state {
         case .expanded:
             if inside { leftSince = nil }
@@ -2855,6 +2865,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hoverSince = nil
             if model.lifted { model.lifted = false }
         }
+    }
+
+    private var outsideClickMonitor: Any?
+
+    private func clickedOutside() {
+        guard model.state == .expanded, !outputMenuOpen, !SongProgressView.dragging, Date() > holdOpenUntil,
+              !islandRect(.expanded).insetBy(dx: -6, dy: -6).contains(NSEvent.mouseLocation) else { return }
+        model.expanded = false; leftSince = nil
     }
 
     private func expand() {
