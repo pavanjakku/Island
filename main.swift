@@ -16,6 +16,17 @@ import AudioToolbox
 import Accelerate
 import Carbon
 
+/// Island text white. Pure white text on the island's true black blooms on the mini-LED screen.
+let islandWhiteLevel: CGFloat = 246.0 / 255   // a little brighter than menu bar text (237), softer than pure white
+/// Wing text uses the menu bar's own font (13 pt regular) so it reads like the menu bar beside it.
+let wingFont = Font.system(size: NSFont.menuBarFont(ofSize: 0).pointSize)   // same face; this form can shrink to fit
+let wingNSFont = NSFont.menuBarFont(ofSize: 0)
+/// Coloured numbers on the right: thin coloured strokes look soft on black, so they get medium weight
+/// and a colour lifted 20% toward white.
+let wingValueFont = Font.system(size: NSFont.menuBarFont(ofSize: 0).pointSize).weight(.medium).monospacedDigit()
+func crisp(_ c: Color) -> Color { Color(nsColor: (NSColor(c).usingColorSpace(.sRGB) ?? .white).blended(withFraction: 0.2, of: .white) ?? NSColor(c)) }
+let islandWhite = Color(white: islandWhiteLevel)
+
 // MARK: - Model
 
 struct NowPlaying: Equatable {
@@ -43,7 +54,7 @@ struct Notice: Equatable {
     var title: String
     var subtitle: String
     var trailing: String = ""
-    var trailingTint: Color = .white
+    var trailingTint: Color = islandWhite
     var trailingIcon: NSImage? = nil     // app icon shown just before the trailing text
     var undoable = false                 // clicking it undoes what it reports (resumes the music)
 }
@@ -261,7 +272,7 @@ struct IslandView: View {
         .animation(springy, value: m.showsSongPeek)
         .animation(springy, value: m.results.count)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .foregroundColor(.white)
+        .foregroundColor(islandWhite)   // soft white: pure white glows on the mini-LED black
         .preferredColorScheme(.dark)
     }
 
@@ -288,14 +299,14 @@ struct IslandView: View {
         HStack(spacing: 0) {
             HStack(spacing: 4) {
                 artworkView(size: 20, corner: 5)
-                Marquee(text: p.title, font: .systemFont(ofSize: 12, weight: .semibold), color: .white,
+                Marquee(text: p.title, font: wingNSFont, color: NSColor(white: islandWhiteLevel, alpha: 1),
                         width: m.hoverWing - 10 - 20 - 4)
             }
             .frame(width: m.hoverWing - 10, alignment: .leading)
             .padding(.leading, 10)
             Spacer(minLength: m.notchWidth)
             HStack(spacing: 7) {
-                Marquee(text: p.artist, font: .systemFont(ofSize: 12), color: .gray,
+                Marquee(text: p.artist, font: wingNSFont, color: .gray,
                         width: m.hoverWing - 10 - 20 - 7, alignRight: true, alwaysScroll: true, speed: 20)
                 MusicBars(color: m.artColor)
             }
@@ -344,7 +355,7 @@ struct IslandView: View {
     var downloadTint: Color { m.download?.appTint.map { Color(nsColor: $0) } ?? .blue }
 
     func compactValue(_ text: String, tint: Color) -> some View {
-        Text(text).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(tint)
+        Text(text).font(wingValueFont).foregroundColor(crisp(tint))
             .lineLimit(1).minimumScaleFactor(0.7)
     }
 
@@ -427,8 +438,8 @@ struct IslandView: View {
         HStack(spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: n.symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(n.tint)
-                Text(n.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                Text(n.title).font(wingFont).lineLimit(1)
+                    .minimumScaleFactor(0.7)
             }
             .frame(width: m.noticeWing - 12, alignment: .leading)
             .padding(.leading, 12)
@@ -439,8 +450,8 @@ struct IslandView: View {
             // left). App icons carry ~10% transparent margin, so 16 pt reads as the 13 pt symbol's size;
             // the negative padding takes that margin back so the edge gaps match.
             HStack(spacing: 4) {
-                Text(n.trailing).font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundColor(n.trailingTint).lineLimit(1).minimumScaleFactor(0.8)
+                Text(n.trailing).font(wingValueFont)
+                    .foregroundColor(crisp(n.trailingTint)).lineLimit(1).minimumScaleFactor(0.8)
                 if let icon = n.trailingIcon {
                     Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
                         .padding(.trailing, -1)
@@ -1685,7 +1696,7 @@ struct SearchField: NSViewRepresentable {
         f.drawsBackground = false
         f.focusRingType = .none
         f.font = .systemFont(ofSize: 18)
-        f.textColor = .white
+        f.textColor = NSColor(white: islandWhiteLevel, alpha: 1)
         f.placeholderAttributedString = NSAttributedString(
             string: "Search apps, files, maths…",
             attributes: [.foregroundColor: NSColor.gray, .font: NSFont.systemFont(ofSize: 18)])
@@ -3254,11 +3265,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.pendingDownload = nil
                     }
                     self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Downloaded", subtitle: "",
-                                     trailing: name, trailingTint: .white), for: 3)
+                                     trailing: name, trailingTint: islandWhite), for: 3)
                 }
             } else {
                 self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Downloaded", subtitle: "",
-                                 trailing: name, trailingTint: .white), for: 3)
+                                 trailing: name, trailingTint: islandWhite), for: 3)
             }
         }
         downloads.start()
@@ -3315,7 +3326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.customExpiry?.invalidate(); self.customExpiry = nil
                 self.model.custom = nil
                 self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Done", subtitle: "",
-                                 trailing: title, trailingTint: .white), for: 3)
+                                 trailing: title, trailingTint: islandWhite), for: 3)
             default:
                 let pct = (d["progress"] as? NSNumber)?.doubleValue
                 self.setCustom(CustomActivity(title: title, symbol: symbol,
@@ -3335,7 +3346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func lowPowerChanged() {
         let on = ProcessInfo.processInfo.isLowPowerModeEnabled
-        show(Notice(symbol: on ? "battery.25percent" : "battery.100percent", tint: on ? .yellow : .white,
+        show(Notice(symbol: on ? "battery.25percent" : "battery.100percent", tint: on ? .yellow : islandWhite,
                     title: "Low Power", subtitle: "", trailing: on ? "On" : "Off",
                     trailingTint: on ? .yellow : .gray), for: 3)
     }
@@ -3361,7 +3372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                         trailing: "\(b.percent)%", trailingTint: .green), for: 3)
         } else if !b.onAC && old.onAC {
-            show(Notice(symbol: batterySymbol(b), tint: .white, title: "On Battery", subtitle: "",
+            show(Notice(symbol: batterySymbol(b), tint: islandWhite, title: "On Battery", subtitle: "",
                         trailing: "\(b.percent)%"), for: 3)
         } else if !b.onAC, [20, 10, 5].contains(where: { old.percent > $0 && b.percent <= $0 }) {
             show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
@@ -3411,7 +3422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let battery = bluetoothBattery(named: dev.name)
             DispatchQueue.main.async {
                 guard self.lastOutput == dev.name else { return }
-                var n = Notice(symbol: headphoneSymbol(dev.name), tint: .white, title: "Connected", subtitle: dev.name)
+                var n = Notice(symbol: headphoneSymbol(dev.name), tint: islandWhite, title: "Connected", subtitle: dev.name)
                 if let battery {
                     n.trailing = "\(battery.lowest)%"
                     n.trailingTint = battery.lowest <= 20 ? .red : .green
@@ -3437,7 +3448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func pauseForDisconnect(previous: String) {
         guard pauseOnDisconnect, let np = model.nowPlaying, np.isPlaying else { return }
         media.command("pause", app: np.app)
-        show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: previous,
+        show(Notice(symbol: "pause.circle.fill", tint: islandWhite, title: "Paused", subtitle: previous,
                     trailing: "Disconnected", trailingTint: .gray), for: 3)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
     }
@@ -3486,7 +3497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else if now.timeIntervalSince(q) >= 10, let np = model.nowPlaying {
                 resumeQuietSince = nil
                 let icon = playerIcon(np.app)
-                show(Notice(symbol: "play.circle.fill", tint: .white, title: "Resume", subtitle: "",
+                show(Notice(symbol: "play.circle.fill", tint: islandWhite, title: "Resume", subtitle: "",
                             trailing: np.app, trailingTint: Color(nsColor: appColor(for: icon)),
                             trailingIcon: icon, undoable: true), for: 6)        // click: play
             }
@@ -3570,7 +3581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             media.command("pause", app: np.app)
             np.isPlaying = false
             model.nowPlaying = np               // paused now, not 0.4 s later: no second pause / notice
-            show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "",
+            show(Notice(symbol: "pause.circle.fill", tint: islandWhite, title: "Paused", subtitle: "",
                         trailing: OtherAudio.name(of: src), trailingTint: Color(nsColor: OtherAudio.color(of: src)),
                         trailingIcon: OtherAudio.icon(of: src), undoable: true), for: 4)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
@@ -3770,7 +3781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "search": openSearch()
         case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                                      trailing: "\(b.percent)%", trailingTint: .green), for: 3)
-        case "unplug": show(Notice(symbol: "battery.75percent", tint: .white, title: "On Battery", subtitle: "",
+        case "unplug": show(Notice(symbol: "battery.75percent", tint: islandWhite, title: "On Battery", subtitle: "",
                                    trailing: "\(b.percent)%"), for: 3)
         case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
                                 subtitle: "", trailing: "20%", trailingTint: .red), for: 6)
@@ -3784,7 +3795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "nodownload": model.download = nil
         case "full": show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Charged",
                                  subtitle: "", trailing: "100%", trailingTint: .green), for: 3)
-        case "headphones": show(Notice(symbol: "airpodspro", tint: .white, title: "Connected",
+        case "headphones": show(Notice(symbol: "airpodspro", tint: islandWhite, title: "Connected",
                                        subtitle: "Pavan's AirPods Pro", trailing: "80%", trailingTint: .green), for: 4)
         case "close": closeSearch(restoreFocus: false)
         case "stall":   // simulate a stuck listener: point it at a running but silent process
@@ -3802,7 +3813,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let path = String(what.dropFirst(9))
             let name = shortAppName(FileManager.default.displayName(atPath: path).replacingOccurrences(of: ".app", with: ""))
             let icon = appIcon(atPath: path)
-            show(Notice(symbol: "pause.circle.fill", tint: .white, title: "Paused", subtitle: "", trailing: name,
+            show(Notice(symbol: "pause.circle.fill", tint: islandWhite, title: "Paused", subtitle: "", trailing: name,
                         trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon), for: 4)
         case _ where what.hasPrefix("downloadfrom:"):
             // Preview: ./test.sh "downloadfrom:/Applications/Brave Browser.app"
@@ -3820,7 +3831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "resumehint":       // preview the hint
             if let np = model.nowPlaying {
                 let icon = playerIcon(np.app)
-                show(Notice(symbol: "play.circle.fill", tint: .white, title: "Resume", subtitle: "",
+                show(Notice(symbol: "play.circle.fill", tint: islandWhite, title: "Resume", subtitle: "",
                             trailing: np.app, trailingTint: Color(nsColor: appColor(for: icon)),
                             trailingIcon: icon, undoable: true), for: 6)
             }

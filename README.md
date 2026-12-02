@@ -104,6 +104,7 @@ All passed on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars on and of
 
 - **Closed island:** artwork + music bars in the song's colour (idle bounce when Live Music Bars is off); hover peek after 1 s with scrolling title and artist; corners follow the notch's 10 pt curve
 - **Closing:** a click anywhere outside the open island closes it at once; just moving the pointer away closes it after 0.5 s (so a slip doesn't)
+- **Closed-island text:** the menu bar's own font (13 pt), white at 246 (a touch brighter than menu bar text, softer than pure white so it doesn't glow on the black); numbers on the right in medium weight with their colour lifted toward white; long titles shrink slightly to fit
 - **Open island (312 pt):** 🔍 search · Siri · activity rows · player: artwork, title, bars, `elapsed · 4 pt bar · total` (click or drag to seek; the elapsed time follows the pointer while dragging), music-app button · ⏮⏸⏭ (30% song colour, soft glow) · output device; every row on the same edges
 - **Alerts** (also a row in the open island) slide in from the edges: charging, low battery, Low Power Mode, non-Apple headphones (AirPods/Beats left to macOS's own popup)
 - **Pause for other sound:** videos/calls pause the music (switching back in either order), notification sounds ignored, recording dot gone ~15 s after a pause; **Paused** notice shows the app's icon and its name in its colour (checked on 49 apps; long names shortened); click it to undo
