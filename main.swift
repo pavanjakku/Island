@@ -269,7 +269,9 @@ struct IslandView: View {
         switch state {
         case .idle: Color.clear
         case .compact: compact
-        case .notice: if let n = m.notice { noticeView(n) }
+        // Own identity per notice: a new one replaces the old instead of SwiftUI morphing the text
+        // (that morph rendered off-screen and took ~60 MB of graphics memory for a moment).
+        case .notice: if let n = m.notice { noticeView(n).id(n.id) }
         case .expanded: expanded
         case .search: search
         }
@@ -368,7 +370,7 @@ struct IslandView: View {
     @ViewBuilder var activityRows: some View {
         // An alert (charging, low battery…) that arrives while the island is open: a row of its own,
         // since the open island covers the spot beside the notch where it would otherwise show.
-        if let n = m.notice { noticeRow(n) }
+        if let n = m.notice { noticeRow(n).id(n.id) }     // own identity: no text morph (memory)
         if let c = m.custom {
             activityRow(symbol: c.symbol, tint: .cyan, title: c.title, fraction: c.fraction,
                         value: customValue(c), fractionKnown: c.fraction != nil)
@@ -576,7 +578,7 @@ struct IslandView: View {
             ZStack {
                 Color.clear                     // keeps the band's height when nothing is showing
                 if let n = m.notice {
-                    noticeView(n).frame(width: m.notchWidth + m.noticeWing * 2)
+                    noticeView(n).id(n.id).frame(width: m.notchWidth + m.noticeWing * 2)
                 } else if m.primary != nil {
                     compactActivity.frame(width: m.notchWidth + m.activeWing * 2)
                 }
