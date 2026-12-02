@@ -15,6 +15,7 @@ import CoreAudio
 import AudioToolbox
 import Accelerate
 import Carbon
+import UniformTypeIdentifiers
 
 /// Island text white. Pure white text on the island's true black blooms on the mini-LED screen.
 let islandWhiteLevel: CGFloat = 246.0 / 255   // a little brighter than menu bar text (237), softer than pure white
@@ -65,7 +66,7 @@ struct ClipItem: Identifiable, Equatable {
     enum Kind { case text, link, image, files }
     let id = UUID()
     let kind: Kind
-    let text: String          // the text / link / file names (for files: paths joined by newlines)
+    var text: String          // the text / link / file names (for files: paths joined by newlines)
     let image: NSImage?       // images: a small preview only (decoding the full picture to draw 22 pt costs a lot)
     var data: Data? = nil     // images: the original bytes, copied back as they were
     var dataType: NSPasteboard.PasteboardType? = nil
@@ -74,8 +75,12 @@ struct ClipItem: Identifiable, Equatable {
     var pinned = false        // kept at the top; never pushed out or forgotten
     var source: String? = nil // the app it was copied from
     var sourceIcon: NSImage? = nil
-    /// Something that can be opened: a web link, or files (shown in Finder).
-    var canOpen: Bool { kind == .link || kind == .files }
+    var file: URL? = nil      // a screenshot saved as a file: where it is (↗ shows it in Finder)
+    var expires: Date? = nil  // screenshots (5 min) and codes/cards/IBANs (1 min): gone from the list and clipboard
+    var color: NSColor? = nil // a colour code (#FF6A00, rgb(…), hsl(…)): shown as a swatch
+    var mask: String? = nil   // cards and IBANs: shown hidden ("Card •••• 4242"), pasted in full
+    /// Something that can be opened: a web link, files or a saved screenshot (shown in Finder).
+    var canOpen: Bool { kind == .link || kind == .files || file != nil }
     // id + what can change on an item (pin, time); comparing image data every redraw would cost a lot.
     static func == (a: ClipItem, b: ClipItem) -> Bool { a.id == b.id && a.pinned == b.pinned && a.date == b.date }
 }
@@ -158,6 +163,12 @@ final class IslandModel: ObservableObject {
     var clipPointerY: CGFloat? { didSet { relightClip() } }
     var clipScrollY: CGFloat = 0 { didSet { if clipScrollY != oldValue { relightClip() } } }
     let clipRowHeight: CGFloat = 34
+    /// A row is being dragged right now.
+    var clipDragging = false
+    /// When the last row drag ended: the mouse-up that ended it isn't a click, so dropping a row
+    /// back on the island never copies or pastes it.
+    var clipDragEndedAt = Date.distantPast
+
     /// The list's frame in the island's own view (top-left origin), for finding the row under the pointer.
     var clipListFrame: CGRect = .zero
 
@@ -276,6 +287,7 @@ struct IslandActions {
     var openClipboard: () -> Void
     var pinClip: (ClipItem) -> Void
     var openClip: (ClipItem) -> Void
+    var dragClip: (ClipItem) -> Void = { _ in }
     var undoPause: () -> Void
     var openPlayer: () -> Void
     var seek: (Double) -> Void
@@ -404,11 +416,6 @@ struct IslandView: View {
     func compactValue(_ text: String, tint: Color) -> some View {
         Text(text).font(wingValueFont).foregroundColor(tint)
             .lineLimit(1).minimumScaleFactor(0.7)
-    }
-
-    func downloadValue(_ d: DownloadInfo) -> String {
-        if let f = d.fraction { return "\(Int((f * 100).rounded()))%" }
-        return sizeText(d.bytes)
     }
 
     /// Open island: how much has downloaded, and of how much when known ("23.4 MB / 100 MB").
@@ -655,7 +662,16 @@ struct IslandView: View {
                                     onPin: { actions.pinClip(c) },
                                     onOpen: { actions.openClip(c) })
                                 .contentShape(Rectangle())
-                                .onTapGesture { actions.copyClip(c) }
+                                .onTapGesture {
+                                    // the end of a drag, not a click
+                                    if m.clipDragging || Date().timeIntervalSince(m.clipDragEndedAt) < 0.4 { return }
+                                    actions.copyClip(c)
+                                }
+                                // Drag it into Mail, Finder, Messages… Started with macOS's own drag system,
+                                // which tells Island afterwards whether the app accepted it.
+                                .simultaneousGesture(DragGesture(minimumDistance: 4).onChanged { _ in
+                                    if !m.clipDragging { m.clipDragging = true; actions.dragClip(c) }
+                                })
                         }
                     }
                 }
@@ -687,12 +703,19 @@ struct ClipRow: View {
     var onDelete: () -> Void = {}
     var onPin: () -> Void = {}
     var onOpen: () -> Void = {}
+    /// The picture under the pointer while dragging: just the icon and text (no time, no buttons).
+    var dragging = false
 
     var body: some View {
         HStack(spacing: 10) {
+            // Dragging: only what's being dragged — no text/link symbol, no app badge. A picture,
+            // file or colour still shows itself, since that is the thing being dragged.
+            if !dragging || item.color != nil || item.image != nil {
             ZStack(alignment: .bottomTrailing) {
             Group {
-                if item.kind == .files, let icon = item.image {
+                if let c = item.color {
+                    Image(nsImage: ClipSense.swatch(c)).resizable().frame(width: 22, height: 22)
+                } else if item.kind == .files, let icon = item.image {
                     Image(nsImage: icon).resizable().frame(width: 22, height: 22)
                 } else if let img = item.image {
                     Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
@@ -704,7 +727,7 @@ struct ClipRow: View {
                 }
             }
                 // The app it was copied from, as a small badge on the corner.
-                if let icon = item.sourceIcon {
+                if !dragging, let icon = item.sourceIcon {
                     Image(nsImage: icon).resizable().interpolation(.high)
                         .frame(width: 12, height: 12)
                         .iconEdge()
@@ -712,8 +735,21 @@ struct ClipRow: View {
                         .help(item.source ?? "")
                 }
             }
+            }
             Text(label).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
-            Spacer(minLength: 6)
+            if !dragging {
+                Spacer(minLength: 6)      // the text takes all the room the time / buttons don't need
+                trailing
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 30)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(hover ? 0.12 : 0)))
+        .frame(height: 34)
+    }
+
+    private var trailing: some View {
+        HStack(spacing: 0) {
             // Under the pointer the time turns into buttons: pin, open (links and files), remove.
             ZStack(alignment: .trailing) {
                 HStack(spacing: 3) {
@@ -729,7 +765,7 @@ struct ClipRow: View {
                         if item.canOpen {
                             IconButton(symbol: "arrow.up.forward.square", size: 12, action: onOpen)
                                 .foregroundColor(.gray)
-                                .help(item.kind == .link ? "Open link" : "Show in Finder")
+                                .help(item.kind == .link ? "Open link" : "Show in Finder")   // files and saved screenshots
                         }
                         IconButton(symbol: "xmark.circle.fill", size: 13, action: onDelete)
                             .foregroundColor(.gray)
@@ -740,19 +776,16 @@ struct ClipRow: View {
             }
             .frame(minWidth: 30, alignment: .trailing)
         }
-        .padding(.horizontal, 6)
-        .frame(height: 30)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(hover ? 0.12 : 0)))
-        .frame(height: 34)
     }
 
     private var label: String {
         switch item.kind {
-        case .image: return "Image"
+        case .image: return item.file != nil ? "Screenshot" : "Image"
         case .files:
             let names = item.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)).lastPathComponent }
             return names.count > 1 ? "\(names[0]) + \(names.count - 1) more" : (names.first ?? "File")
         default:
+            if let mask = item.mask { return mask }        // a card or IBAN: never shown in full
             // First line that has something on it, spaces squeezed.
             let line = item.text.split(whereSeparator: \.isNewline).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             return String((line ?? "").prefix(200)).trimmingCharacters(in: .whitespaces)
@@ -1189,7 +1222,6 @@ struct MusicBars: NSViewRepresentable {
     private static let barWidth: CGFloat = 1.5
     private static let gap: CGFloat = 1.5
     private static let height: CGFloat = 12
-    static let appleGrey = NSColor(white: 0.86, alpha: 1)
     private static var width: CGFloat { CGFloat(count) * barWidth + CGFloat(count - 1) * gap }
 
     // Idle motion (Live Music Bars off): a recording of the real live bars from a song (about
@@ -1816,9 +1848,256 @@ func appColor(for icon: NSImage?) -> NSColor {
     return NSColor(hue: h, saturation: min(0.85, max(0.5, sat)), brightness: max(0.9, v), alpha: 1)
 }
 
+// MARK: - What a copy is (colours, links, secrets)
+
+enum ClipSense {
+    // Colour codes ---------------------------------------------------------------------------
+
+    /// "#FF6A00", "#f60", "#FF6A0080", "rgb(255, 106, 0)", "rgba(…)", "hsl(25, 100%, 50%)", "hsla(…)".
+    static func color(_ raw: String) -> NSColor? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count <= 40 else { return nil }
+        if let m = match(#"^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"#, t) {
+            var hex = m[1]
+            if hex.count <= 4 { hex = hex.map { "\($0)\($0)" }.joined() }
+            guard let v = UInt64(hex, radix: 16) else { return nil }
+            let n = hex.count == 8
+            let r = CGFloat((v >> (n ? 24 : 16)) & 0xff) / 255, g = CGFloat((v >> (n ? 16 : 8)) & 0xff) / 255
+            let b = CGFloat((v >> (n ? 8 : 0)) & 0xff) / 255, a = n ? CGFloat(v & 0xff) / 255 : 1
+            return NSColor(srgbRed: r, green: g, blue: b, alpha: a)
+        }
+        let sep = #"\s*[,\s]\s*"#, alpha = #"(?:\s*[,/]\s*([\d.]+%?))?"#
+        if let m = match(#"^rgba?\(\s*(\d{1,3})"# + sep + #"(\d{1,3})"# + sep + #"(\d{1,3})"# + alpha + #"\s*\)$"#, t.lowercased()),
+           let r = Double(m[1]), let g = Double(m[2]), let b = Double(m[3]), r <= 255, g <= 255, b <= 255 {
+            return NSColor(srgbRed: r / 255, green: g / 255, blue: b / 255, alpha: alphaValue(m[4]))
+        }
+        if let m = match(#"^hsla?\(\s*([\d.]+)(?:deg)?"# + sep + #"([\d.]+)%"# + sep + #"([\d.]+)%"# + alpha + #"\s*\)$"#, t.lowercased()),
+           let h = Double(m[1]), let sat = Double(m[2]), let l = Double(m[3]), sat <= 100, l <= 100 {
+            let (r, g, b) = hslToRGB(h.truncatingRemainder(dividingBy: 360) / 360, sat / 100, l / 100)
+            return NSColor(srgbRed: r, green: g, blue: b, alpha: alphaValue(m[4]))
+        }
+        return nil
+    }
+
+    private static func alphaValue(_ s: String) -> CGFloat {
+        guard !s.isEmpty else { return 1 }
+        if s.hasSuffix("%") { return CGFloat(min(100, Double(s.dropLast()) ?? 100) / 100) }
+        return CGFloat(min(1, Double(s) ?? 1))
+    }
+
+    private static func hslToRGB(_ h: Double, _ s: Double, _ l: Double) -> (CGFloat, CGFloat, CGFloat) {
+        guard s > 0 else { return (l, l, l) }
+        let q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q
+        func f(_ t0: Double) -> Double {
+            var t = t0; if t < 0 { t += 1 }; if t > 1 { t -= 1 }
+            if t < 1.0 / 6 { return p + (q - p) * 6 * t }
+            if t < 0.5 { return q }
+            if t < 2.0 / 3 { return p + (q - p) * (2.0 / 3 - t) * 6 }
+            return p
+        }
+        return (f(h + 1.0 / 3), f(h), f(h - 1.0 / 3))
+    }
+
+    /// A small rounded square of the colour, with a faint rim so black or very dark colours still show.
+    static func swatch(_ c: NSColor) -> NSImage {
+        NSImage(size: NSSize(width: 22, height: 22), flipped: false) { r in
+            let path = NSBezierPath(roundedRect: r.insetBy(dx: 1.5, dy: 1.5), xRadius: 5, yRadius: 5)
+            c.setFill(); path.fill()
+            NSColor.white.withAlphaComponent(0.35).setStroke(); path.lineWidth = 1; path.stroke()
+            return true
+        }
+    }
+
+    // Links ----------------------------------------------------------------------------------
+
+    /// The link without tracking junk (utm_…, fbclid, YouTube/Spotify "si", X "s"/"t"…),
+    /// or nil if there was nothing to take out. Everything else in the link stays exactly as it was.
+    static func cleanLink(_ raw: String) -> String? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var c = URLComponents(string: t), let items = c.percentEncodedQueryItems, !items.isEmpty,
+              let host = c.host?.lowercased() else { return nil }
+        func on(_ sites: [String]) -> Bool { sites.contains { host == $0 || host.hasSuffix("." + $0) } }
+        let always: Set<String> = ["fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid",
+                                   "ttclid", "igshid", "igsh", "mc_cid", "mc_eid", "_hsenc", "_hsmi", "mkt_tok",
+                                   "li_fat_id", "ref_src", "ref_url", "srsltid", "_gl", "oly_anon_id", "oly_enc_id",
+                                   "vero_id", "wickedid", "rb_clickid", "s_cid", "trk", "trkcampaign"]
+        func tracking(_ name: String) -> Bool {
+            let n = name.lowercased()
+            if n.hasPrefix("utm_") || always.contains(n) { return true }
+            if n == "si", on(["youtube.com", "youtu.be", "spotify.com", "spotify.link"]) { return true }
+            if n == "feature", on(["youtube.com", "youtu.be"]) { return true }      // "?feature=shared"
+            if n == "s" || n == "t", on(["x.com", "twitter.com"]) { return true }
+            if n == "context", on(["spotify.com"]) { return true }
+            return false
+        }
+        let kept = items.filter { !tracking($0.name) }
+        guard kept.count < items.count else { return nil }
+        c.percentEncodedQueryItems = kept.isEmpty ? nil : kept
+        return c.string
+    }
+
+    // Secrets --------------------------------------------------------------------------------
+
+    enum Secret { case code, card, iban }
+
+    /// One-time codes ("482913", "482 913"), card numbers (Luhn-checked) and IBANs (checksum-checked).
+    static func secret(_ raw: String) -> (Secret, String?)? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count <= 42 else { return nil }
+        if match(#"^\d{6,8}$|^\d{3}[ -]\d{3}$"#, t) != nil { return (.code, nil) }
+        let digits = t.filter(\.isNumber)
+        if t.allSatisfy({ $0.isNumber || $0 == " " || $0 == "-" }), (13...19).contains(digits.count), luhn(digits) {
+            return (.card, "Card •••• " + digits.suffix(4))
+        }
+        let compact = t.replacingOccurrences(of: " ", with: "").uppercased()
+        if match(#"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$"#, compact) != nil, ibanValid(compact) {
+            return (.iban, "IBAN " + compact.prefix(2) + " •••• " + compact.suffix(4))
+        }
+        return nil
+    }
+
+    private static func luhn(_ d: String) -> Bool {
+        var sum = 0
+        for (i, ch) in d.reversed().enumerated() {
+            guard var v = ch.wholeNumberValue else { return false }
+            if i % 2 == 1 { v *= 2; if v > 9 { v -= 9 } }
+            sum += v
+        }
+        return sum % 10 == 0
+    }
+
+    private static func ibanValid(_ s: String) -> Bool {
+        let moved = s.dropFirst(4) + s.prefix(4)
+        var rem = 0
+        for ch in moved {
+            guard let v = ch.isNumber ? ch.wholeNumberValue : (ch.isLetter ? Int(ch.asciiValue ?? 0) - 55 : nil) else { return false }
+            for d in String(v) { rem = (rem * 10 + Int(String(d))!) % 97 }
+        }
+        return rem == 1
+    }
+
+    // ----------------------------------------------------------------------------------------
+
+    private static func match(_ pattern: String, _ s: String) -> [String]? {
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) else { return nil }
+        return (0..<m.numberOfRanges).map { i in Range(m.range(at: i), in: s).map { String(s[$0]) } ?? "" }
+    }
+
+    /// What a row carries when it's dragged out: the text, the link, the files, or the picture
+    /// (a saved screenshot drags as its file).
+    static func dragWriters(_ c: ClipItem) -> [NSPasteboardWriting] {
+        switch c.kind {
+        case .text:
+            return [c.text as NSString]
+        case .link:
+            let link = c.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let item = NSPasteboardItem()
+            item.setString(link, forType: .string)
+            item.setString(link, forType: .URL)
+            return [item]
+        case .files:
+            return c.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)) as NSURL }
+        case .image:
+            if let f = c.file { return [f as NSURL] }
+            guard let d = c.data else { return [] }
+            let item = NSPasteboardItem()
+            item.setData(d, forType: c.dataType ?? .png)
+            return [item]
+        }
+    }
+
+    /// The badge for copies from your iPhone: a white phone outline on a dark rounded square,
+    /// shaped like the app icons the other badges show.
+    static let iPhoneBadge: NSImage = NSImage(size: NSSize(width: 48, height: 48), flipped: false) { r in
+        let bg = NSBezierPath(roundedRect: r.insetBy(dx: 2, dy: 2), xRadius: 11, yRadius: 11)
+        NSColor(white: 0.24, alpha: 1).setFill(); bg.fill()
+        let phone = NSBezierPath(roundedRect: NSRect(x: 16, y: 9, width: 16, height: 30), xRadius: 4, yRadius: 4)
+        NSColor.white.setStroke(); phone.lineWidth = 2.6; phone.stroke()
+        NSColor.white.setFill()
+        NSBezierPath(roundedRect: NSRect(x: 21.5, y: 33, width: 5, height: 2), xRadius: 1, yRadius: 1).fill()  // its island
+        return true
+    }
+}
+
+// MARK: - Screenshots saved as files
+
+/// macOS saves screenshots as files (Desktop by default), so they never reach the clipboard.
+/// This watches the screenshot folder and hands each new one over for the clipboard list.
+/// macOS tags its screenshot files (kMDItemIsScreenCapture), so only real screenshots count.
+final class ScreenshotWatcher {
+    var onShot: ((URL) -> Void)?
+    private var folder: URL?
+    private var source: DispatchSourceFileSystemObject?
+    private var seen = Set<String>()
+
+    /// Where screenshots go now (Screenshot app → Options → Save to; Desktop if never changed).
+    static func currentFolder() -> URL {
+        let path = UserDefaults(suiteName: "com.apple.screencapture")?.string(forKey: "location")
+        let dir = (path.map { ($0 as NSString).expandingTildeInPath }).map { URL(fileURLWithPath: $0, isDirectory: true) }
+        var isDir: ObjCBool = false
+        if let dir, FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue { return dir }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+    }
+
+    /// Starts watching (or moves to a new folder if the setting changed). Cheap to call again.
+    func refresh() {
+        let dir = Self.currentFolder()
+        guard dir != folder else { return }
+        source?.cancel(); source = nil
+        folder = dir
+        seen = Set(files(in: dir).map(\.path))        // what's there already isn't new
+        let fd = open(dir.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
+        src.setEventHandler { [weak self] in self?.scheduleScans() }
+        src.setCancelHandler { close(fd) }
+        src.resume()
+        source = src
+    }
+
+    private func files(in dir: URL) -> [URL] {
+        (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil,
+                                                      options: [.skipsHiddenFiles])) ?? []
+    }
+
+    private var scanRun = 0
+
+    /// macOS writes a screenshot's file first and tags it as a screenshot a moment later (sometimes
+    /// seconds later). So a new picture that isn't tagged yet is looked at again for ~8 s.
+    private func scheduleScans() {
+        scanRun += 1
+        let run = scanRun
+        for delay in [0.3, 0.8, 1.5, 2.5, 4.0, 6.0, 8.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.scanRun == run || delay <= 0.3 else { return }
+                self.scan()
+            }
+        }
+    }
+
+    private func scan() {
+        guard let dir = folder else { return }
+        let now = files(in: dir)
+        for url in now where !seen.contains(url.path) {
+            guard ["png", "jpg", "jpeg", "heic", "tiff", "tif"].contains(url.pathExtension.lowercased()),
+                  Self.isScreenshot(url) else { continue }
+            seen.insert(url.path)
+            onShot?(url)
+        }
+        // Forget removed files; untagged new ones stay out of `seen`, so a late tag is still noticed.
+        let paths = Set(now.map(\.path))
+        seen = seen.filter { paths.contains($0) }
+    }
+
+    static func isScreenshot(_ url: URL) -> Bool {
+        getxattr(url.path, "com.apple.metadata:kMDItemIsScreenCapture", nil, 0, 0, 0) > 0
+    }
+}
+
 // MARK: - Clipboard history (in memory only)
 
-/// Notices new copies by checking the clipboard's change counter once a second (no permissions,
+/// Notices new copies by checking the clipboard's change counter twice a second (no permissions,
 /// nearly free). Skips what password managers and apps mark as secret or temporary.
 final class ClipboardWatcher {
     private let pb = NSPasteboard.general
@@ -1826,8 +2105,12 @@ final class ClipboardWatcher {
     /// Marked by password managers (1Password, Bitwarden, Keychain…) and apps for short-lived data.
     private let skip: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
                                      "org.nspasteboard.AutoGeneratedType", "com.agilebits.onepassword",
-                                     "de.petermaurer.TransientPasteboardType", "Pasteboard generator type",
-                                     "com.apple.is-remote-clipboard"]
+                                     "de.petermaurer.TransientPasteboardType", "Pasteboard generator type"]
+    /// Marks a copy that came from your iPhone or iPad (Universal Clipboard).
+    static let remoteType = "com.apple.is-remote-clipboard"
+    /// iPhone copies arrive here (read in the background: the data comes over the air, which can take a moment).
+    var onRemote: ((ClipItem) -> Void)?
+    private let remoteQueue = DispatchQueue(label: "island.clipboard.remote", qos: .userInitiated)
     private let maxImageBytes = 10_000_000
     /// The history item that's on the clipboard right now (nil once something else is copied).
     private var currentID: UUID?
@@ -1838,16 +2121,30 @@ final class ClipboardWatcher {
         guard count != lastCount else { return nil }
         lastCount = count
         currentID = nil
+        if (pb.types ?? []).contains(NSPasteboard.PasteboardType(Self.remoteType)) {
+            remoteQueue.async { [weak self] in
+                guard let self, let item = self.read() else { return }
+                DispatchQueue.main.async {
+                    guard self.pb.changeCount == count else { return }   // something newer was copied meanwhile
+                    self.currentID = item.id
+                    self.onRemote?(item)
+                }
+            }
+            return nil
+        }
         guard let item = read() else { return nil }
         currentID = item.id
         return item
     }
 
-    func clearIfCurrent(_ c: ClipItem) {
-        guard c.id == currentID, pb.changeCount == lastCount else { return }
+    /// Empties the clipboard if it still holds this item (nothing copied since). True if it did.
+    @discardableResult
+    func clearIfCurrent(_ c: ClipItem) -> Bool {
+        guard c.id == currentID, pb.changeCount == lastCount else { return false }
         pb.clearContents()
         lastCount = pb.changeCount
         currentID = nil
+        return true
     }
 
     private func read() -> ClipItem? {
@@ -1883,6 +2180,14 @@ final class ClipboardWatcher {
     }
 
     func forgetCurrent() { currentID = nil }
+
+    /// Swaps what's on the clipboard for a cleaned version of the same link (no new history item).
+    func replaceText(_ text: String, for c: ClipItem) {
+        guard c.id == currentID, pb.changeCount == lastCount else { return }
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        lastCount = pb.changeCount
+    }
 
     /// The same thing was copied again and an existing item (a pinned one) stands for it.
     func markCurrent(_ c: ClipItem) { if pb.changeCount == lastCount { currentID = c.id } }
@@ -2453,11 +2758,44 @@ final class IslandPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Receives the end of a clipboard row's drag (SwiftUI's hosting view is a drag source of its own).
+final class ClipDragSource: NSObject, NSDraggingSource {
+    var onEnded: ((NSPoint, NSDragOperation) -> Void)?
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? .copy : []
+    }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        onEnded?(screenPoint, operation)
+    }
+}
+
 final class IslandHostingView<V: View>: NSHostingView<V> {
     var onRightClick: ((NSEvent) -> Void)?
+    /// A clipboard row's drag ended: where (screen point) and what the app did with it ([] = refused).
+    var onDragEnded: ((NSPoint, NSDragOperation) -> Void)? {
+        get { dragSource.onEnded } set { dragSource.onEnded = newValue }
+    }
+    private let dragSource = ClipDragSource()
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
+
+    /// Starts a drag of these items with this picture under the pointer.
+    func startDrag(_ writers: [NSPasteboardWriting], image: NSImage) -> Bool {
+        guard let event = NSApp.currentEvent,
+              [.leftMouseDown, .leftMouseDragged].contains(event.type), !writers.isEmpty else { return false }
+        let at = convert(event.locationInWindow, from: nil)
+        let items = writers.enumerated().map { i, w -> NSDraggingItem in
+            let item = NSDraggingItem(pasteboardWriter: w)
+            let size = image.size
+            let origin = NSPoint(x: at.x - size.width / 2 + CGFloat(i) * 3, y: at.y - size.height / 2 - CGFloat(i) * 3)
+            item.setDraggingFrame(NSRect(origin: origin, size: size), contents: image)
+            return item
+        }
+        let session = beginDraggingSession(with: items, event: event, source: dragSource)
+        session.animatesToStartingPositionsOnCancelOrFail = true
+        return true
+    }
 }
 
 // MARK: - App
@@ -2702,6 +3040,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastLevels: [Float] = []
     private var lastLevelsAt = Date()
     private let clipWatcher = ClipboardWatcher()
+    private let shotWatcher = ScreenshotWatcher()
 
     private var screen: NSScreen?
     private var notchCenterX: CGFloat = 0
@@ -2762,6 +3101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openClipboard: { [weak self] in self?.openClipboard() },
             pinClip: { [weak self] c in self?.togglePin(c) },
             openClip: { [weak self] c in self?.openClip(c) },
+            dragClip: { [weak self] c in self?.startDrag(c) },
             undoPause: { [weak self] in self?.undoPause() },
             openPlayer: { [weak self] in self?.openPlayer() },
             seek: { [weak self] f in self?.seek(to: f) })
@@ -2781,6 +3121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         host = IslandHostingView(rootView: IslandView(m: model, actions: actions))
         host.onRightClick = { [weak self] e in self?.showSettings(e) }
+        host.onDragEnded = { [weak self] p, op in self?.dragEnded(at: p, operation: op) }
         panel.contentView = host
 
         placeOnNotchScreen()
@@ -2811,6 +3152,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateOutputInfo()
         startMusicWatch()
         registerClipboardKey()
+        shotWatcher.onShot = { [weak self] url in self?.addScreenshot(url) }
+        clipWatcher.onRemote = { [weak self] item in self?.addRemoteCopy(item) }
+        watchPasteKey()
+        shotWatcher.refresh()
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.audioTap.isRunning else { return }
@@ -2868,6 +3213,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Pointer: lift on hover, collapse when leaving
 
+    /// Starts dragging a row. The picture under the pointer is the row's text (or picture) only.
+    private func startDrag(_ c: ClipItem) {
+        let picture = ClipRow(item: c, now: model.now, hover: false, dragging: true)
+            .foregroundColor(.white)
+            .padding(.horizontal, 4)                  // same room on both sides
+            .frame(maxWidth: 260)
+            .fixedSize()
+            .background(RoundedRectangle(cornerRadius: 9).fill(Color.black.opacity(0.85)))
+        let image: NSImage? = MainActor.assumeIsolated {      // always called on the main thread
+            let renderer = ImageRenderer(content: picture)
+            renderer.scale = NSScreen.main?.backingScaleFactor ?? 2
+            return renderer.nsImage
+        }
+        guard let image, host.startDrag(ClipSense.dragWriters(c), image: image) else {
+            model.clipDragging = false; return
+        }
+    }
+
+    /// macOS says the drag is over: where it was let go and whether the app took it.
+    private func dragEnded(at p: NSPoint, operation: NSDragOperation) {
+        model.clipDragging = false
+        model.clipDragEndedAt = Date()      // the click that ended it isn't a click on a row
+        if islandRect(model.state).insetBy(dx: -6, dy: -6).contains(p) { return }   // put back: nothing happened
+        model.expanded = false; leftSince = nil
+        // Only when the app accepted it (dropping on a window's background, or anything an app
+        // refuses, says nothing).
+        guard !operation.isEmpty, let app = Self.app(at: p) else { return }
+        show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Dropped", subtitle: "",
+                    trailing: app.localizedName.map(shortAppName) ?? "", trailingTint: .gray,
+                    trailingIcon: Self.icon(of: app), opensClipboard: true), for: 1.5)
+    }
+
+    /// The app whose window is under a screen point (frontmost first): where a drop lands.
+    static func app(at p: NSPoint) -> NSRunningApplication? {
+        guard let screenH = NSScreen.screens.first?.frame.height,
+              let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        let q = CGPoint(x: p.x, y: screenH - p.y)              // window bounds are top-left based
+        let me = ProcessInfo.processInfo.processIdentifier
+        for w in wins {
+            // Only ordinary app windows (layer 0): the Dock, menu bar and other overlays sit above
+            // everything in invisible full-screen windows and would always "win".
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != me,
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.05,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0).contains(q),
+                  let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy != .prohibited
+            else { continue }
+            return app
+        }
+        // Nothing but the desktop there: Finder puts it on the Desktop.
+        return NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+    }
+
+    static func icon(of app: NSRunningApplication) -> NSImage? {
+        app.bundleURL.map { appIcon(atPath: $0.path) } ?? app.icon
+    }
+
     /// Lights the clipboard row under the pointer (its time turns into pin / open / ✕).
     private func followClipPointer(_ p: NSPoint, inside: Bool) {
         var y: CGFloat? = nil
@@ -2888,10 +3292,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let inside = islandRect(state).insetBy(dx: -6, dy: -6).contains(p)
         if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
         followClipPointer(p, inside: inside && state == .clipboard)
-
         // While open, a click anywhere else closes it at once (only watched while it's open;
         // the click still goes to whatever you clicked).
         let open = state == .expanded || state == .clipboard
+        if !open, keyOpenUntil != .distantPast { keyOpenUntil = .distantPast }   // ⌥V's time ends with that opening
         if open, outsideClickMonitor == nil {
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
                 self?.clickedOutside()
@@ -2904,7 +3308,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .expanded, .clipboard:
             if inside { leftSince = nil }
             else if leftSince == nil { leftSince = Date() }
-            else if !outputMenuOpen, !SongProgressView.dragging, Date() > holdOpenUntil,
+            else if !outputMenuOpen, !SongProgressView.dragging, Date() > holdOpenUntil, Date() > keyOpenUntil,
+                    NSEvent.pressedMouseButtons & 1 == 0,       // dragging a row out: stays until it's dropped
                     Date().timeIntervalSince(leftSince!) > 0.5 {
                 model.expanded = false; leftSince = nil
             }
@@ -2943,7 +3348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Clipboard history
 
-    /// Called every second: picks up anything newly copied (a cheap counter check otherwise).
+    /// Called twice a second: picks up anything newly copied (a cheap counter check otherwise).
     private func checkClipboard() {
         guard var item = clipWatcher.poll() else { return }
         if let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier,
@@ -2955,6 +3360,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.source = app.localizedName
             // From the real bundle (a shortcut like /Applications/Safari.app would add an arrow badge).
             item.sourceIcon = app.bundleURL.map { appIcon(atPath: $0.path) } ?? app.icon
+        }
+        addCopied(item)
+    }
+
+    /// A copy from your iPhone/iPad (Universal Clipboard), with an iPhone badge.
+    private func addRemoteCopy(_ copy: ClipItem) {
+        var item = copy
+        item.source = "iPhone"
+        item.sourceIcon = ClipSense.iPhoneBadge
+        addCopied(item)
+    }
+
+    /// Remembers a new copy: colour swatch, cleaned link, short life for codes/cards/IBANs, then the list and "Copied".
+    private func addCopied(_ copy: ClipItem) {
+        var item = copy
+        var title = "Copied"
+        if item.kind == .text {
+            item.color = ClipSense.color(item.text)
+            if let (_, mask) = ClipSense.secret(item.text) {
+                item.mask = mask                                              // cards/IBANs shown hidden
+                item.expires = Date().addingTimeInterval(Self.secretLifetime) // gone within a minute
+            }
+        }
+        if item.kind == .link, let clean = ClipSense.cleanLink(item.text) {
+            item.text = clean
+            item.rtf = nil                                  // its formatted copy still has the trackers
+            clipWatcher.replaceText(clean, for: item)       // ⌘V pastes the clean link too
+            title = "Link Cleaned"
         }
         func same(_ a: ClipItem) -> Bool {
             guard a.kind == item.kind else { return false }
@@ -2972,9 +3405,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Brief "Copied" in the wings, with what was copied (secret copies never get here).
         // Never over an alert (Paused with its undo, Resume, Low Battery…) or a full-screen video.
         if !model.expanded, !model.videoFullScreen, model.notice == nil || model.notice?.opensClipboard == true {
-            show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Copied", subtitle: "",
+            show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: title, subtitle: "",
                         trailing: Self.copiedPreview(item), trailingTint: .gray,
-                        trailingIcon: item.sourceIcon, opensClipboard: true), for: 2)   // icon of the app it came from
+                        // a colour shows its swatch; anything else the icon of the app it came from
+                        trailingIcon: item.color.map(ClipSense.swatch) ?? item.sourceIcon, opensClipboard: true), for: 2)
+        }
+    }
+
+    static let shotLifetime: TimeInterval = 290     // checked every 10 s: always gone within 5 minutes
+    static let secretLifetime: TimeInterval = 55    // codes, cards, IBANs: gone within about a minute
+    static let shotLimit = 4
+
+    /// A screenshot saved as a file joins the clipboard list and goes on the clipboard (the file
+    /// stays where macOS saved it). Click pastes the picture; ↗ shows the file in Finder.
+    private func addScreenshot(_ url: URL) {
+        guard let raw = try? Data(contentsOf: url), raw.count <= 25_000_000 else { return }
+        // Apps paste PNG most reliably; JPEG/HEIC screenshots are turned into PNG.
+        var data = raw
+        if url.pathExtension.lowercased() != "png" {
+            guard let src = CGImageSourceCreateWithData(raw as CFData, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
+            let out = NSMutableData()
+            guard let dst = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return }
+            CGImageDestinationAddImage(dst, img, nil)
+            guard CGImageDestinationFinalize(dst) else { return }
+            data = out as Data
+        }
+        guard let thumb = ClipboardWatcher.thumbnail(data) else { return }
+        var item = ClipItem(kind: .image, text: "", image: thumb, data: data, dataType: .png, date: Date())
+        item.file = url
+        item.expires = Date().addingTimeInterval(Self.shotLifetime)   // clicking it doesn't extend this
+        item.source = "Screenshot"
+        item.sourceIcon = appIcon(atPath: "/System/Applications/Utilities/Screenshot.app")
+        let pinned = model.clips.filter(\.pinned).count
+        var list = model.clips
+        list.insert(item, at: pinned)
+        // At most 4 screenshots: the oldest unpinned ones go (the list is newest first).
+        var extra = list.filter { $0.file != nil }.count - Self.shotLimit
+        for old in list.reversed() where extra > 0 && old.file != nil && !old.pinned {
+            clipWatcher.clearIfCurrent(old)
+            list.removeAll { $0.id == old.id }
+            extra -= 1
+        }
+        model.clips = model.arrange(list)
+        // On the clipboard too, so ⌘V pastes it straight away. When its 5 minutes are up it leaves
+        // the clipboard as well (if nothing else was copied since).
+        clipWatcher.write(item)
+        if !model.expanded, !model.videoFullScreen, model.notice == nil || model.notice?.opensClipboard == true {
+            show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Copied", subtitle: "",
+                        trailing: "Screenshot", trailingTint: .gray,
+                        trailingIcon: item.sourceIcon, opensClipboard: true), for: 2)
         }
     }
 
@@ -2994,6 +3474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let first = URL(fileURLWithPath: String(paths.first ?? "")).lastPathComponent
             return paths.count > 1 ? "\(paths.count) files" : first
         case .text:
+            if let mask = c.mask { return "•••• " + mask.suffix(4) }    // card / IBAN: just the last 4 (fits the wing)
             let words = c.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
             return words.count > 14 ? String(words.prefix(13)) + "…" : words
         }
@@ -3029,7 +3510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func toggleClipboardFromKey() {
         if model.state == .clipboard { model.expanded = false; leftSince = nil; return }
         openClipboard()
-        holdOpenUntil = Date().addingTimeInterval(6)
+        keyOpenUntil = Date().addingTimeInterval(6)
     }
 
     private func togglePin(_ c: ClipItem) {
@@ -3041,6 +3522,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard list.filter(\.pinned).count < model.pinLimit else { NSSound.beep(); return }   // full: stays unpinned
             list.insert(item, at: list.filter(\.pinned).count)                    // last of the pinned
         } else {
+            item.date = Date()      // its Forget After time starts now (an old pin would vanish at once)
+            if item.expires != nil {      // screenshots get their 5 minutes again, secrets their minute
+                item.expires = Date().addingTimeInterval(item.file != nil ? Self.shotLifetime : Self.secretLifetime)
+            }
             let firstLoose = list.firstIndex { !$0.pinned && $0.date < item.date } ?? list.count
             list.insert(item, at: firstLoose)                                       // back by its date
         }
@@ -3055,6 +3540,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let url = URL(string: c.text.trimmingCharacters(in: .whitespacesAndNewlines)) { NSWorkspace.shared.open(url) }
         case .files:
             NSWorkspace.shared.activateFileViewerSelecting(c.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)) })
+        case .image:
+            guard let f = c.file else { return }
+            NSWorkspace.shared.activateFileViewerSelecting([f])     // a screenshot: its file in Finder
         default: return
         }
         model.expanded = false; leftSince = nil
@@ -3070,18 +3558,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func forgetOldClips() {
-        let cutoff = Date().addingTimeInterval(-clipForget)
-        let old = model.clips.filter { !$0.pinned && $0.date < cutoff }
+        let now = Date(), cutoff = now.addingTimeInterval(-clipForget)
+        // Screenshots go after 5 minutes; everything else after the Forget After time. Pins stay.
+        let old = model.clips.filter { !$0.pinned && ($0.date < cutoff || ($0.expires.map { $0 < now } ?? false)) }
         guard !old.isEmpty else { return }
-        old.forEach { clipWatcher.clearIfCurrent($0) }   // a forgotten copy can't be pasted either
+        let wasOnClipboard = old.map { clipWatcher.clearIfCurrent($0) }.contains(true)   // a forgotten copy can't be pasted
         model.clips.removeAll { c in old.contains { $0.id == c.id } }
+        if wasOnClipboard { putNewestOnClipboard() }
+    }
+
+    /// When the item on the clipboard leaves the list (✕, its time is up), the newest one left
+    /// goes on the clipboard instead, so ⌘V always pastes the most recent thing in the list.
+    private func putNewestOnClipboard() {
+        guard let newest = model.clips.first(where: { !$0.pinned }) ?? model.clips.first else { return }
+        clipWatcher.write(newest)
     }
 
     /// Removes one item from the history. If it's still what's on the clipboard (nothing copied
-    /// since), the clipboard is emptied too, so ⌘V can't paste it any more.
+    /// since), ⌘V pastes the newest item left instead (or nothing, if the list is now empty).
     private func deleteClip(_ c: ClipItem) {
-        clipWatcher.clearIfCurrent(c)
+        let wasOnClipboard = clipWatcher.clearIfCurrent(c)
         model.clips.removeAll { $0.id == c.id }
+        if wasOnClipboard { putNewestOnClipboard() }
         holdOpenUntil = max(holdOpenUntil, Date().addingTimeInterval(0.3))   // the list shrinking mustn't count as the pointer leaving
     }
 
@@ -3101,9 +3599,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Island never takes focus, so the app you were typing in is still in front: press ⌘V there.
         // That needs Accessibility permission; without it, it's just copied ("⌘V to paste").
         if AXIsProcessTrusted() {
+            islandPastedAt = Date()        // its ⌘V shouldn't show "Pasted" a second time
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { Self.pressPaste() }
+            // The wings say where it went: the app in front (that's the one that gets the ⌘V).
+            let target = NSWorkspace.shared.frontmostApplication
             if !quiet { show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Pasted as Text" : "Pasted",
-                        subtitle: "", trailing: Self.copiedPreview(c), trailingTint: .gray, opensClipboard: true), for: 1.5) }
+                        subtitle: "", trailing: target?.localizedName.map(shortAppName) ?? Self.copiedPreview(c),
+                        trailingTint: .gray, trailingIcon: target.flatMap(Self.icon(of:)), opensClipboard: true), for: 1.5) }
         } else {
             if !askedForPaste {      // once per launch: macOS shows its own "allow Accessibility" prompt
                 askedForPaste = true
@@ -3115,6 +3617,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var askedForPaste = false
+    private var pasteKeyMonitor: Any?
+    private var islandPastedAt = Date.distantPast
+
+    /// ⌘V in any app shows "Pasted · App" too. Uses the Accessibility permission Island already has
+    /// for click-to-paste; every key except ⌘V is ignored straight away (nothing is kept or logged).
+    /// Password fields hide keys from everyone, so a password paste never shows.
+    private func watchPasteKey() {
+        pasteKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard e.keyCode == UInt16(kVK_ANSI_V), !e.isARepeat else { return }
+            let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard mods.contains(.command), !mods.contains(.control) else { return }   // ⌘V, ⇧⌘V, ⌥⇧⌘V
+            self?.pastedByKey()
+        }
+    }
+
+    private func pastedByKey() {
+        guard Date().timeIntervalSince(islandPastedAt) > 0.6 else { return }   // Island's own click-paste: already shown
+        guard !(NSPasteboard.general.types ?? []).isEmpty else { return }       // nothing to paste
+        guard !model.expanded, !model.videoFullScreen,
+              model.notice == nil || model.notice?.opensClipboard == true else { return }   // never over an alert
+        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
+        show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Pasted", subtitle: "",
+                    trailing: app.localizedName.map(shortAppName) ?? "", trailingTint: .gray,
+                    trailingIcon: Self.icon(of: app), opensClipboard: true), for: 1.5)
+    }
 
     /// ⌘V to the front app. Its own event source, so a still-held ⌥ (from ⌥-click) isn't added
     /// to it — ⌘⌥V in Finder would move files instead of copying them.
@@ -3142,7 +3669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func everySecond() {
         ticks += 1
         recheckAway()
-        if ticks % 10 == 0 { forgetOldClips() }
+        if ticks % 10 == 0 { forgetOldClips(); shotWatcher.refresh() }   // follows a changed screenshot folder
 
         let now = Date()
         // The elapsed time and progress bar tick by themselves (Core Animation), so the island is
@@ -3290,6 +3817,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var outputMenuOpen = false
     /// Test hook "hold": keep the open island open a few seconds without the pointer on it.
     private var holdOpenUntil = Date.distantPast
+    /// ⌥V opened the list: it stays this long without the pointer on it (a click elsewhere still closes it).
+    private var keyOpenUntil = Date.distantPast
 
     /// iPhone-style AirPlay menu: pick where the sound plays.
     private func showOutputMenu() {
@@ -3977,8 +4506,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case _ where what.hasPrefix("tap:pin"): if let i = Int(what.dropFirst(7)), i < model.clips.count { togglePin(model.clips[i]) }
         case _ where what.hasPrefix("tap:plain"): if let i = Int(what.dropFirst(9)), i < model.clips.count { copyClip(model.clips[i], plain: true) }
         case _ where what.hasPrefix("tap:open"): if let i = Int(what.dropFirst(8)), i < model.clips.count { openClip(model.clips[i]) }
-        case _ where what.hasPrefix("ageclip"):     // make item N look an hour old (tests Forget After)
-            if let i = Int(what.dropFirst(7)), i < model.clips.count { model.clips[i].date = Date().addingTimeInterval(-3700); forgetOldClips() }
+        case "ageshots":     // screenshots' 5 minutes are up (tests the screenshot expiry)
+            for i in model.clips.indices where model.clips[i].expires != nil { model.clips[i].expires = Date().addingTimeInterval(-1) }
+            forgetOldClips()
+        case _ where what.hasPrefix("ageclip"):     // make item N's time run out (tests Forget After, codes)
+            if let i = Int(what.dropFirst(7)), i < model.clips.count {
+                model.clips[i].date = Date().addingTimeInterval(-clipForget - 60)
+                if model.clips[i].expires != nil { model.clips[i].expires = .distantPast }
+                forgetOldClips()
+            }
         case "tap:notice":        // a click on the closed island, as the tap gesture handles it
             if model.notice?.undoable == true { undoPause() }
             else if model.notice?.opensClipboard == true { openClipboard() }
