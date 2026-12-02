@@ -14,6 +14,7 @@ import IOKit.ps
 import CoreAudio
 import AudioToolbox
 import Accelerate
+import Carbon
 
 /// Island text white. Pure white text on the island's true black blooms on the mini-LED screen.
 let islandWhiteLevel: CGFloat = 246.0 / 255   // a little brighter than menu bar text (237), softer than pure white
@@ -54,6 +55,7 @@ struct Notice: Equatable {
     var trailingTint: Color = islandWhite
     var trailingIcon: NSImage? = nil     // app icon shown just before the trailing text
     var undoable = false                 // clicking it undoes what it reports (resumes the music)
+    var opensClipboard = false           // "Copied": clicking it opens the clipboard list
 }
 
 struct BatteryInfo: Equatable { var percent: Int; var charging: Bool; var onAC: Bool }
@@ -69,6 +71,11 @@ struct ClipItem: Identifiable, Equatable {
     var dataType: NSPasteboard.PasteboardType? = nil
     var rtf: Data? = nil      // text with formatting (bold, links…), copied back with it
     var date: Date
+    var pinned = false        // kept at the top; never pushed out or forgotten
+    var source: String? = nil // the app it was copied from
+    var sourceIcon: NSImage? = nil
+    /// Something that can be opened: a web link, or files (shown in Finder).
+    var canOpen: Bool { kind == .link || kind == .files }
     static func == (a: ClipItem, b: ClipItem) -> Bool { a.id == b.id }
 }
 
@@ -128,9 +135,15 @@ final class IslandModel: ObservableObject {
     @Published var videoFullScreen = false
     /// The open island is showing clipboard history instead of the player.
     @Published var showingClipboard = false
-    /// Newest first, at most `clipLimit`.
+    /// Pinned items first, then the rest newest first (at most `clipLimit` of those). Set with `arrange`.
     @Published var clips: [ClipItem] = []
     let clipLimit = 8
+    let pinLimit = 5
+
+    /// Pinned on top (in the order they were pinned), then the others, trimmed to the limits.
+    func arrange(_ list: [ClipItem]) -> [ClipItem] {
+        Array(list.filter(\.pinned).prefix(pinLimit)) + Array(list.filter { !$0.pinned }.prefix(clipLimit))
+    }
     /// Rows visible at once; scroll for the rest.
     let clipVisible = 3
     /// The clipboard row under the pointer (lit up).
@@ -238,6 +251,10 @@ struct IslandActions {
     var toggleClipboard: () -> Void
     var openSiri: () -> Void
     var copyClip: (ClipItem) -> Void
+    var deleteClip: (ClipItem) -> Void
+    var openClipboard: () -> Void
+    var pinClip: (ClipItem) -> Void
+    var openClip: (ClipItem) -> Void
     var undoPause: () -> Void
     var openPlayer: () -> Void
     var seek: (Double) -> Void
@@ -270,6 +287,7 @@ struct IslandView: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 if state == .notice, m.notice?.undoable == true { actions.undoPause() }   // "Paused" → play again
+                else if state == .notice, m.notice?.opensClipboard == true { actions.openClipboard() }
                 else if [.idle, .compact, .notice].contains(state) { actions.expand() }
             }
 
@@ -413,6 +431,7 @@ struct IslandView: View {
                     .foregroundColor(n.trailingTint).lineLimit(1)
                 if let icon = n.trailingIcon {
                     Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
+                        .iconEdge()
                 }
             }
         }
@@ -462,6 +481,7 @@ struct IslandView: View {
                     .foregroundColor(n.trailingTint).lineLimit(1).minimumScaleFactor(0.8)
                 if let icon = n.trailingIcon {
                     Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
+                        .iconEdge()
                         .padding(.trailing, -1)
                 }
             }
@@ -577,19 +597,19 @@ struct IslandView: View {
         }
     }
 
-    /// Top band beside the notch: clipboard on the left, Siri on the right.
+    /// Top band beside the notch: Siri on the left, clipboard on the right.
     /// Every row shares the same left edge (the artwork's) and right edge (the bars').
     /// Icon buttons have 5 pt of tap area around the glyph; the -5 puts the glyph on the edge.
     var topRow: some View {
         HStack {
+            SiriButton(size: 14) { actions.openSiri() }      // same size as the menu bar's icons (~14 pt)
+                .padding(.leading, -5)
+            Spacer()
             IconButton(symbol: m.showingClipboard ? "doc.on.clipboard.fill" : "doc.on.clipboard", size: 14) {
                 actions.toggleClipboard()
             }
             .help(m.showingClipboard ? "Back to music" : "Clipboard history")
-            .padding(.leading, -5)
-            Spacer()
-            SiriButton(size: 14) { actions.openSiri() }      // same size as the menu bar's icons (~14 pt)
-                .padding(.trailing, -5)
+            .padding(.trailing, -5)
         }
         .frame(height: m.notchHeight)                     // centred like the menu bar's own items
     }
@@ -609,7 +629,10 @@ struct IslandView: View {
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
                         ForEach(m.clips.prefix(m.clipLimit)) { c in
-                            ClipRow(item: c, now: m.now, hover: m.hoverClip == c.id)
+                            ClipRow(item: c, now: m.now, hover: m.hoverClip == c.id,
+                                    onDelete: { actions.deleteClip(c) },
+                                    onPin: { actions.pinClip(c) },
+                                    onOpen: { actions.openClip(c) })
                                 .contentShape(Rectangle())
                                 .onHover { inside in
                                     if inside { m.hoverClip = c.id } else if m.hoverClip == c.id { m.hoverClip = nil }
@@ -639,9 +662,13 @@ struct ClipRow: View {
     let item: ClipItem
     let now: Date
     let hover: Bool
+    var onDelete: () -> Void = {}
+    var onPin: () -> Void = {}
+    var onOpen: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 10) {
+            ZStack(alignment: .bottomTrailing) {
             Group {
                 if let img = item.image {
                     Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
@@ -655,9 +682,42 @@ struct ClipRow: View {
                         .frame(width: 22, height: 22)
                 }
             }
+                // The app it was copied from, as a small badge on the corner.
+                if let icon = item.sourceIcon {
+                    Image(nsImage: icon).resizable().interpolation(.high)
+                        .frame(width: 12, height: 12)
+                        .iconEdge()
+                        .offset(x: 4, y: 3)
+                        .help(item.source ?? "")
+                }
+            }
             Text(label).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 6)
-            Text(ago).font(.system(size: 11).monospacedDigit()).foregroundColor(.gray)
+            // Under the pointer the time turns into buttons: pin, open (links and files), remove.
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 3) {
+                    if item.pinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundColor(.orange) }
+                    Text(ago).font(.system(size: 11).monospacedDigit()).foregroundColor(.gray)
+                }
+                .opacity(hover ? 0 : 1)
+                if hover {
+                    HStack(spacing: 0) {
+                        IconButton(symbol: item.pinned ? "pin.slash" : "pin", size: 12, action: onPin)
+                            .foregroundColor(item.pinned ? .orange : .gray)
+                            .help(item.pinned ? "Unpin" : "Pin to the top")
+                        if item.canOpen {
+                            IconButton(symbol: "arrow.up.forward.square", size: 12, action: onOpen)
+                                .foregroundColor(.gray)
+                                .help(item.kind == .link ? "Open link" : "Show in Finder")
+                        }
+                        IconButton(symbol: "xmark.circle.fill", size: 13, action: onDelete)
+                            .foregroundColor(.gray)
+                            .help("Remove from clipboard history")
+                    }
+                    .padding(.trailing, -5)
+                }
+            }
+            .frame(minWidth: 30, alignment: .trailing)
         }
         .padding(.horizontal, 6)
         .frame(height: 30)
@@ -685,6 +745,12 @@ struct ClipRow: View {
         if s < 86400 { return "\(s / 3600)h" }
         return "\(s / 86400)d"
     }
+}
+
+extension View {
+    /// A faint light rim that follows an app icon's own outline, so dark icons (TextEdit, Terminal,
+    /// Notes… with the Dark icon style) don't vanish into the island's black.
+    func iconEdge() -> some View { shadow(color: .white.opacity(0.5), radius: 0.7) }
 }
 
 /// Small circular progress ring with a symbol inside (a short static arc when progress is unknown).
@@ -1742,12 +1808,28 @@ final class ClipboardWatcher {
                                      "de.petermaurer.TransientPasteboardType", "Pasteboard generator type",
                                      "com.apple.is-remote-clipboard"]
     private let maxImageBytes = 10_000_000
+    /// The history item that's on the clipboard right now (nil once something else is copied).
+    private var currentID: UUID?
     private let maxTextBytes = 2_000_000          // bigger copies (logs, whole files) aren't kept
 
     func poll() -> ClipItem? {
         let count = pb.changeCount
         guard count != lastCount else { return nil }
         lastCount = count
+        currentID = nil
+        guard let item = read() else { return nil }
+        currentID = item.id
+        return item
+    }
+
+    func clearIfCurrent(_ c: ClipItem) {
+        guard c.id == currentID, pb.changeCount == lastCount else { return }
+        pb.clearContents()
+        lastCount = pb.changeCount
+        currentID = nil
+    }
+
+    private func read() -> ClipItem? {
         let types = Set((pb.types ?? []).map(\.rawValue))
         guard types.isDisjoint(with: skip) else { return nil }
         let now = Date()
@@ -1782,15 +1864,18 @@ final class ClipboardWatcher {
     }
 
     /// Puts an item back on the clipboard. Its own change isn't recorded again as a new copy.
-    func write(_ c: ClipItem) {
+    func write(_ c: ClipItem, plain: Bool = false) {
         pb.clearContents()
         switch c.kind {
         case .text, .link: pb.setString(c.text, forType: .string)
-        case .files: pb.writeObjects(c.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)) as NSURL })
+        case .files:
+            if plain { pb.setString(c.text, forType: .string) }      // plain: the paths as text
+            else { pb.writeObjects(c.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)) as NSURL }) }
         case .image: if let d = c.data, let t = c.dataType { pb.setData(d, forType: t) }
         }
-        if let rtf = c.rtf, c.kind != .image, c.kind != .files { pb.setData(rtf, forType: .rtf) }
+        if !plain, let rtf = c.rtf, c.kind != .image, c.kind != .files { pb.setData(rtf, forType: .rtf) }
         lastCount = pb.changeCount
+        currentID = c.id
     }
 }
 
@@ -2638,7 +2723,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.model.now = Date(); self?.model.hoverClip = nil; self?.model.showingClipboard.toggle()
             },
             openSiri: { [weak self] in self?.openSiri() },
-            copyClip: { [weak self] c in self?.copyClip(c) },
+            copyClip: { [weak self] c in self?.copyClip(c, plain: NSEvent.modifierFlags.contains(.option)) },
+            deleteClip: { [weak self] c in self?.deleteClip(c) },
+            openClipboard: { [weak self] in self?.openClipboard() },
+            pinClip: { [weak self] c in self?.togglePin(c) },
+            openClip: { [weak self] c in self?.openClip(c) },
             undoPause: { [weak self] in self?.undoPause() },
             openPlayer: { [weak self] in self?.openPlayer() },
             seek: { [weak self] f in self?.seek(to: f) })
@@ -2673,6 +2762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let audioTick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.checkOtherAudio(now: Date())
             self?.updateResting()
+            self?.checkClipboard()          // twice a second, so "Copied" follows ⌘C quickly
         }
         audioTick.tolerance = 0.1
         RunLoop.main.add(audioTick, forMode: .common)
@@ -2686,6 +2776,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
         updateOutputInfo()
         startMusicWatch()
+        registerClipboardKey()
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.audioTap.isRunning else { return }
@@ -2807,26 +2898,140 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Called every second: picks up anything newly copied (a cheap counter check otherwise).
     private func checkClipboard() {
-        guard let item = clipWatcher.poll() else { return }
-        // The same thing copied again moves to the top instead of showing twice.
-        var list = model.clips.filter { old in
-            guard old.kind == item.kind else { return true }
-            return item.kind == .image ? old.data != item.data : old.text != item.text
+        guard var item = clipWatcher.poll() else { return }
+        if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != Bundle.main.bundleIdentifier {
+            item.source = app.localizedName
+            // From the real bundle (a shortcut like /Applications/Safari.app would add an arrow badge).
+            item.sourceIcon = app.bundleURL.map { appIcon(atPath: $0.path) } ?? app.icon
         }
-        list.insert(item, at: 0)
-        model.clips = Array(list.prefix(model.clipLimit))
+        func same(_ a: ClipItem) -> Bool {
+            guard a.kind == item.kind else { return false }
+            return item.kind == .image ? a.data == item.data : a.text == item.text
+        }
+        // Copying a pinned item again leaves it where it's pinned; otherwise the same thing copied
+        // again moves to the top instead of showing twice.
+        if !model.clips.contains(where: { $0.pinned && same($0) }) {
+            var list = model.clips.filter { $0.pinned || !same($0) }
+            list.insert(item, at: model.clips.filter(\.pinned).count)
+            model.clips = model.arrange(list)
+        }
+        // Brief "Copied" in the wings, with what was copied (secret copies never get here).
+        if !model.expanded {
+            show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Copied", subtitle: "",
+                        trailing: Self.copiedPreview(item), trailingTint: .gray,
+                        trailingIcon: item.sourceIcon, opensClipboard: true), for: 2)   // icon of the app it came from
+        }
+    }
+
+    /// A few words for the right wing: the text's start, a link's site, a file's name, or "Image".
+    static func copiedPreview(_ c: ClipItem) -> String {
+        switch c.kind {
+        case .image: return "Image"
+        case .link: return URL(string: c.text.trimmingCharacters(in: .whitespacesAndNewlines))?.host()?
+                .replacingOccurrences(of: "www.", with: "") ?? "Link"
+        case .files:
+            let paths = c.text.split(separator: "\n")
+            let first = URL(fileURLWithPath: String(paths.first ?? "")).lastPathComponent
+            return paths.count > 1 ? "\(paths.count) files" : first
+        case .text:
+            let words = c.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            return words.count > 14 ? String(words.prefix(13)) + "…" : words
+        }
+    }
+
+    /// Opens the island straight on the clipboard list (clicking a "Copied" notice, or ⌥V).
+    private func openClipboard() {
+        expand()
+        model.now = Date()
+        model.showingClipboard = true
+    }
+
+    private var hotKey: EventHotKeyRef?
+    private var hotKeyStatus: OSStatus = 0
+
+    /// ⌥V anywhere (Carbon hot keys need no permissions). It takes ⌥V from other apps, which
+    /// on a US keyboard types "√".
+    private func registerClipboardKey() {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, ctx in
+            guard let ctx else { return noErr }
+            let me = Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async { me.toggleClipboardFromKey() }
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
+        let id = EventHotKeyID(signature: OSType(0x49534C44), id: 2)   // 'ISLD'
+        hotKeyStatus = RegisterEventHotKey(UInt32(kVK_ANSI_V), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+    }
+
+    /// ⌥V: opens the list (it stays a few seconds without the pointer on it), or closes it.
+    private func toggleClipboardFromKey() {
+        if model.state == .clipboard { model.expanded = false; leftSince = nil; return }
+        openClipboard()
+        holdOpenUntil = Date().addingTimeInterval(6)
+    }
+
+    private func togglePin(_ c: ClipItem) {
+        var list = model.clips
+        guard let i = list.firstIndex(where: { $0.id == c.id }) else { return }
+        var item = list.remove(at: i)
+        item.pinned.toggle()
+        if item.pinned {
+            guard list.filter(\.pinned).count < model.pinLimit else { return }   // full: stays unpinned
+            list.insert(item, at: list.filter(\.pinned).count)                    // last of the pinned
+        } else {
+            let firstLoose = list.firstIndex { !$0.pinned && $0.date < item.date } ?? list.count
+            list.insert(item, at: firstLoose)                                       // back by its date
+        }
+        model.clips = model.arrange(list)
+        holdOpenUntil = Date().addingTimeInterval(0.3)
+    }
+
+    /// A link opens in the browser; files are shown selected in Finder.
+    private func openClip(_ c: ClipItem) {
+        switch c.kind {
+        case .link:
+            if let url = URL(string: c.text.trimmingCharacters(in: .whitespacesAndNewlines)) { NSWorkspace.shared.open(url) }
+        case .files:
+            NSWorkspace.shared.activateFileViewerSelecting(c.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)) })
+        default: return
+        }
+        model.expanded = false; leftSince = nil
+    }
+
+    /// "Forget Copies After" (right-click): 0 = never. Pinned items are kept.
+    private var clipForget: TimeInterval { UserDefaults.standard.double(forKey: "clipForget") }
+
+    private func forgetOldClips() {
+        guard clipForget > 0 else { return }
+        let cutoff = Date().addingTimeInterval(-clipForget)
+        let old = model.clips.filter { !$0.pinned && $0.date < cutoff }
+        guard !old.isEmpty else { return }
+        old.forEach { clipWatcher.clearIfCurrent($0) }   // a forgotten copy can't be pasted either
+        model.clips.removeAll { c in old.contains { $0.id == c.id } }
+    }
+
+    /// Removes one item from the history. If it's still what's on the clipboard (nothing copied
+    /// since), the clipboard is emptied too, so ⌘V can't paste it any more.
+    private func deleteClip(_ c: ClipItem) {
+        clipWatcher.clearIfCurrent(c)
+        model.clips.removeAll { $0.id == c.id }
+        if model.hoverClip == c.id { model.hoverClip = nil }
+        holdOpenUntil = Date().addingTimeInterval(0.3)   // the list shrinking mustn't count as the pointer leaving
     }
 
     /// Puts an old item back on the clipboard (ready for ⌘V) and moves it to the top.
-    private func copyClip(_ c: ClipItem) {
-        clipWatcher.write(c)
-        var list = model.clips.filter { $0.id != c.id }
-        var top = c; top.date = Date()      // same id, so the row doesn't flash as a new one
-        list.insert(top, at: 0)
-        model.clips = list
+    /// ⌥-click copies only the plain text (no formatting).
+    private func copyClip(_ c: ClipItem, plain: Bool = false) {
+        clipWatcher.write(c, plain: plain)
+        if !c.pinned {                        // pinned items keep their place
+            var list = model.clips.filter { $0.id != c.id }
+            var top = c; top.date = Date()    // same id, so the row doesn't flash as a new one
+            list.insert(top, at: list.filter(\.pinned).count)
+            model.clips = model.arrange(list)
+        }
         model.expanded = false; leftSince = nil
-        show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Copied", subtitle: "",
-                    trailing: "⌘V to paste", trailingTint: .gray), for: 2)
+        show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Copied as Text" : "Copied",
+                    subtitle: "", trailing: "⌘V to paste", trailingTint: .gray, opensClipboard: true), for: 2)
     }
 
     // MARK: Siri
@@ -2844,7 +3049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func everySecond() {
         ticks += 1
         recheckAway()
-        checkClipboard()
+        if ticks % 10 == 0 { forgetOldClips() }
 
         let now = Date()
         // The elapsed time and progress bar tick by themselves (Core Animation), so the island is
@@ -3519,9 +3724,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let off = NSMenuItem(title: "Turn Off Dynamic Island", action: #selector(turnOff), keyEquivalent: "")
         let clear = NSMenuItem(title: "Clear Clipboard History", action: #selector(clearClips), keyEquivalent: "")
         clear.isEnabled = !model.clips.isEmpty
+        // Forget copies after a while (pinned ones stay).
+        let forget = NSMenuItem(title: "Forget Copies After", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for (title, secs) in [("Never", 0.0), ("15 Minutes", 900.0), ("1 Hour", 3600.0), ("1 Day", 86400.0)] {
+            let it = NSMenuItem(title: title, action: #selector(setClipForget(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = secs
+            it.state = clipForget == secs ? .on : .off
+            sub.addItem(it)
+        }
+        forget.submenu = sub
         for item in [live, clear, off] { item.target = self }
         menu.addItem(live)
+        menu.addItem(.separator())
         menu.addItem(clear)
+        menu.addItem(forget)
         menu.addItem(.separator())
         menu.addItem(off)
         outputMenuOpen = true                       // keep the island open while the menu is up
@@ -3530,7 +3748,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         leftSince = nil
     }
 
-    @objc private func clearClips() { model.clips = [] }
+    @objc private func clearClips() {
+        model.clips.forEach { clipWatcher.clearIfCurrent($0) }
+        model.clips = []
+    }
+
+    @objc private func setClipForget(_ item: NSMenuItem) {
+        UserDefaults.standard.set(item.representedObject as? Double ?? 0, forKey: "clipForget")
+        forgetOldClips()
+    }
 
     @objc private func toggleLiveBars() {
         UserDefaults.standard.set(!liveBars, forKey: "liveBars")
@@ -3622,7 +3848,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let dl = model.download.map { "download=\($0.name)|app=\($0.appIcon != nil)|tint=\($0.appTint.map { String(format: "%.2f,%.2f,%.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "blue") " } ?? ""
             let np = model.nowPlaying
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
-            let text = dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
@@ -3645,6 +3871,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "tap:next": mediaCommand("next track")
         case "tap:previous": mediaCommand("previous track")
         case "tap:clipboard": model.showingClipboard.toggle()
+        case "key:clipboard": toggleClipboardFromKey()
+        case _ where what.hasPrefix("copiedfrom:"):    // preview the Copied notice with an app's icon
+            let path = String(what.dropFirst(11))
+            show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Copied", subtitle: "",
+                        trailing: "apple.com", trailingTint: .gray, trailingIcon: appIcon(atPath: path),
+                        opensClipboard: true), for: 0.9)
+        case _ where what.hasPrefix("tap:pin"): if let i = Int(what.dropFirst(7)), i < model.clips.count { togglePin(model.clips[i]) }
+        case _ where what.hasPrefix("tap:plain"): if let i = Int(what.dropFirst(9)), i < model.clips.count { copyClip(model.clips[i], plain: true) }
+        case _ where what.hasPrefix("tap:open"): if let i = Int(what.dropFirst(8)), i < model.clips.count { openClip(model.clips[i]) }
+        case _ where what.hasPrefix("ageclip"):     // make item N look an hour old (tests Forget After)
+            if let i = Int(what.dropFirst(7)), i < model.clips.count { model.clips[i].date = Date().addingTimeInterval(-3700); forgetOldClips() }
+        case "tap:notice":        // a click on the closed island, as the tap gesture handles it
+            if model.notice?.undoable == true { undoPause() }
+            else if model.notice?.opensClipboard == true { openClipboard() }
+            else { expand() }
+        case _ where what.hasPrefix("tap:delete"): if let i = Int(what.dropFirst(10)), i < model.clips.count { deleteClip(model.clips[i]) }
         case _ where what.hasPrefix("tap:clip"): if let i = Int(what.dropFirst(8)), i < model.clips.count { copyClip(model.clips[i]) }
         case "tap:openplayer": openPlayer()
         case "resumehint":       // preview the hint
