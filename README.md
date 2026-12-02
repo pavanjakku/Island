@@ -1,6 +1,6 @@
 # Island
 
-A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Island (MacBook Pro with M5 Pro/Max, October 2026): the home for search, Siri, music and live activities. Built only with Apple's frameworks (SwiftUI + AppKit + Core Animation). It doesn't repeat what's in the menu bar (NetSpeed, Mac Health).
+A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Island (MacBook Pro with M5 Pro/Max, October 2026): the home for Siri, music, clipboard history and live activities. Built only with Apple's frameworks (SwiftUI + AppKit + Core Animation). It doesn't repeat what's in the menu bar (NetSpeed, Mac Health).
 
 ## How it behaves
 
@@ -10,9 +10,9 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 | **Compact** | music playing | wings beside the notch: artwork + a live waveform styled like Apple's own Now Playing bars (5 thin bars in the artwork's colour like iPhone, bass on the left, treble on the right) that moves with the music. Rest the pointer on it (1 s, so passing over it does nothing; change with `defaults write local.island.notch hoverDelay -float 1.2`) to peek: the island widens to show the song title (left) and artist (right); long titles and every artist name scroll right-to-left in a continuous loop |
 | **Download** | a file downloading in Brave/Chrome/Safari/Firefox (in ~/Downloads) | closed island: the browser's icon in a progress ring (the ring shows the %) + the size downloaded so far, both in the browser's colour (Brave and Chrome report their % only to Finder, which the island now reads too; they show "Downloading…" until they name the file at the end, because the real name isn't known before then); open island: a row with name, a progress bar in that colour and the size on the right (e.g. `42 MB / 100 MB`); "Downloaded ✓" when done |
 | **Your activity** | `island show "Title" 45` from Terminal or a Shortcut | closed island: ring + %; open island: a row with progress; `island done "…"` shows ✓ and removes it |
-| **Notice** | charger in/out · fully charged · low battery 20/10/5% · Low Power Mode on/off · non-Apple Bluetooth headphones connected (with battery; AirPods/Beats are left to macOS's own popup) · music paused because headphones disconnected | shown in the closed island for a few seconds, iPhone-style: icon + label left of the camera, value right of it; both slide in from the edges and fade in. While the island is open the alert shows as a row under 🔍 and Siri; while searching it shows beside the notch as usual |
-| **Expanded** | **click** the island | 🔍 search · Siri · music: artwork, title, artist and live bars; `elapsed ━━●── total` progress line (slim bar in the artwork colour with a soft light sweep and breathing playhead — click or drag it to jump in the song); music app icon at the left (click: opens Spotify / Apple Music) · ⏮ ⏯ ⏭ centred · output device at the right (AirPods, speakers… click to switch). Closes when the pointer leaves. With no music app running it's just 🔍 and Siri, level with the menu bar (plus any downloads or activities) |
-| **Search** | **⌥Space** anywhere, or 🔍 | apps, files/folders (Spotlight), quick maths (Return copies the answer), web. ↑↓ choose, Return opens, Esc closes; it also closes by itself when left alone — 3 s if empty, 8 s once you've typed (time to read the results) — unless the pointer is resting on it. Music, downloads, your activities and alerts stay beside the notch while you search, just as in the closed island |
+| **Notice** | charger in/out · fully charged · low battery 20/10/5% · Low Power Mode on/off · non-Apple Bluetooth headphones connected (with battery; AirPods/Beats are left to macOS's own popup) · music paused because headphones disconnected | shown in the closed island for a few seconds, iPhone-style: icon + label left of the camera, value right of it; both slide in from the edges and fade in. While the island is open the alert shows as a row under 📋 and Siri |
+| **Expanded** | **click** the island | 📋 clipboard · Siri · music: artwork, title, artist and live bars; `elapsed ━━●── total` progress line (slim bar in the artwork colour with a soft light sweep and breathing playhead — click or drag it to jump in the song); music app icon at the left (click: opens Spotify / Apple Music) · ⏮ ⏯ ⏭ centred · output device at the right (AirPods, speakers… click to switch). Closes when the pointer leaves. With no music app running it's just 📋 and Siri, level with the menu bar (plus any downloads or activities) |
+| **Clipboard** | 📋 in the open island | the last 8 things you copied — text, links, files (with their icon) and images (small preview) — newest first, with how long ago. Click one to copy it again ("Copied · ⌘V to paste"), with its formatting, the whole text (copies over 2 MB aren't kept) and the original image; copying the same thing again moves it to the top. Alerts and downloads still show as rows above the list; click 📋 again to go back to the player. Kept in memory only, never saved to disk, so it starts empty after a restart. Copies marked secret or temporary (1Password, Bitwarden, Keychain and other password managers) are never kept. Right-click → Clear Clipboard History |
 
 Right-click the **open** island (click it first; a right-click on the closed island does nothing): **Live Music Bars (listens to the music)** and **Turn Off Dynamic Island**. Turning Live Music Bars off stops listening to the music (bars loop a lively idle animation instead); the video check below still works.
 
@@ -75,7 +75,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 ## Notes
 
 - Music: Spotify and Apple Music only (recent macOS blocks reading browser/YouTube playback). Updates come from the players' own announcements, not constant polling.
-- CPU (measured 2026-11-30): ~0.3% idle, ~0.4% with the island open, ~1% searching, ~2.4% with music and Live Music Bars on, ~2.8% with the player open while music plays, ~1% during a download. ~30–40 MB memory. The elapsed time ticks in its own Core Animation text layer and the player is polled every 4 s while open, so SwiftUI doesn't re-lay out the island every second. Everything that moves (bars, progress bar sweep and playhead, download rings, spinners) is Core Animation, so the GPU animates it without redrawing the island.
+- CPU (measured 2026-11-30): ~0.3% idle, ~0.4% with the island open, ~2.4% with music and Live Music Bars on, ~2.8% with the player open while music plays, ~1% during a download. ~30–40 MB memory. The elapsed time ticks in its own Core Animation text layer and the player is polled every 4 s while open, so SwiftUI doesn't re-lay out the island every second. Everything that moves (bars, progress bar sweep and playhead, download rings, spinners) is Core Animation, so the GPU animates it without redrawing the island.
 - **AirPods automatic switching:** while the live bars listen, macOS treats the AirPods as busy, so they won't switch to the iPhone automatically during Mac music — tap **Move to iPhone** on the iPhone (or turn **Live Music Bars** off in the right-click menu). ScreenCaptureKit avoided this but was removed because it keeps a screen capture running.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
 - Downloads idle for 30 s (paused Safari downloads, a crashed browser's leftovers) are hidden.
@@ -90,7 +90,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely
-./test.sh <state>   # expand, collapse, search, query:<text>, close, status, audioapps, stall, lowpower, headphonesgone, play, liveoff, liveon,
+./test.sh <state>   # expand, collapse, clipboard, tap:clip<N>, close, status, audioapps, stall, lowpower, headphonesgone, play, liveoff, liveon,
                     # download, downloadunknown, nodownload,
                     # charging, unplug, low, full, headphones, reset
 ```
@@ -105,16 +105,16 @@ All passed on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars on and of
 - **Closed island:** artwork + music bars in the song's colour (idle bounce when Live Music Bars is off); hover peek after 1 s with scrolling title and artist; corners follow the notch's 10 pt curve
 - **Closing:** a click anywhere outside the open island closes it at once; just moving the pointer away closes it after 0.5 s (so a slip doesn't)
 - **Closed-island text:** the menu bar's own font (13 pt), white at 246 (a touch brighter than menu bar text, softer than pure white so it doesn't glow on the black); numbers on the right in medium weight, same colour as their symbol; long titles shrink slightly to fit
-- **Open island (312 pt):** 🔍 search · Siri · activity rows · player: artwork, title, bars, `elapsed · 4 pt bar · total` (click or drag to seek; the elapsed time follows the pointer while dragging), music-app button · ⏮⏸⏭ (30% song colour, soft glow) · output device; every row on the same edges
+- **Open island (312 pt):** 📋 clipboard · Siri · activity rows · player: artwork, title, bars, `elapsed · 4 pt bar · total` (click or drag to seek; the elapsed time follows the pointer while dragging), music-app button · ⏮⏸⏭ (30% song colour, soft glow) · output device; every row on the same edges
 - **Alerts** (also a row in the open island) slide in from the edges: charging, low battery, Low Power Mode, non-Apple headphones (AirPods/Beats left to macOS's own popup)
 - **Pause for other sound:** videos/calls pause the music (switching back in either order), notification sounds ignored, recording dot gone ~15 s after a pause; **Paused** notice shows the app's icon and its name in its colour (checked on 49 apps; long names shortened); click it to undo
 - **Resume hint:** "▶ Resume · Spotify" 10 s after that video's sound closes; click to play
 - **Full-screen video:** bare notch, alerts only
 - **Downloads:** the browser's icon in a ring that fills (real % for Chrome/Brave/Edge too), size beside it, "42 MB / 100 MB" in the open row, ring closes at the full size, then "Downloaded ✓ name" — real downloads in Brave, Chrome and Safari
 - **Your activities:** `island show/done/clear`, kept across restarts
-- **Search:** maths (`12*7+3 = 87`), apps, files, web; live activities stay beside the notch; closes by itself after 3 s (8 s once you've typed), and when the screen saver starts or the Mac locks
+- **Clipboard history (2026-12-01, replaced search):** text, link, file and image copies listed; clicking copies back (checked with pbpaste / clipboard info); password-manager (concealed) copies skipped; CPU unchanged (~2.2% with music), 32 MB
 - **Never stays off by accident; restarts are invisible**
-- **Resources (2026-11-30):** ~0.3% CPU idle, ~0.4% open, ~1% searching, ~2.4% with music, ~2.8% open with music playing, ~1% downloading; ~30–40 MB memory (never above 43 MB while every feature was exercised)
+- **Resources (2026-11-30):** ~0.3% CPU idle, ~0.4% open, ~2.4% with music, ~2.8% open with music playing, ~1% downloading; ~30–40 MB memory (never above 43 MB while every feature was exercised)
 
 ## Signing
 

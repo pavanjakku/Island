@@ -1,11 +1,11 @@
 // Island — a Dynamic Island for the MacBook notch, modelled on Apple's Mac Dynamic Island
-// (MacBook Pro, Oct 2026): home for search, Siri, music and live activities. Built only with Apple frameworks.
+// (MacBook Pro, Oct 2026): home for Siri, music, clipboard history and live activities. Built only with Apple frameworks.
 //
 // Idle      just the black notch; it "lifts" slightly when the pointer is over it
 // Compact   wings beside the notch while music plays (artwork + live waveform)
 // Notice    drops down for a few seconds (charging, low battery, headphones)
-// Expanded  click the island: music controls, search and Siri buttons
-// Search    click 🔍 or press ⌥Space: apps, files, quick maths, web
+// Expanded  click the island: music controls, clipboard and Siri buttons
+// Clipboard click 📋 in the open island: the last things you copied; click one to copy it again
 // Right-click the island for its settings.
 
 import Cocoa
@@ -14,7 +14,6 @@ import IOKit.ps
 import CoreAudio
 import AudioToolbox
 import Accelerate
-import Carbon
 
 /// Island text white. Pure white text on the island's true black blooms on the mini-LED screen.
 let islandWhiteLevel: CGFloat = 246.0 / 255   // a little brighter than menu bar text (237), softer than pure white
@@ -59,18 +58,21 @@ struct Notice: Equatable {
 
 struct BatteryInfo: Equatable { var percent: Int; var charging: Bool; var onAC: Bool }
 
-struct SearchResult: Identifiable, Equatable {
-    enum Kind { case app, file, calc, web }
+/// Something you copied. Kept in memory only (never written to disk), cleared when Island restarts.
+struct ClipItem: Identifiable, Equatable {
+    enum Kind { case text, link, image, files }
     let id = UUID()
     let kind: Kind
-    let name: String
-    let detail: String
-    let icon: NSImage?
-    let url: URL?
-    static func == (a: SearchResult, b: SearchResult) -> Bool { a.id == b.id }
+    let text: String          // the text / link / file names (for files: paths joined by newlines)
+    let image: NSImage?       // images: a small preview only (decoding the full picture to draw 22 pt costs a lot)
+    var data: Data? = nil     // images: the original bytes, copied back as they were
+    var dataType: NSPasteboard.PasteboardType? = nil
+    var rtf: Data? = nil      // text with formatting (bold, links…), copied back with it
+    var date: Date
+    static func == (a: ClipItem, b: ClipItem) -> Bool { a.id == b.id }
 }
 
-enum IslandState: Equatable { case idle, compact, notice, expanded, search }
+enum IslandState: Equatable { case idle, compact, notice, expanded, clipboard }
 enum Activity: Equatable { case custom, download, music }
 
 /// A file downloading in a browser (Chrome/Brave .crdownload, Safari .download, Firefox .part).
@@ -111,17 +113,26 @@ final class IslandModel: ObservableObject {
     @Published var custom: CustomActivity?
     @Published var now = Date()
 
-    @Published var expanded = false
+    @Published var expanded = false {
+        didSet {
+            guard !expanded else { return }
+            if showingClipboard { showingClipboard = false }   // opens on the player next time
+            if hoverClip != nil { hoverClip = nil }            // no row left lit for next time
+        }
+    }
     @Published var lifted = false {        // pointer resting on the island
         didSet { if lifted != oldValue { debugHoverLog(lifted ? "lift" : "drop") } }
     }
     @Published var noticeShown = false     // drives the notice's slide-in
     /// A video is playing full screen: keep to the bare notch (alerts still show).
     @Published var videoFullScreen = false
-    @Published var searching = false
-    @Published var query = ""
-    @Published var results: [SearchResult] = []
-    @Published var selected = 0
+    /// The open island is showing clipboard history instead of the player.
+    @Published var showingClipboard = false
+    /// Newest first, at most `clipLimit`.
+    @Published var clips: [ClipItem] = []
+    let clipLimit = 8
+    /// The clipboard row under the pointer (lit up).
+    @Published var hoverClip: UUID?
 
     // Settings (right-click menu), remembered between launches.
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
@@ -148,12 +159,11 @@ final class IslandModel: ObservableObject {
         return list
     }
     var primary: Activity? { activities.first }
-    /// Rows shown in the open island and in search: an alert, your own activity, a download.
+    /// Rows shown in the open island: an alert, your own activity, a download.
     var activityRowCount: Int { (notice != nil ? 1 : 0) + (custom != nil ? 1 : 0) + (download != nil ? 1 : 0) }
 
     var state: IslandState {
-        if searching { return .search }
-        if expanded { return .expanded }
+        if expanded { return showingClipboard ? .clipboard : .expanded }
         if notice != nil { return .notice }
         if primary != nil { return .compact }
         return .idle
@@ -168,15 +178,17 @@ final class IslandModel: ObservableObject {
             return CGSize(width: notchWidth + activeWing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
-            // No music app running (or stopped): no music card, just search and Siri.
+            // No music app running (or stopped): no music card, just the clipboard button and Siri.
             let hasMusic = showMusic && nowPlaying != nil
             let rows = CGFloat(activityRowCount)
-            // (+6: the search/Siri row is the menu bar's full height, so its icons line up with it.)
+            // (+6: the clipboard/Siri row is the menu bar's full height, so its icons line up with it.)
             let musicHeight: CGFloat = hasMusic ? 98 : (rows > 0 ? 12 : 0)   // no music, nothing else: level with the notch
             return CGSize(width: 312, height: notchHeight + musicHeight + rows * 34)   // was 360, then 336
-        case .search:
-            let rows = CGFloat(min(results.count, 6))
-            return CGSize(width: 560, height: notchHeight + 52 + (rows > 0 ? rows * 40 + 10 : 0))
+        case .clipboard:
+            // Top row (clipboard + Siri), then one 34 pt row per item ("Nothing copied yet" when empty).
+            // Alerts, downloads and your activities stay as rows above the list, as on the player page.
+            let rows = CGFloat(max(1, min(clips.count, clipLimit))) + CGFloat(activityRowCount)
+            return CGSize(width: 312, height: notchHeight + 4 + rows * 34 + 8)
         }
     }
 }
@@ -221,13 +233,9 @@ struct IslandActions {
     var next: () -> Void
     var previous: () -> Void
     var expand: () -> Void
-    var openSearch: () -> Void
-    var closeSearch: () -> Void
+    var toggleClipboard: () -> Void
     var openSiri: () -> Void
-    var open: (SearchResult) -> Void
-    var queryChanged: (String) -> Void
-    var moveSelection: (Int) -> Void
-    var openSelected: () -> Void
+    var copyClip: (ClipItem) -> Void
     var undoPause: () -> Void
     var openPlayer: () -> Void
     var seek: (Double) -> Void
@@ -243,7 +251,7 @@ struct IslandView: View {
         let state = m.state
         let size = m.size(for: state)
         // Closed: the notch's own curve. Open: ~30% of the height, between 14 and 30 pt — the
-        // short search & Siri bar gets soft 14 pt corners without turning into a pill.
+        // short clipboard & Siri bar gets soft 14 pt corners without turning into a pill.
         let radius: CGFloat = [.idle, .compact, .notice].contains(state) ? 10 : min(30, max(14, size.height * 0.3))
 
         ZStack(alignment: .top) {
@@ -268,7 +276,7 @@ struct IslandView: View {
         .animation(springy, value: m.notice)
         .animation(springy, value: m.lifted)
         .animation(springy, value: m.showsSongPeek)
-        .animation(springy, value: m.results.count)
+        .animation(springy, value: m.clips.count)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundColor(islandWhite)   // soft white: pure white glows on the mini-LED black
         .preferredColorScheme(.dark)
@@ -282,7 +290,7 @@ struct IslandView: View {
         // (that morph rendered off-screen and took ~60 MB of graphics memory for a moment).
         case .notice: if let n = m.notice { noticeView(n).id(n.id) }
         case .expanded: expanded
-        case .search: search
+        case .clipboard: clipboard
         }
     }
 
@@ -468,18 +476,7 @@ struct IslandView: View {
 
     var expanded: some View {
         VStack(spacing: 4) {
-            // Top band beside the notch: search on the left, Siri on the right.
-            // Every row shares the same left edge (the artwork's) and right edge (the bars').
-            // Icon buttons have 5 pt of tap area around the glyph; the -5 puts the glyph on the edge.
-            HStack {
-                IconButton(symbol: "magnifyingglass", size: 14) { actions.openSearch() }
-                    .padding(.leading, -5)
-                Spacer()
-                SiriButton(size: 14) { actions.openSiri() }      // same size as the menu bar's icons (~14 pt)
-                    .padding(.trailing, -5)
-            }
-            .frame(height: m.notchHeight)                 // centred like the menu bar's own items
-
+            topRow
             activityRows
             if m.showMusic, m.nowPlaying != nil { music }
         }
@@ -578,67 +575,103 @@ struct IslandView: View {
         }
     }
 
-    // MARK: Search
-
-    var search: some View {
-        VStack(spacing: 6) {
-            // Beside the notch, in the menu bar band: the same live activities (or alert) the closed
-            // island shows there, at the same spot, so they don't disappear while you search.
-            ZStack {
-                Color.clear                     // keeps the band's height when nothing is showing
-                if let n = m.notice {
-                    noticeView(n).id(n.id).frame(width: m.notchWidth + m.noticeWing * 2)
-                } else if m.primary != nil {
-                    compactActivity.frame(width: m.notchWidth + m.activeWing * 2)
-                }
+    /// Top band beside the notch: clipboard on the left, Siri on the right.
+    /// Every row shares the same left edge (the artwork's) and right edge (the bars').
+    /// Icon buttons have 5 pt of tap area around the glyph; the -5 puts the glyph on the edge.
+    var topRow: some View {
+        HStack {
+            IconButton(symbol: m.showingClipboard ? "doc.on.clipboard.fill" : "doc.on.clipboard", size: 14) {
+                actions.toggleClipboard()
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: m.notchHeight)
-            .padding(.bottom, -4)
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").font(.system(size: 17)).foregroundColor(.gray)
-                SearchField(text: m.query, actions: actions)
-                    .frame(height: 26)
-                SiriButton(size: 18) { actions.openSiri() }
-            }
-            .padding(.horizontal, 18)
-            .frame(height: 40)
+            .help(m.showingClipboard ? "Back to music" : "Clipboard history")
+            .padding(.leading, -5)
+            Spacer()
+            SiriButton(size: 14) { actions.openSiri() }      // same size as the menu bar's icons (~14 pt)
+                .padding(.trailing, -5)
+        }
+        .frame(height: m.notchHeight)                     // centred like the menu bar's own items
+    }
 
-            if !m.results.isEmpty {
-                VStack(spacing: 2) {
-                    ForEach(Array(m.results.prefix(6).enumerated()), id: \.element.id) { i, r in
-                        resultRow(r, selected: i == m.selected)
-                            .contentShape(Rectangle())
-                            .onTapGesture { actions.open(r) }
-                    }
+    // MARK: Clipboard history
+
+    var clipboard: some View {
+        VStack(spacing: 0) {
+            topRow
+            VStack(spacing: 4) { activityRows }       // an alert arriving now isn't hidden behind the list
+            if m.clips.isEmpty {
+                Text("Nothing copied yet").font(.system(size: 12)).foregroundColor(.gray)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 34)
+            } else {
+                ForEach(m.clips.prefix(m.clipLimit)) { c in
+                    ClipRow(item: c, now: m.now, hover: m.hoverClip == c.id)
+                        .contentShape(Rectangle())
+                        .onHover { inside in
+                            if inside { m.hoverClip = c.id } else if m.hoverClip == c.id { m.hoverClip = nil }
+                        }
+                        .onTapGesture { actions.copyClip(c) }
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 10)
             }
             Spacer(minLength: 0)
         }
-    }
-
-    func resultRow(_ r: SearchResult, selected: Bool) -> some View {
-        HStack(spacing: 10) {
-            Group {
-                if let icon = r.icon { Image(nsImage: icon).resizable() }
-                else {
-                    Image(systemName: r.kind == .calc ? "equal.circle.fill" : "globe")
-                        .resizable().foregroundColor(r.kind == .calc ? .orange : .blue)
-                }
-            }
-            .frame(width: 24, height: 24)
-            Text(r.name).font(.system(size: 14, weight: r.kind == .calc ? .semibold : .regular)).lineLimit(1)
-            Spacer(minLength: 8)
-            Text(r.detail).font(.system(size: 12)).foregroundColor(.gray).lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 38)
-        .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(selected ? 0.14 : 0)))
+        .padding(.horizontal, 16)
     }
 }
 
+/// One clipboard item: a small picture or symbol, one line of text, and how long ago it was copied.
+/// The row lights up under the pointer; clicking copies it again.
+struct ClipRow: View {
+    let item: ClipItem
+    let now: Date
+    let hover: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Group {
+                if let img = item.image {
+                    Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+                        .frame(width: 22, height: 22).clipShape(RoundedRectangle(cornerRadius: 4))
+                } else if item.kind == .files, let first = item.text.split(separator: "\n").first {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: String(first))).resizable()
+                        .frame(width: 22, height: 22)
+                } else {
+                    Image(systemName: item.kind == .link ? "link" : "text.alignleft")
+                        .font(.system(size: 12, weight: .medium)).foregroundColor(.gray)
+                        .frame(width: 22, height: 22)
+                }
+            }
+            Text(label).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 6)
+            Text(ago).font(.system(size: 11).monospacedDigit()).foregroundColor(.gray)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 30)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(hover ? 0.12 : 0)))
+        .padding(.horizontal, -6)
+        .frame(height: 34)
+    }
+
+    private var label: String {
+        switch item.kind {
+        case .image: return "Image"
+        case .files:
+            let names = item.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)).lastPathComponent }
+            return names.count > 1 ? "\(names[0]) + \(names.count - 1) more" : (names.first ?? "File")
+        default:
+            // First line that has something on it, spaces squeezed.
+            let line = item.text.split(whereSeparator: \.isNewline).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            return String(line ?? "").trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    private var ago: String {
+        let s = max(0, Int(now.timeIntervalSince(item.date)))
+        if s < 60 { return "now" }
+        if s < 3600 { return "\(s / 60)m" }
+        if s < 86400 { return "\(s / 3600)h" }
+        return "\(s / 86400)d"
+    }
+}
 
 /// Small circular progress ring with a symbol inside (a short static arc when progress is unknown).
 struct ProgressRing: View {
@@ -1682,190 +1715,68 @@ func appColor(for icon: NSImage?) -> NSColor {
     return NSColor(hue: h, saturation: min(0.85, max(0.5, sat)), brightness: max(0.9, v), alpha: 1)
 }
 
-/// AppKit text field (SwiftUI's focus handling needs macros the command-line SDK lacks).
-/// ↑/↓ move the selection, Return opens it, Esc closes search.
-struct SearchField: NSViewRepresentable {
-    let text: String
-    let actions: IslandActions
+// MARK: - Clipboard history (in memory only)
 
-    func makeNSView(context: Context) -> NSTextField {
-        let f = NSTextField()
-        f.isBordered = false
-        f.drawsBackground = false
-        f.focusRingType = .none
-        f.font = .systemFont(ofSize: 18)
-        f.textColor = NSColor(white: islandWhiteLevel, alpha: 1)
-        f.placeholderAttributedString = NSAttributedString(
-            string: "Search apps, files, maths…",
-            attributes: [.foregroundColor: NSColor.gray, .font: NSFont.systemFont(ofSize: 18)])
-        f.delegate = context.coordinator
-        f.identifier = NSUserInterfaceItemIdentifier("islandSearch")
-        return f
+/// Notices new copies by checking the clipboard's change counter once a second (no permissions,
+/// nearly free). Skips what password managers and apps mark as secret or temporary.
+final class ClipboardWatcher {
+    private let pb = NSPasteboard.general
+    private var lastCount = NSPasteboard.general.changeCount   // what was copied before launch is not history
+    /// Marked by password managers (1Password, Bitwarden, Keychain…) and apps for short-lived data.
+    private let skip: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
+                                     "org.nspasteboard.AutoGeneratedType", "com.agilebits.onepassword",
+                                     "de.petermaurer.TransientPasteboardType", "Pasteboard generator type",
+                                     "com.apple.is-remote-clipboard"]
+    private let maxImageBytes = 10_000_000
+    private let maxTextBytes = 2_000_000          // bigger copies (logs, whole files) aren't kept
+
+    func poll() -> ClipItem? {
+        let count = pb.changeCount
+        guard count != lastCount else { return nil }
+        lastCount = count
+        let types = Set((pb.types ?? []).map(\.rawValue))
+        guard types.isDisjoint(with: skip) else { return nil }
+        let now = Date()
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            return ClipItem(kind: .files, text: urls.map(\.path).joined(separator: "\n"), image: nil, date: now)
+        }
+        if let text = pb.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard text.utf8.count <= maxTextBytes else { return nil }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isLink = !trimmed.contains(where: \.isWhitespace) &&
+                (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"))
+            let rtf = pb.data(forType: .rtf).flatMap { $0.count <= maxTextBytes ? $0 : nil }
+            return ClipItem(kind: isLink ? .link : .text, text: text, image: nil, rtf: rtf, date: now)
+        }
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            guard let data = pb.data(forType: type) else { continue }
+            guard data.count <= maxImageBytes, let thumb = Self.thumbnail(data) else { return nil }
+            return ClipItem(kind: .image, text: "", image: thumb, data: data, dataType: type, date: now)
+        }
+        return nil
     }
 
-    func updateNSView(_ f: NSTextField, context: Context) {
-        context.coordinator.actions = actions
-        if f.stringValue != text { f.stringValue = text }
+    /// A 44 px preview made straight from the file data (ImageIO), without decoding the full picture.
+    static func thumbnail(_ data: Data) -> NSImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 44,
+                  kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: 22, height: 22 * CGFloat(cg.height) / CGFloat(max(1, cg.width))))
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(actions: actions) }
-
-    final class Coordinator: NSObject, NSTextFieldDelegate {
-        var actions: IslandActions
-        init(actions: IslandActions) { self.actions = actions }
-
-        func controlTextDidChange(_ n: Notification) {
-            guard let f = n.object as? NSTextField else { return }
-            actions.queryChanged(f.stringValue)
+    /// Puts an item back on the clipboard. Its own change isn't recorded again as a new copy.
+    func write(_ c: ClipItem) {
+        pb.clearContents()
+        switch c.kind {
+        case .text, .link: pb.setString(c.text, forType: .string)
+        case .files: pb.writeObjects(c.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)) as NSURL })
+        case .image: if let d = c.data, let t = c.dataType { pb.setData(d, forType: t) }
         }
-
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
-            switch sel {
-            case #selector(NSResponder.moveUp(_:)): actions.moveSelection(-1); return true
-            case #selector(NSResponder.moveDown(_:)): actions.moveSelection(1); return true
-            case #selector(NSResponder.insertNewline(_:)): actions.openSelected(); return true
-            case #selector(NSResponder.cancelOperation(_:)): actions.closeSearch(); return true
-            default: return false
-            }
-        }
-    }
-}
-
-// MARK: - Search engine (apps, files via Spotlight, maths, web)
-
-/// Tiny safe calculator: + - * / × ÷ and brackets. (NSExpression crashes on bad input.)
-struct Calc {
-    private var c: [Character]
-    private var i = 0
-
-    static func evaluate(_ s: String) -> Double? {
-        var calc = Calc(c: Array(s.filter { !$0.isWhitespace }))
-        guard let v = calc.expr(), calc.i == calc.c.count, v.isFinite else { return nil }
-        return v
-    }
-    private init(c: [Character]) { self.c = c }
-
-    private mutating func expr() -> Double? {
-        guard var v = term() else { return nil }
-        while i < c.count, c[i] == "+" || c[i] == "-" {
-            let op = c[i]; i += 1
-            guard let r = term() else { return nil }
-            v = op == "+" ? v + r : v - r
-        }
-        return v
-    }
-    private mutating func term() -> Double? {
-        guard var v = factor() else { return nil }
-        while i < c.count, "*/x×÷".contains(c[i]) {
-            let op = c[i]; i += 1
-            guard let r = factor() else { return nil }
-            v = (op == "/" || op == "÷") ? v / r : v * r
-        }
-        return v
-    }
-    private mutating func factor() -> Double? {
-        guard i < c.count else { return nil }
-        if c[i] == "-" { i += 1; return factor().map { -$0 } }
-        if c[i] == "(" {
-            i += 1
-            let v = expr()
-            guard i < c.count, c[i] == ")" else { return nil }
-            i += 1
-            return v
-        }
-        var s = ""
-        while i < c.count, c[i].isNumber || c[i] == "." { s.append(c[i]); i += 1 }
-        return Double(s)
-    }
-}
-
-final class SearchEngine {
-    /// Characters safe inside a query value: "c++", "a&b", "#tag" must be escaped (.urlQueryAllowed keeps them).
-    static let queryValueAllowed = CharacterSet(charactersIn:
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
-    private var apps: [(name: String, url: URL)] = []
-    private var query: NSMetadataQuery?
-    private var observer: NSObjectProtocol?
-    private var lastText = ""
-
-    init() { refreshApps() }
-
-    /// Re-reads the Applications folders (called each time search opens, so new apps are found).
-    func refreshApps() {
-        let fm = FileManager.default
-        apps = []
-        let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications",
-                    "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
-        var seen = Set<String>()
-        for d in dirs {
-            for item in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where item.hasSuffix(".app") {
-                let name = String(item.dropLast(4))
-                if seen.insert(name).inserted { apps.append((name, URL(fileURLWithPath: d).appendingPathComponent(item))) }
-            }
-        }
-    }
-
-    /// Stops a running Spotlight query (search closed).
-    func cancel() {
-        lastText = ""
-        query?.stop(); query = nil
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
-    }
-
-    /// Results arrive in two steps: instant (maths + apps + web), then files from Spotlight.
-    func search(_ text: String, update: @escaping ([SearchResult]) -> Void) {
-        lastText = text
-        query?.stop()
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
-        let q = text.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { update([]); return }
-
-        var instant: [SearchResult] = []
-        if q.contains(where: { $0.isNumber }), q.contains(where: { "+-*/x×÷".contains($0) }),
-           let v = Calc.evaluate(q.replacingOccurrences(of: ",", with: "")) {
-            let text = v == v.rounded() && abs(v) < 1e15 ? String(Int64(v)) : String(format: "%.6g", v)
-            instant.append(SearchResult(kind: .calc, name: "= \(text)", detail: "Return copies", icon: nil, url: nil))
-        }
-        let lower = q.lowercased()
-        let matches = apps.filter { $0.name.lowercased().contains(lower) }
-            .sorted { a, b in
-                let ap = a.name.lowercased().hasPrefix(lower), bp = b.name.lowercased().hasPrefix(lower)
-                return ap != bp ? ap : a.name.count < b.name.count
-            }
-            .prefix(4)
-        instant += matches.map {
-            SearchResult(kind: .app, name: $0.name, detail: "Application",
-                         icon: appIcon(atPath: $0.url.path), url: $0.url)
-        }
-        let web = SearchResult(kind: .web, name: "Search the web for “\(q)”", detail: "Web", icon: nil,
-                               url: URL(string: "https://www.google.com/search?q=" +
-                                        (q.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) ?? q)))
-        update(instant + [web])
-
-        // Files and folders (Spotlight index), excluding apps already listed.
-        let mq = NSMetadataQuery()
-        mq.predicate = NSPredicate(format: "kMDItemDisplayName CONTAINS[cd] %@ AND kMDItemContentType != 'com.apple.application-bundle'", q)
-        mq.searchScopes = [NSMetadataQueryUserHomeScope]
-        mq.sortDescriptors = [NSSortDescriptor(key: NSMetadataItemFSContentChangeDateKey, ascending: false)]
-        observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: mq, queue: .main) { [weak self] _ in
-            mq.stop()
-            guard let self, self.lastText == text else { return }
-            var files: [SearchResult] = []
-            for i in 0..<min(mq.resultCount, 40) {
-                guard files.count < min(4, max(0, 5 - instant.count)), let item = mq.result(at: i) as? NSMetadataItem,
-                      let path = item.value(forAttribute: NSMetadataItemPathKey) as? String,
-                      !path.contains("/Library/") else { continue }
-                let url = URL(fileURLWithPath: path)
-                files.append(SearchResult(kind: .file, name: url.lastPathComponent,
-                                          detail: url.deletingLastPathComponent().lastPathComponent,
-                                          icon: NSWorkspace.shared.icon(forFile: path), url: url))
-            }
-            update(instant + files + [web])
-        }
-        query = mq
-        mq.start()
+        if let rtf = c.rtf, c.kind != .image, c.kind != .files { pb.setData(rtf, forType: .rtf) }
+        lastCount = pb.changeCount
     }
 }
 
@@ -2402,11 +2313,10 @@ func setDefaultOutput(_ id: AudioObjectID) {
                                UInt32(MemoryLayout<AudioObjectID>.size), &dev)
 }
 
-// MARK: - Window that accepts clicks (and keys only while searching) without stealing focus
+// MARK: - Window that accepts clicks without stealing focus (never takes the keyboard)
 
 final class IslandPanel: NSPanel {
-    var allowsKey = false
-    override var canBecomeKey: Bool { allowsKey }
+    override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
@@ -2658,7 +2568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastTapRestart = Date.distantPast
     private var lastLevels: [Float] = []
     private var lastLevelsAt = Date()
-    private let searchEngine = SearchEngine()
+    private let clipWatcher = ClipboardWatcher()
 
     private var screen: NSScreen?
     private var notchCenterX: CGFloat = 0
@@ -2692,7 +2602,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastEndCheck = Date.distantPast
     private var otherAudioTick = 0
     private var lastSources: [OtherAudio.Source]?
-    private var hotKeyStatus: OSStatus = 0
     /// Live bars listen to the music app's audio; off = idle animation and no audio listening.
     private var liveBars: Bool { UserDefaults.standard.object(forKey: "liveBars") as? Bool ?? true }
     private var leftSince: Date?
@@ -2701,8 +2610,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// wake it). Change with: defaults write local.island.notch hoverDelay -float 1.2
     private var hoverDelay: TimeInterval { UserDefaults.standard.object(forKey: "hoverDelay") as? Double ?? 1.0 }
     private var powerSource: CFRunLoopSource?
-    private var hotKey: EventHotKeyRef?
-    private var previousApp: NSRunningApplication?
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -2713,13 +2620,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             next: { [weak self] in self?.mediaCommand("next track") },
             previous: { [weak self] in self?.mediaCommand("previous track") },
             expand: { [weak self] in self?.expand() },
-            openSearch: { [weak self] in self?.openSearch() },
-            closeSearch: { [weak self] in self?.closeSearch() },
+            toggleClipboard: { [weak self] in
+                self?.model.now = Date(); self?.model.hoverClip = nil; self?.model.showingClipboard.toggle()
+            },
             openSiri: { [weak self] in self?.openSiri() },
-            open: { [weak self] r in self?.open(r) },
-            queryChanged: { [weak self] q in self?.runSearch(q) },
-            moveSelection: { [weak self] d in self?.moveSelection(d) },
-            openSelected: { [weak self] in self?.openSelected() },
+            copyClip: { [weak self] c in self?.copyClip(c) },
             undoPause: { [weak self] in self?.undoPause() },
             openPlayer: { [weak self] in self?.openPlayer() },
             seek: { [weak self] f in self?.seek(to: f) })
@@ -2744,8 +2649,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         placeOnNotchScreen()
         NotificationCenter.default.addObserver(self, selector: #selector(placeOnNotchScreen),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(panelLostFocus),
-                                               name: NSWindow.didResignKeyNotification, object: panel)
 
         // Pointer tracking (cheap polling of the pointer position; needs no permissions).
         let pointer = Timer(timeInterval: 0.06, target: self, selector: #selector(trackPointer), userInfo: nil, repeats: true)
@@ -2769,7 +2672,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
         updateOutputInfo()
         startMusicWatch()
-        registerHotKey()
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.audioTap.isRunning else { return }
@@ -2837,16 +2739,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // While open, a click anywhere else closes it at once (only watched while it's open;
         // the click still goes to whatever you clicked).
-        if state == .expanded, outsideClickMonitor == nil {
+        let open = state == .expanded || state == .clipboard
+        if open, outsideClickMonitor == nil {
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
                 self?.clickedOutside()
             }
-        } else if state != .expanded, let m = outsideClickMonitor {
+        } else if !open, let m = outsideClickMonitor {
             NSEvent.removeMonitor(m); outsideClickMonitor = nil
         }
 
         switch state {
-        case .expanded:
+        case .expanded, .clipboard:
             if inside { leftSince = nil }
             else if leftSince == nil { leftSince = Date() }
             else if !outputMenuOpen, !SongProgressView.dragging, Date() > holdOpenUntil,
@@ -2864,14 +2767,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 hoverSince = nil
                 if model.lifted { model.lifted = false }
             }
-        case .search:
-            // Not in use and the pointer isn't on it: close after 3 s (8 s once something is typed,
-            // so there's time to read the results), back to the app you were in.
-            let idleLimit = model.query.isEmpty ? searchIdleClose : searchIdleCloseTyped
-            if inside { searchActiveAt = Date() }
-            else if Date().timeIntervalSince(searchActiveAt) > idleLimit { closeSearch() }
-            hoverSince = nil
-            if model.lifted { model.lifted = false }
         default:
             hoverSince = nil
             if model.lifted { model.lifted = false }
@@ -2881,8 +2776,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var outsideClickMonitor: Any?
 
     private func clickedOutside() {
-        guard model.state == .expanded, !outputMenuOpen, !SongProgressView.dragging, Date() > holdOpenUntil,
-              !islandRect(.expanded).insetBy(dx: -6, dy: -6).contains(NSEvent.mouseLocation) else { return }
+        guard [.expanded, .clipboard].contains(model.state), !outputMenuOpen, !SongProgressView.dragging, Date() > holdOpenUntil,
+              !islandRect(model.state).insetBy(dx: -6, dy: -6).contains(NSEvent.mouseLocation) else { return }
         model.expanded = false; leftSince = nil
     }
 
@@ -2894,122 +2789,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMusic()
     }
 
-    // MARK: Search
+    // MARK: Clipboard history
 
-    private func registerHotKey() {
-        // ⌥Space opens search from anywhere (Carbon hot keys need no permissions).
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, ctx in
-            guard let ctx else { return noErr }
-            let me = Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue()
-            DispatchQueue.main.async { me.model.searching ? me.closeSearch() : me.openSearch() }
-            return noErr
-        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
-        let id = EventHotKeyID(signature: OSType(0x49534C44), id: 1)   // 'ISLD'
-        hotKeyStatus = RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
-    }
-
-    private func openSearch() {
-        guard screen != nil else { return }
-        let front = NSWorkspace.shared.frontmostApplication
-        if front?.bundleIdentifier != Bundle.main.bundleIdentifier { previousApp = front }
-        model.expanded = false
-        model.query = ""
-        model.results = []
-        model.selected = 0
-        model.searching = true
-        searchActiveAt = Date()
-        searchEngine.refreshApps()                  // apps installed since last time
-        if searchKeyMonitor == nil {
-            // Any key in the search bar counts as use (← →, ⌘A, Shift…), not just ones that change the text.
-            searchKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] e in
-                self?.searchActiveAt = Date()
-                return e
-            }
+    /// Called every second: picks up anything newly copied (a cheap counter check otherwise).
+    private func checkClipboard() {
+        guard let item = clipWatcher.poll() else { return }
+        // The same thing copied again moves to the top instead of showing twice.
+        var list = model.clips.filter { old in
+            guard old.kind == item.kind else { return true }
+            return item.kind == .image ? old.data != item.data : old.text != item.text
         }
-        panel.allowsKey = true
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKey()
-        focusSearchField(attempts: 6)
+        list.insert(item, at: 0)
+        model.clips = Array(list.prefix(model.clipLimit))
     }
 
-    /// The field appears with the animation, so retry briefly until it exists.
-    private func focusSearchField(attempts: Int) {
-        if let field = findField(in: host) {
-            panel.makeFirstResponder(field)
-        } else if attempts > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.focusSearchField(attempts: attempts - 1) }
-        }
-    }
-
-    private func findField(in view: NSView) -> NSTextField? {
-        if let f = view as? NSTextField, f.identifier?.rawValue == "islandSearch" { return f }
-        for sub in view.subviews { if let f = findField(in: sub) { return f } }
-        return nil
-    }
-
-    private func closeSearch(restoreFocus: Bool = true) {
-        guard model.searching else { return }
-        searchEngine.cancel()                       // stop a Spotlight query still running
-        if let searchKeyMonitor { NSEvent.removeMonitor(searchKeyMonitor) }
-        searchKeyMonitor = nil                      // key watcher only lives while search is open
-        model.searching = false
-        model.query = ""
-        model.results = []
-        panel.allowsKey = false
-        panel.resignKey()
-        if restoreFocus { previousApp?.activate() }
-        previousApp = nil
-    }
-
-    @objc private func panelLostFocus() {
-        // Clicking anywhere else closes search, like Spotlight.
-        if model.searching { closeSearch(restoreFocus: false) }
-    }
-
-    private func runSearch(_ q: String) {
-        searchActiveAt = Date()                     // typing keeps it open
-        model.query = q
-        searchEngine.search(q) { [weak self] results in
-            guard let self, self.model.query == q else { return }
-            self.model.results = results
-            self.model.selected = 0
-        }
-    }
-
-    private func moveSelection(_ delta: Int) {
-        let count = min(model.results.count, 6)
-        searchActiveAt = Date()
-        guard count > 0 else { return }
-        model.selected = (model.selected + delta + count) % count
-    }
-
-    private func openSelected() {
-        guard model.selected < model.results.count else { return }
-        open(model.results[model.selected])
-    }
-
-    private func open(_ r: SearchResult) {
-        switch r.kind {
-        case .calc:
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(String(r.name.dropFirst(2)), forType: .string)
-            closeSearch()
-            show(Notice(symbol: "doc.on.doc", tint: .orange, title: "Copied", subtitle: "",
-                        trailing: String(r.name.dropFirst(2)), trailingTint: .orange), for: 2)
-        case .app:
-            closeSearch(restoreFocus: false)
-            if let url = r.url { NSWorkspace.shared.openApplication(at: url, configuration: .init()) }
-        case .file, .web:
-            closeSearch(restoreFocus: false)
-            if let url = r.url { NSWorkspace.shared.open(url) }
-        }
+    /// Puts an old item back on the clipboard (ready for ⌘V) and moves it to the top.
+    private func copyClip(_ c: ClipItem) {
+        clipWatcher.write(c)
+        var list = model.clips.filter { $0.id != c.id }
+        var top = c; top.date = Date()      // same id, so the row doesn't flash as a new one
+        list.insert(top, at: 0)
+        model.clips = list
+        model.expanded = false; leftSince = nil
+        show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Copied", subtitle: "",
+                    trailing: "⌘V to paste", trailingTint: .gray), for: 2)
     }
 
     // MARK: Siri
 
     private func openSiri() {
-        closeSearch(restoreFocus: false)
         model.expanded = false
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Siri.app"),
                                            configuration: .init())
@@ -3022,6 +2830,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func everySecond() {
         ticks += 1
         recheckAway()
+        checkClipboard()
 
         let now = Date()
         // The elapsed time and progress bar tick by themselves (Core Animation), so the island is
@@ -3169,13 +2978,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var outputMenuOpen = false
     /// Test hook "hold": keep the open island open a few seconds without the pointer on it.
     private var holdOpenUntil = Date.distantPast
-    /// Last sign of use of the search bar (opened, typed, ↑↓). It closes 3 s after that (8 s when
-    /// there's a query) unless the
-    /// pointer is resting on it.
-    private var searchActiveAt = Date.distantPast
-    private let searchIdleClose: TimeInterval = 3
-    private let searchIdleCloseTyped: TimeInterval = 8
-    private var searchKeyMonitor: Any?
 
     /// iPhone-style AirPlay menu: pick where the sound plays.
     private func showOutputMenu() {
@@ -3695,14 +3497,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showSettings(_ event: NSEvent) {
         // The options (Live Music Bars, Turn Off) only on the open island — a right-click on the
         // closed island does nothing, so they can't be hit by accident.
-        guard model.state == .expanded else { return }
+        guard [.expanded, .clipboard].contains(model.state) else { return }
         let menu = NSMenu()
         let live = NSMenuItem(title: "Live Music Bars (listens to the music)", action: #selector(toggleLiveBars),
                               keyEquivalent: "")
         live.state = liveBars ? .on : .off
         let off = NSMenuItem(title: "Turn Off Dynamic Island", action: #selector(turnOff), keyEquivalent: "")
-        for item in [live, off] { item.target = self }
+        let clear = NSMenuItem(title: "Clear Clipboard History", action: #selector(clearClips), keyEquivalent: "")
+        clear.isEnabled = !model.clips.isEmpty
+        for item in [live, clear, off] { item.target = self }
         menu.addItem(live)
+        menu.addItem(clear)
         menu.addItem(.separator())
         menu.addItem(off)
         outputMenuOpen = true                       // keep the island open while the menu is up
@@ -3710,6 +3515,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         outputMenuOpen = false
         leftSince = nil
     }
+
+    @objc private func clearClips() { model.clips = [] }
 
     @objc private func toggleLiveBars() {
         UserDefaults.standard.set(!liveBars, forKey: "liveBars")
@@ -3758,7 +3565,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard was != screenAway else { return }
         panel.animator().alphaValue = screenAway ? 0 : 1
         if screenAway {
-            closeSearch(restoreFocus: false)         // don't leave an invisible search catching keys
             audioTap.stop()                          // music bars stop listening
             stopLoudnessProbes()                     // video check stops listening
             WaveformDriver.shared.setLive(false)
@@ -3776,7 +3582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch what {
         case "expand": expand()
         case "collapse": model.expanded = false; leftSince = nil
-        case "search": openSearch()
+        case "clipboard": holdOpenUntil = Date().addingTimeInterval(4); expand(); model.showingClipboard = true
         case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                                      trailing: "\(b.percent)%", trailingTint: .green), for: 3)
         case "unplug": show(Notice(symbol: "battery.75percent", tint: islandWhite, title: "On Battery", subtitle: "",
@@ -3795,14 +3601,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  subtitle: "", trailing: "100%", trailingTint: .green), for: 3)
         case "headphones": show(Notice(symbol: "airpodspro", tint: islandWhite, title: "Connected",
                                        subtitle: "Pavan's AirPods Pro", trailing: "80%", trailingTint: .green), for: 4)
-        case "close": closeSearch(restoreFocus: false)
+        case "close": model.showingClipboard = false
         case "stall":   // simulate a stuck listener: point it at a running but silent process
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "status":
             let dl = model.download.map { "download=\($0.name)|app=\($0.appIcon != nil)|tint=\($0.appTint.map { String(format: "%.2f,%.2f,%.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "blue") " } ?? ""
             let np = model.nowPlaying
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
-            let text = dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
@@ -3824,7 +3630,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "tap:playpause": mediaCommand("playpause")
         case "tap:next": mediaCommand("next track")
         case "tap:previous": mediaCommand("previous track")
-        case "tap:search": openSearch()
+        case "tap:clipboard": model.showingClipboard.toggle()
+        case _ where what.hasPrefix("tap:clip"): if let i = Int(what.dropFirst(8)), i < model.clips.count { copyClip(model.clips[i]) }
         case "tap:openplayer": openPlayer()
         case "resumehint":       // preview the hint
             if let np = model.nowPlaying {
@@ -3862,9 +3669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
         case "reset": model.expanded = false
-            closeSearch(restoreFocus: false)
-        default:
-            if what.hasPrefix("query:") { runSearch(String(what.dropFirst(6))) }
+        default: break
         }
     }
 }
