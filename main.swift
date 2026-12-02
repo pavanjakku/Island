@@ -76,7 +76,8 @@ struct ClipItem: Identifiable, Equatable {
     var sourceIcon: NSImage? = nil
     /// Something that can be opened: a web link, or files (shown in Finder).
     var canOpen: Bool { kind == .link || kind == .files }
-    static func == (a: ClipItem, b: ClipItem) -> Bool { a.id == b.id }
+    // id + what can change on an item (pin, time); comparing image data every redraw would cost a lot.
+    static func == (a: ClipItem, b: ClipItem) -> Bool { a.id == b.id && a.pinned == b.pinned && a.date == b.date }
 }
 
 enum IslandState: Equatable { case idle, compact, notice, expanded, clipboard }
@@ -628,7 +629,7 @@ struct IslandView: View {
                 // Three rows show; the rest scroll (newest at the top).
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
-                        ForEach(m.clips.prefix(m.clipLimit)) { c in
+                        ForEach(m.clips) { c in
                             ClipRow(item: c, now: m.now, hover: m.hoverClip == c.id,
                                     onDelete: { actions.deleteClip(c) },
                                     onPin: { actions.pinClip(c) },
@@ -670,12 +671,11 @@ struct ClipRow: View {
         HStack(spacing: 10) {
             ZStack(alignment: .bottomTrailing) {
             Group {
-                if let img = item.image {
+                if item.kind == .files, let icon = item.image {
+                    Image(nsImage: icon).resizable().frame(width: 22, height: 22)
+                } else if let img = item.image {
                     Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
                         .frame(width: 22, height: 22).clipShape(RoundedRectangle(cornerRadius: 4))
-                } else if item.kind == .files, let first = item.text.split(separator: "\n").first {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: String(first))).resizable()
-                        .frame(width: 22, height: 22)
                 } else {
                     Image(systemName: item.kind == .link ? "link" : "text.alignleft")
                         .font(.system(size: 12, weight: .medium)).foregroundColor(.gray)
@@ -734,7 +734,7 @@ struct ClipRow: View {
         default:
             // First line that has something on it, spaces squeezed.
             let line = item.text.split(whereSeparator: \.isNewline).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            return String(line ?? "").trimmingCharacters(in: .whitespaces)
+            return String((line ?? "").prefix(200)).trimmingCharacters(in: .whitespaces)
         }
     }
 
@@ -1835,16 +1835,24 @@ final class ClipboardWatcher {
         let now = Date()
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
-            return ClipItem(kind: .files, text: urls.map(\.path).joined(separator: "\n"), image: nil, date: now)
+            let icon = NSWorkspace.shared.icon(forFile: urls[0].path)   // looked up once, not on every redraw
+            return ClipItem(kind: .files, text: urls.map(\.path).joined(separator: "\n"), image: icon, date: now)
         }
+        let hasImage = types.contains(NSPasteboard.PasteboardType.png.rawValue) || types.contains(NSPasteboard.PasteboardType.tiff.rawValue)
         if let text = pb.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             guard text.utf8.count <= maxTextBytes else { return nil }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let isLink = !trimmed.contains(where: \.isWhitespace) &&
                 (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"))
+            // A browser's "Copy Image" puts the picture plus its web address: that's an image copy.
+            if isLink, hasImage, let img = readImage(now) { return img }
             let rtf = pb.data(forType: .rtf).flatMap { $0.count <= maxTextBytes ? $0 : nil }
             return ClipItem(kind: isLink ? .link : .text, text: text, image: nil, rtf: rtf, date: now)
         }
+        return readImage(now)
+    }
+
+    private func readImage(_ now: Date) -> ClipItem? {
         for type in [NSPasteboard.PasteboardType.png, .tiff] {
             guard let data = pb.data(forType: type) else { continue }
             guard data.count <= maxImageBytes, let thumb = Self.thumbnail(data) else { return nil }
@@ -1852,6 +1860,9 @@ final class ClipboardWatcher {
         }
         return nil
     }
+
+    /// The same thing was copied again and an existing item (a pinned one) stands for it.
+    func markCurrent(_ c: ClipItem) { if pb.changeCount == lastCount { currentID = c.id } }
 
     /// A 44 px preview made straight from the file data (ImageIO), without decoding the full picture.
     static func thumbnail(_ data: Data) -> NSImage? {
@@ -2910,7 +2921,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Copying a pinned item again leaves it where it's pinned; otherwise the same thing copied
         // again moves to the top instead of showing twice.
-        if !model.clips.contains(where: { $0.pinned && same($0) }) {
+        if let pinned = model.clips.first(where: { $0.pinned && same($0) }) {
+            clipWatcher.markCurrent(pinned)
+        } else {
             var list = model.clips.filter { $0.pinned || !same($0) }
             list.insert(item, at: model.clips.filter(\.pinned).count)
             model.clips = model.arrange(list)
@@ -2976,14 +2989,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var item = list.remove(at: i)
         item.pinned.toggle()
         if item.pinned {
-            guard list.filter(\.pinned).count < model.pinLimit else { return }   // full: stays unpinned
+            guard list.filter(\.pinned).count < model.pinLimit else { NSSound.beep(); return }   // full: stays unpinned
             list.insert(item, at: list.filter(\.pinned).count)                    // last of the pinned
         } else {
             let firstLoose = list.firstIndex { !$0.pinned && $0.date < item.date } ?? list.count
             list.insert(item, at: firstLoose)                                       // back by its date
         }
         model.clips = model.arrange(list)
-        holdOpenUntil = Date().addingTimeInterval(0.3)
+        holdOpenUntil = max(holdOpenUntil, Date().addingTimeInterval(0.3))
     }
 
     /// A link opens in the browser; files are shown selected in Finder.
@@ -3016,12 +3029,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clipWatcher.clearIfCurrent(c)
         model.clips.removeAll { $0.id == c.id }
         if model.hoverClip == c.id { model.hoverClip = nil }
-        holdOpenUntil = Date().addingTimeInterval(0.3)   // the list shrinking mustn't count as the pointer leaving
+        holdOpenUntil = max(holdOpenUntil, Date().addingTimeInterval(0.3))   // the list shrinking mustn't count as the pointer leaving
     }
 
-    /// Puts an old item back on the clipboard (ready for ⌘V) and moves it to the top.
-    /// ⌥-click copies only the plain text (no formatting).
+    /// Clicking a row: puts it on the clipboard, moves it to the top and pastes it into the app
+    /// you're typing in. ⌥-click pastes only the plain text (no formatting).
     private func copyClip(_ c: ClipItem, plain: Bool = false) {
+        let plain = plain && c.kind != .image     // a picture has no plain-text form
         clipWatcher.write(c, plain: plain)
         if !c.pinned {                        // pinned items keep their place
             var list = model.clips.filter { $0.id != c.id }
@@ -3030,8 +3044,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.clips = model.arrange(list)
         }
         model.expanded = false; leftSince = nil
-        show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Copied as Text" : "Copied",
-                    subtitle: "", trailing: "⌘V to paste", trailingTint: .gray, opensClipboard: true), for: 2)
+        // Island never takes focus, so the app you were typing in is still in front: press ⌘V there.
+        // That needs Accessibility permission; without it, it's just copied ("⌘V to paste").
+        if AXIsProcessTrusted() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { Self.pressPaste() }
+            show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Pasted as Text" : "Pasted",
+                        subtitle: "", trailing: Self.copiedPreview(c), trailingTint: .gray, opensClipboard: true), for: 1.5)
+        } else {
+            if !askedForPaste {      // once per launch: macOS shows its own "allow Accessibility" prompt
+                askedForPaste = true
+                AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+            }
+            show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Copied as Text" : "Copied",
+                        subtitle: "", trailing: "⌘V to paste", trailingTint: .gray, opensClipboard: true), for: 2)
+        }
+    }
+
+    private var askedForPaste = false
+
+    /// ⌘V to the front app. Its own event source, so a still-held ⌥ (from ⌥-click) isn't added
+    /// to it — ⌘⌥V in Finder would move files instead of copying them.
+    static func pressPaste() {
+        let src = CGEventSource(stateID: .privateState)
+        for down in [true, false] {
+            let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: down)
+            e?.flags = .maskCommand
+            e?.post(tap: .cghidEventTap)
+        }
     }
 
     // MARK: Siri
@@ -3848,7 +3887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let dl = model.download.map { "download=\($0.name)|app=\($0.appIcon != nil)|tint=\($0.appTint.map { String(format: "%.2f,%.2f,%.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "blue") " } ?? ""
             let np = model.nowPlaying
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
-            let text = dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
