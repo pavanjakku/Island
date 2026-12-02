@@ -126,6 +126,7 @@ final class IslandModel: ObservableObject {
             guard !expanded else { return }
             if showingClipboard { showingClipboard = false }   // opens on the player next time
             if hoverClip != nil { hoverClip = nil }            // no row left lit for next time
+            clipPointerY = nil; clipScrollY = 0
         }
     }
     @Published var lifted = false {        // pointer resting on the island
@@ -137,7 +138,9 @@ final class IslandModel: ObservableObject {
     /// The open island is showing clipboard history instead of the player.
     @Published var showingClipboard = false
     /// Pinned items first, then the rest newest first (at most `clipLimit` of those). Set with `arrange`.
-    @Published var clips: [ClipItem] = []
+    @Published var clips: [ClipItem] = [] {
+        didSet { relightClip() }     // pin / remove / a new copy moves rows under a still pointer
+    }
     let clipLimit = 8
     let pinLimit = 5
 
@@ -147,8 +150,25 @@ final class IslandModel: ObservableObject {
     }
     /// Rows visible at once; scroll for the rest.
     let clipVisible = 3
-    /// The clipboard row under the pointer (lit up).
+    /// The clipboard row under the pointer (lit up; its time turns into pin / open / ✕).
     @Published var hoverClip: UUID?
+    /// Where the pointer is in the list (nil = not over it) and how far the list is scrolled.
+    /// The lit row is worked out from these two, so it's right after scrolling, pinning or
+    /// removing, even if the pointer hasn't moved.
+    var clipPointerY: CGFloat? { didSet { relightClip() } }
+    var clipScrollY: CGFloat = 0 { didSet { if clipScrollY != oldValue { relightClip() } } }
+    let clipRowHeight: CGFloat = 34
+    /// The list's frame in the island's own view (top-left origin), for finding the row under the pointer.
+    var clipListFrame: CGRect = .zero
+
+    func relightClip() {
+        var lit: UUID? = nil
+        if let y = clipPointerY {
+            let i = Int(((y + clipScrollY) / clipRowHeight).rounded(.down))
+            if clips.indices.contains(i) { lit = clips[i].id }
+        }
+        if hoverClip != lit { hoverClip = lit }
+    }
 
     // Settings (right-click menu), remembered between launches.
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
@@ -635,9 +655,6 @@ struct IslandView: View {
                                     onPin: { actions.pinClip(c) },
                                     onOpen: { actions.openClip(c) })
                                 .contentShape(Rectangle())
-                                .onHover { inside in
-                                    if inside { m.hoverClip = c.id } else if m.hoverClip == c.id { m.hoverClip = nil }
-                                }
                                 .onTapGesture { actions.copyClip(c) }
                         }
                     }
@@ -645,11 +662,15 @@ struct IslandView: View {
                 // Rows reach 6 pt past the text on each side for their highlight; the scroll area
                 // must include that or it clips the highlight's edges.
                 .padding(.horizontal, -6)
-                .frame(height: CGFloat(min(m.clips.count, m.clipVisible)) * 34)
-                // Rows move under a still pointer while scrolling, so the lit row would be wrong.
-                .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y }) { _, _ in
-                    if m.hoverClip != nil { m.hoverClip = nil }
+                .frame(height: CGFloat(min(m.clips.count, m.clipVisible)) * m.clipRowHeight)
+                // The lit row comes from the pointer's spot + the scroll offset (see relightClip),
+                // so it follows scrolling instead of going dark until the pointer leaves the row.
+                .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }) { _, y in
+                    m.clipScrollY = y
                 }
+                // The pointer itself is followed by AppDelegate.trackPointer (SwiftUI's own hover
+                // misses a pointer that was already on a row when the island started taking it).
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { f in m.clipListFrame = f }
             }
             Spacer(minLength: 0)
         }
@@ -1861,6 +1882,8 @@ final class ClipboardWatcher {
         return nil
     }
 
+    func forgetCurrent() { currentID = nil }
+
     /// The same thing was copied again and an existing item (a pinned one) stands for it.
     func markCurrent(_ c: ClipItem) { if pb.changeCount == lastCount { currentID = c.id } }
 
@@ -2731,7 +2754,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             previous: { [weak self] in self?.mediaCommand("previous track") },
             expand: { [weak self] in self?.expand() },
             toggleClipboard: { [weak self] in
-                self?.model.now = Date(); self?.model.hoverClip = nil; self?.model.showingClipboard.toggle()
+                self?.model.now = Date(); self?.model.clipPointerY = nil; self?.model.clipScrollY = 0; self?.model.showingClipboard.toggle()
             },
             openSiri: { [weak self] in self?.openSiri() },
             copyClip: { [weak self] c in self?.copyClip(c, plain: NSEvent.modifierFlags.contains(.option)) },
@@ -2845,6 +2868,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Pointer: lift on hover, collapse when leaving
 
+    /// Lights the clipboard row under the pointer (its time turns into pin / open / ✕).
+    private func followClipPointer(_ p: NSPoint, inside: Bool) {
+        var y: CGFloat? = nil
+        if inside {
+            var q = host.convert(panel.convertPoint(fromScreen: p), from: nil)
+            if !host.isFlipped { q.y = host.bounds.height - q.y }       // SwiftUI frames are top-left
+            let f = model.clipListFrame
+            if f.contains(q) { y = q.y - f.minY }
+        }
+        if model.clipPointerY != y { model.clipPointerY = y }
+    }
+
     @objc private func trackPointer() {
         guard screen != nil else { return }
         let p = NSEvent.mouseLocation
@@ -2852,6 +2887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let inside = islandRect(state).insetBy(dx: -6, dy: -6).contains(p)
         if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
+        followClipPointer(p, inside: inside && state == .clipboard)
 
         // While open, a click anywhere else closes it at once (only watched while it's open;
         // the click still goes to whatever you clicked).
@@ -2910,6 +2946,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Called every second: picks up anything newly copied (a cheap counter check otherwise).
     private func checkClipboard() {
         guard var item = clipWatcher.poll() else { return }
+        if let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier,
+           Self.passwordApps.contains(where: { id.hasPrefix($0) }) {
+            clipWatcher.forgetCurrent()          // copied in a password app: never kept, never shown
+            return
+        }
         if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != Bundle.main.bundleIdentifier {
             item.source = app.localizedName
             // From the real bundle (a shortcut like /Applications/Safari.app would add an arrow badge).
@@ -2929,12 +2970,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.clips = model.arrange(list)
         }
         // Brief "Copied" in the wings, with what was copied (secret copies never get here).
-        if !model.expanded {
+        // Never over an alert (Paused with its undo, Resume, Low Battery…) or a full-screen video.
+        if !model.expanded, !model.videoFullScreen, model.notice == nil || model.notice?.opensClipboard == true {
             show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Copied", subtitle: "",
                         trailing: Self.copiedPreview(item), trailingTint: .gray,
                         trailingIcon: item.sourceIcon, opensClipboard: true), for: 2)   // icon of the app it came from
         }
     }
+
+    /// Copies made while one of these is in front are never kept, even if the app doesn't mark them secret.
+    static let passwordApps = ["com.apple.Passwords", "com.apple.keychainaccess", "com.1password", "com.agilebits",
+                               "com.bitwarden", "com.lastpass", "com.dashlane", "in.sinew.Enpass", "com.keepassium",
+                               "org.keepassxc", "com.nordpass", "com.proton.pass", "me.proton.pass"]
 
     /// A few words for the right wing: the text's start, a link's site, a file's name, or "Image".
     static func copiedPreview(_ c: ClipItem) -> String {
@@ -2954,7 +3001,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Opens the island straight on the clipboard list (clicking a "Copied" notice, or ⌥V).
     private func openClipboard() {
+        let alert = model.notice.flatMap { $0.opensClipboard ? nil : $0 }   // a real alert stays, as a row
         expand()
+        if let alert { model.notice = alert }
         model.now = Date()
         model.showingClipboard = true
     }
@@ -3011,11 +3060,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.expanded = false; leftSince = nil
     }
 
-    /// "Forget Copies After" (right-click): 0 = never. Pinned items are kept.
-    private var clipForget: TimeInterval { UserDefaults.standard.double(forKey: "clipForget") }
+    /// "Forget After" (right-click): 15 min, 1 h or 8 h (default). Pinned items are kept.
+    private var clipForget: TimeInterval {
+        let v = UserDefaults.standard.double(forKey: "clipForget")
+        // Not set, the old "Never" (0) or the old "1 Day": 8 Hours (copies are always forgotten).
+        guard v == 0 || v == 86400 else { return v }
+        UserDefaults.standard.set(28800.0, forKey: "clipForget")
+        return 28800
+    }
 
     private func forgetOldClips() {
-        guard clipForget > 0 else { return }
         let cutoff = Date().addingTimeInterval(-clipForget)
         let old = model.clips.filter { !$0.pinned && $0.date < cutoff }
         guard !old.isEmpty else { return }
@@ -3028,7 +3082,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func deleteClip(_ c: ClipItem) {
         clipWatcher.clearIfCurrent(c)
         model.clips.removeAll { $0.id == c.id }
-        if model.hoverClip == c.id { model.hoverClip = nil }
         holdOpenUntil = max(holdOpenUntil, Date().addingTimeInterval(0.3))   // the list shrinking mustn't count as the pointer leaving
     }
 
@@ -3044,19 +3097,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.clips = model.arrange(list)
         }
         model.expanded = false; leftSince = nil
+        let quiet = model.notice.map { !$0.opensClipboard } ?? false   // an alert is showing: leave it be
         // Island never takes focus, so the app you were typing in is still in front: press ⌘V there.
         // That needs Accessibility permission; without it, it's just copied ("⌘V to paste").
         if AXIsProcessTrusted() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { Self.pressPaste() }
-            show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Pasted as Text" : "Pasted",
-                        subtitle: "", trailing: Self.copiedPreview(c), trailingTint: .gray, opensClipboard: true), for: 1.5)
+            if !quiet { show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Pasted as Text" : "Pasted",
+                        subtitle: "", trailing: Self.copiedPreview(c), trailingTint: .gray, opensClipboard: true), for: 1.5) }
         } else {
             if !askedForPaste {      // once per launch: macOS shows its own "allow Accessibility" prompt
                 askedForPaste = true
                 AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
             }
-            show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Copied as Text" : "Copied",
-                        subtitle: "", trailing: "⌘V to paste", trailingTint: .gray, opensClipboard: true), for: 2)
+            if !quiet { show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Copied as Text" : "Copied",
+                        subtitle: "", trailing: "⌘V to paste", trailingTint: .gray, opensClipboard: true), for: 2) }
         }
     }
 
@@ -3753,20 +3807,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Settings (right-click)
 
     private func showSettings(_ event: NSEvent) {
-        // The options (Live Music Bars, Turn Off) only on the open island — a right-click on the
+        // The options only on the open island — a right-click on the
         // closed island does nothing, so they can't be hit by accident.
         guard [.expanded, .clipboard].contains(model.state) else { return }
         let menu = NSMenu()
-        let live = NSMenuItem(title: "Live Music Bars (listens to the music)", action: #selector(toggleLiveBars),
+        let live = NSMenuItem(title: "Live Music Bars", action: #selector(toggleLiveBars),
                               keyEquivalent: "")
         live.state = liveBars ? .on : .off
-        let off = NSMenuItem(title: "Turn Off Dynamic Island", action: #selector(turnOff), keyEquivalent: "")
-        let clear = NSMenuItem(title: "Clear Clipboard History", action: #selector(clearClips), keyEquivalent: "")
+        let off = NSMenuItem(title: "Turn Off", action: #selector(turnOff), keyEquivalent: "")
+        let clear = NSMenuItem(title: "Clear History", action: #selector(clearClips), keyEquivalent: "")
         clear.isEnabled = !model.clips.isEmpty
         // Forget copies after a while (pinned ones stay).
-        let forget = NSMenuItem(title: "Forget Copies After", action: nil, keyEquivalent: "")
+        let forget = NSMenuItem(title: "Forget After", action: nil, keyEquivalent: "")
         let sub = NSMenu()
-        for (title, secs) in [("Never", 0.0), ("15 Minutes", 900.0), ("1 Hour", 3600.0), ("1 Day", 86400.0)] {
+        for (title, secs) in [("15 Minutes", 900.0), ("1 Hour", 3600.0), ("8 Hours", 28800.0)] {
             let it = NSMenuItem(title: title, action: #selector(setClipForget(_:)), keyEquivalent: "")
             it.target = self
             it.representedObject = secs
@@ -3775,12 +3829,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         forget.submenu = sub
         for item in [live, clear, off] { item.target = self }
-        menu.addItem(live)
-        menu.addItem(.separator())
-        menu.addItem(clear)
-        menu.addItem(forget)
-        menu.addItem(.separator())
-        menu.addItem(off)
+        // Each page has its own menu: the clipboard list only its own options; the player page
+        // Live Music Bars and Turn Off.
+        if model.state == .clipboard {
+            menu.addItem(clear)
+            menu.addItem(forget)
+        } else {
+            menu.addItem(live)
+            menu.addItem(.separator())
+            menu.addItem(off)
+        }
         outputMenuOpen = true                       // keep the island open while the menu is up
         NSMenu.popUpContextMenu(menu, with: event, for: host)   // returns when the menu closes
         outputMenuOpen = false
@@ -3793,7 +3851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func setClipForget(_ item: NSMenuItem) {
-        UserDefaults.standard.set(item.representedObject as? Double ?? 0, forKey: "clipForget")
+        UserDefaults.standard.set(item.representedObject as? Double ?? 28800, forKey: "clipForget")
         forgetOldClips()
     }
 
