@@ -15,6 +15,7 @@ import CoreAudio
 import AudioToolbox
 import Accelerate
 import Carbon
+import Combine
 
 // MARK: - Model
 
@@ -235,31 +236,29 @@ struct IslandView: View {
         let size = m.size(for: state)
         // Closed: the notch's own curve. Open: ~30% of the height, between 14 and 30 pt — the
         // short search & Siri bar gets soft 14 pt corners without turning into a pill.
-        let radius: CGFloat = [.idle, .compact, .notice].contains(state) ? 10 : min(30, max(14, size.height * 0.3))
-
+        // The black island itself (its size and corners) is drawn and animated by Core Animation
+        // (IslandShape), with the same spring: SwiftUI only lays the content out once per change
+        // instead of on every frame of the spring (that was most of a notice's CPU). The content
+        // keeps its own size while it fades, and IslandShape's mask clips it to the island.
         ZStack(alignment: .top) {
             ZStack(alignment: .top) {
-                UnevenRoundedRectangle(bottomLeadingRadius: radius, bottomTrailingRadius: radius,
-                                       style: .continuous)
-                    .fill(Color.black)
                 content(state)
+                    .frame(width: size.width, height: size.height, alignment: .top)
                     .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
                     .id(state)
             }
-            .frame(width: size.width, height: size.height)
-            .clipped()
+            .animation(springy, value: state)
+            .animation(springy, value: m.notice)
+            .animation(springy, value: m.lifted)
+            .animation(springy, value: m.showsSongPeek)
+            .animation(springy, value: m.results.count)
+            .frame(width: size.width, height: size.height, alignment: .top)
             .contentShape(Rectangle())
             .onTapGesture {
                 if state == .notice, m.notice?.undoable == true { actions.undoPause() }   // "Paused" → play again
                 else if [.idle, .compact, .notice].contains(state) { actions.expand() }
             }
-
         }
-        .animation(springy, value: state)
-        .animation(springy, value: m.notice)
-        .animation(springy, value: m.lifted)
-        .animation(springy, value: m.showsSongPeek)
-        .animation(springy, value: m.results.count)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundColor(.white)
         .preferredColorScheme(.dark)
@@ -2395,6 +2394,55 @@ func setDefaultOutput(_ id: AudioObjectID) {
 
 // MARK: - Window that accepts clicks (and keys only while searching) without stealing focus
 
+/// The black island shape, animated by Core Animation with the same spring the content uses
+/// (response 0.42, damping 0.78). A twin layer masks the SwiftUI content to the same shape.
+final class IslandShape {
+    let backgroundView = NSView()
+    private let shape = CALayer()
+    let mask = CALayer()
+    private var current: (CGSize, CGFloat)?
+
+    init() {
+        backgroundView.wantsLayer = true
+        for l in [shape, mask] {
+            l.backgroundColor = NSColor.black.cgColor
+            l.anchorPoint = CGPoint(x: 0.5, y: 1)                       // grows down from the top centre
+            l.cornerCurve = .continuous
+            l.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]   // bottom corners only
+        }
+        backgroundView.layer?.addSublayer(shape)
+    }
+
+    /// Size and corner radius of the island now; animated with the spring unless `animated` is false.
+    func set(size: CGSize, radius: CGFloat, in canvas: CGSize, flippedMask: Bool, animated: Bool) {
+        if let c = current, c.0 == size, c.1 == radius { return }
+        current = (size, radius)
+        apply(shape, size: size, radius: radius, top: canvas.height, x: canvas.width / 2, animated: animated)
+        // The hosting view is flipped: its top is y = 0, so the mask hangs from there.
+        if flippedMask { mask.anchorPoint = CGPoint(x: 0.5, y: 0) }
+        apply(mask, size: size, radius: radius, top: flippedMask ? 0 : canvas.height, x: canvas.width / 2, animated: animated)
+    }
+
+    private func apply(_ l: CALayer, size: CGSize, radius: CGFloat, top: CGFloat, x: CGFloat, animated: Bool) {
+        let fromBounds = (l.presentation() ?? l).bounds
+        let fromRadius = (l.presentation() ?? l).cornerRadius
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        l.position = CGPoint(x: x, y: top)
+        l.bounds = CGRect(origin: .zero, size: size)
+        l.cornerRadius = radius
+        CATransaction.commit()
+        guard animated else { l.removeAllAnimations(); return }
+        for (key, from, to) in [("bounds", NSValue(rect: fromBounds), NSValue(rect: CGRect(origin: .zero, size: size))),
+                                ("cornerRadius", fromRadius as NSNumber, radius as NSNumber)] as [(String, Any, Any)] {
+            let a = CASpringAnimation(keyPath: key)
+            a.mass = 1; a.stiffness = 223.8; a.damping = 23.34          // SwiftUI .spring(0.42, 0.78)
+            a.fromValue = from; a.toValue = to
+            a.duration = a.settlingDuration
+            l.add(a, forKey: key)
+        }
+    }
+}
+
 final class IslandPanel: NSPanel {
     var allowsKey = false
     override var canBecomeKey: Bool { allowsKey }
@@ -2640,6 +2688,16 @@ final class LoudnessProbe {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = IslandModel()
+    private let islandShape = IslandShape()
+    private var shapeWatch: AnyCancellable?
+
+    /// Gives the Core Animation island the size and corners of what the island shows now.
+    private func syncShape(animated: Bool) {
+        let state = model.state
+        let size = model.size(for: state)
+        let radius: CGFloat = [.idle, .compact, .notice].contains(state) ? 10 : min(30, max(14, size.height * 0.3))
+        islandShape.set(size: size, radius: radius, in: canvas, flippedMask: host.isFlipped, animated: animated)
+    }
     private var panel: IslandPanel!
     private var host: IslandHostingView<IslandView>!
     private let media = MediaWatcher()
@@ -2730,9 +2788,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         host = IslandHostingView(rootView: IslandView(m: model, actions: actions))
         host.onRightClick = { [weak self] e in self?.showSettings(e) }
-        panel.contentView = host
+        // Black island (Core Animation) behind the SwiftUI content, which it also masks.
+        let container = NSView(frame: NSRect(origin: .zero, size: canvas))
+        container.wantsLayer = true
+        islandShape.backgroundView.frame = container.bounds
+        islandShape.backgroundView.autoresizingMask = [.width, .height]
+        host.frame = container.bounds
+        host.autoresizingMask = [.width, .height]
+        container.addSubview(islandShape.backgroundView)
+        container.addSubview(host)
+        host.wantsLayer = true
+        host.layer?.mask = islandShape.mask
+        panel.contentView = container
+        shapeWatch = model.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.syncShape(animated: true) }
+        }
 
         placeOnNotchScreen()
+        syncShape(animated: false)
         NotificationCenter.default.addObserver(self, selector: #selector(placeOnNotchScreen),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(panelLostFocus),
