@@ -2761,9 +2761,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerHotKey()
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, let b = self.audioTap.bundleID else { return }
+            guard let self, self.audioTap.isRunning else { return }
             self.audioTap.stop()
-            self.audioTap.start(bundleID: b)
+            self.updateAudioTap()                // same rules as always: not while locked / away
             self.lastLevelsAt = Date()
         }
 
@@ -3017,7 +3017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // not redrawn every second; `now` only refreshes occasionally for anything else that reads it.
         if ticks % 30 == 0 { model.now = now }
         // Music normally updates from Spotify/Music's own announcements; poll only as a backup,
-        // or every 2 s while the island is open so the progress bar stays exact.
+        // or every 4 s while the island is open so the progress bar stays exact.
         if (model.expanded && ticks % 4 == 0) || ticks % 30 == 0 { refreshMusic() }
         // Listener couldn't start (player not making sound yet): retry every 3 s while music plays.
         if !audioTap.isRunning, ticks % 3 == 0, liveBars, model.nowPlaying?.isPlaying == true { updateAudioTap() }
@@ -3239,12 +3239,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if var d = self.model.download ?? recent {
                 d.fraction = 1
                 if let t = d.total { d.bytes = t }          // show the full size as it closes
+                self.finishingCount += 1
                 self.downloadFinishing = true
                 self.model.download = d
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-                    self.downloadFinishing = false
-                    if let next = self.pendingDownload { self.model.download = next }
-                    self.pendingDownload = nil
+                // A second download finishing meanwhile waits its turn, so each notice gets its 3 s.
+                let delay = 0.7 + Double(self.finishingCount - 1) * 3
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    self.finishingCount -= 1
+                    if self.finishingCount == 0 {
+                        self.downloadFinishing = false
+                        if let next = self.pendingDownload { self.model.download = next }
+                        self.pendingDownload = nil
+                    }
                     self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Downloaded", subtitle: "",
                                      trailing: name, trailingTint: .white), for: 3)
                 }
@@ -3260,6 +3266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var customExpiry: Timer?
     private var downloadFinishing = false
+    private var finishingCount = 0
     private var pendingDownload: DownloadInfo?? = nil
     private var lastDownload: DownloadInfo?
     private var lastDownloadGone = Date.distantPast
@@ -3300,8 +3307,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) != nil ? symbolName : "bolt.fill"
             switch action {
             case "clear":
+                self.customExpiry?.invalidate(); self.customExpiry = nil
                 self.model.custom = nil
             case "done":
+                self.customExpiry?.invalidate(); self.customExpiry = nil
                 self.model.custom = nil
                 self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Done", subtitle: "",
                                  trailing: title, trailingTint: .white), for: 3)
@@ -3599,10 +3608,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if playing, let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                                kCGNullWindowID) as? [[String: Any]] {
                 let full = scr.frame.size
+                // The notch screen in window-list coordinates, so a full-screen video on another
+                // display doesn't count.
+                let displayID = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+                let notchBounds = displayID.map { CGDisplayBounds($0) }
                 on = list.contains { w in
                     guard (w[kCGWindowOwnerPID as String] as? Int32) == front.processIdentifier,
                           (w[kCGWindowLayer as String] as? Int) == 0,
                           let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+                    if let nb = notchBounds,
+                       !nb.contains(CGPoint(x: (b["X"] ?? 0) + (b["Width"] ?? 0) / 2, y: (b["Y"] ?? 0) + (b["Height"] ?? 0) / 2)) {
+                        return false
+                    }
                     // Full screen: as wide as the screen and as tall as it below the notch (or taller).
                     return (b["Width"] ?? 0) >= full.width - 1 && (b["Height"] ?? 0) >= full.height - model.notchHeight - 1
                 }
