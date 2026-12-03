@@ -285,6 +285,41 @@ final class IslandModel: ObservableObject {
     }
 }
 
+// MARK: - Watchdog
+
+/// If anything ever holds up Island's main thread for 20 s (a hung app, service or disk it asked
+/// something), Island quits and launchd starts it again at once (KeepAlive), instead of every
+/// feature staying frozen. Counts awake time only, so the Mac sleeping never trips it. Writes one
+/// line to Island.noindex/watchdog.log when it does.
+enum Watchdog {
+    private static let queue = DispatchQueue(label: "island.watchdog", qos: .utility)
+    private static var timer: DispatchSourceTimer?
+    private static var pingSent: UInt64?             // awake-time ns when the unanswered ping went out
+    static let limit: UInt64 = 20_000_000_000
+
+    static func start() {
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 2, repeating: 2, leeway: .seconds(1))
+        t.setEventHandler(handler: tick)
+        t.resume()
+        timer = t
+    }
+
+    private static func tick() {
+        let now = DispatchTime.now().uptimeNanoseconds   // stops while the Mac sleeps
+        if let sent = pingSent {
+            guard now - sent > limit else { return }
+            let line = "\(Date()) main thread held up for \((now - sent) / 1_000_000_000) s: restarting\n"
+            let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/watchdog.log")
+            if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile() }
+            else { try? line.write(to: url, atomically: true, encoding: .utf8) }
+            exit(3)
+        }
+        pingSent = now
+        DispatchQueue.main.async { queue.async { pingSent = nil } }
+    }
+}
+
 // MARK: - Helpers
 
 /// Event log for testing hover timing; only when
@@ -2302,7 +2337,7 @@ enum ClipSense {
         var rem = 0
         for ch in moved {
             guard let v = ch.isNumber ? ch.wholeNumberValue : (ch.isLetter ? Int(ch.asciiValue ?? 0) - 55 : nil) else { return false }
-            for d in String(v) { rem = (rem * 10 + Int(String(d))!) % 97 }
+            for d in String(v) { guard let n = d.wholeNumberValue else { return false }; rem = (rem * 10 + n) % 97 }
         }
         return rem == 1
     }
@@ -2651,29 +2686,39 @@ final class MediaWatcher {
 
 /// Reads and sets the built-in keyboard's backlight. CoreBrightness is a private framework, so
 /// everything is looked up at run time; if a macOS update changes it, the keys just do nothing.
+/// All of it runs on its own queue: a slow brightness service never holds up Island or your keys.
 final class KeyboardBacklight {
     private typealias GetF = @convention(c) (AnyObject, Selector, UInt64) -> Float
     private typealias GetB = @convention(c) (AnyObject, Selector, UInt64) -> Bool
     private typealias SetF = @convention(c) (AnyObject, Selector, Float, Int32, Bool, UInt64) -> Bool
+    private let queue = DispatchQueue(label: "island.backlight", qos: .userInitiated)
     private var client: NSObject?
     private var id: UInt64 = 0
     private var get: (GetF, Selector)?
     private var dimmedQ: (GetB, Selector)?
     private var suppressedQ: (GetB, Selector)?
+    private var set: (SetF, Selector)?
     private var target: (level: Double, at: Date)?    // the level just set: macOS reads the old one for a moment
     private var waitingSteps: Double?                 // presses while waiting for the light to wake: added up
-    private var set: (SetF, Selector)?
     /// The level last seen lit (while dimmed or kept off macOS reads 0). Kept across restarts.
     private var lastLit: Double {
         get { UserDefaults.standard.object(forKey: "keyboardLightLevel") as? Double ?? 0.5 }
         set { UserDefaults.standard.set(newValue, forKey: "keyboardLightLevel") }
     }
 
-    var available: Bool { client != nil && get != nil && set != nil }
+    /// Looks up the brightness service in the background; `ready(true)` on the main queue if it's there.
+    func prepare(_ ready: @escaping (Bool) -> Void) {
+        queue.async {
+            self.setUp()
+            let ok = self.client != nil && self.get != nil && self.set != nil
+            DispatchQueue.main.async { ready(ok) }
+        }
+    }
 
-    init() {
+    private func setUp() {
         guard dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW) != nil,
-              let cls = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type else { return }
+              let cls = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type,
+              cls.instancesRespond(to: NSSelectorFromString("copyKeyboardBacklightIDs")) else { return }
         let c = cls.init()
         guard let ids = c.perform(NSSelectorFromString("copyKeyboardBacklightIDs"))?.takeRetainedValue() as? [NSNumber],
               let first = ids.first else { return }
@@ -2700,12 +2745,16 @@ final class KeyboardBacklight {
     }
 
     /// Moves it by `step` from the level you set (snapped to that step, like macOS's own keys) and
-    /// hands back the new level.
+    /// hands back the new level on the main queue.
     /// - Pressed again within 1.5 s: from the level Island just set (macOS still reads the old one).
     /// - Dimmed after idle it reads 0 until the key you pressed wakes it: wait up to 0.4 s for that,
     ///   adding up any presses meanwhile.
     /// - Kept off by a bright room (no wake helps): the level last seen lit, straight away.
     func change(by step: Double, done: @escaping (Double) -> Void) {
+        queue.async { self.changeOnQueue(by: step, done: done) }
+    }
+
+    private func changeOnQueue(by step: Double, done: @escaping (Double) -> Void) {
         guard let c = client, let (f, sel) = set else { return }
         let size = abs(step)
         func apply(from level: Double, steps: Double) {
@@ -2713,7 +2762,7 @@ final class KeyboardBacklight {
             _ = f(c, sel, Float(new), 0, true, id)
             lastLit = new                      // 0 too: from off, the next press starts at 0
             target = (new, Date())
-            done(new)
+            DispatchQueue.main.async { done(new) }
         }
         if waitingSteps != nil { waitingSteps! += step; return }
         if let t = target, Date().timeIntervalSince(t.at) < 1.5 { apply(from: t.level, steps: step); return }
@@ -2733,9 +2782,9 @@ final class KeyboardBacklight {
                 apply(from: v > 0.001 ? v : lastLit, steps: steps)
                 return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { attempt() }
+            queue.asyncAfter(deadline: .now() + 0.05) { attempt() }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { attempt() }
+        queue.asyncAfter(deadline: .now() + 0.05) { attempt() }
     }
 }
 
@@ -3051,12 +3100,7 @@ final class BackupWatcher {
     }
 
     private static func run(_ args: [String]) -> String? {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/tmutil"); p.arguments = args
-        let out = Pipe(); p.standardOutput = out; p.standardError = out
-        guard (try? p.run()) != nil else { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(data: data, encoding: .utf8)
+        runTool("/usr/bin/tmutil", args, limit: 20).flatMap { String(data: $0, encoding: .utf8) }
     }
 }
 
@@ -3235,15 +3279,8 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
 
     /// The process that has a file open (asks lsof once per download).
     private static func pidHolding(_ url: URL) -> pid_t? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        p.arguments = ["-t", url.path]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        p.waitUntilExit()
+        guard let data = runTool("/usr/sbin/lsof", ["-t", url.path], limit: 5) else { return nil }
+        let out = String(data: data, encoding: .utf8) ?? ""
         return out.split(separator: "\n").first.flatMap { pid_t($0) }
     }
 
@@ -3356,17 +3393,28 @@ func isAppleBluetooth(named name: String) -> Bool {
     return bluetoothProps(named: name)?["device_vendorID"] as? String == "0x004C"
 }
 
-/// system_profiler's details for a connected Bluetooth device.
-func bluetoothProps(named name: String) -> [String: Any]? {
+/// Runs a helper program (tmutil, lsof, system_profiler) and returns what it printed. Gives up and
+/// stops it after `limit` seconds, so a stuck helper can't leave its feature waiting forever.
+/// Always called off the main thread.
+func runTool(_ path: String, _ args: [String], limit: Double) -> Data? {
     let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
-    p.arguments = ["SPBluetoothDataType", "-json"]
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
     let pipe = Pipe()
     p.standardOutput = pipe
     p.standardError = FileHandle.nullDevice
     guard (try? p.run()) != nil else { return nil }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + limit, execute: killer)
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()   // ends when it exits or is stopped
     p.waitUntilExit()
+    killer.cancel()
+    return p.terminationReason == .uncaughtSignal ? nil : data
+}
+
+/// system_profiler's details for a connected Bluetooth device.
+func bluetoothProps(named name: String) -> [String: Any]? {
+    guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15) else { return nil }
     guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let sections = json["SPBluetoothDataType"] as? [[String: Any]] else { return nil }
     for section in sections {
@@ -3379,15 +3427,7 @@ func bluetoothProps(named name: String) -> [String: Any]? {
 
 /// "L 84%  R 80%" style battery text for a connected Bluetooth device, or nil.
 func bluetoothBattery(named name: String) -> (text: String, lowest: Int)? {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
-    p.arguments = ["SPBluetoothDataType", "-json"]
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    p.standardError = FileHandle.nullDevice
-    guard (try? p.run()) != nil else { return nil }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
+    guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15) else { return nil }
     guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let sections = json["SPBluetoothDataType"] as? [[String: Any]] else { return nil }
     for section in sections {
@@ -3834,6 +3874,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Watchdog.start()
         try? FileManager.default.removeItem(at: Self.dragFolder)     // a dragged picture left from last time
         let actions = IslandActions(
             playPause: { [weak self] in self?.mediaCommand("playpause") },
@@ -3862,6 +3903,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        // Never in screen shares, recordings or screenshots (Zoom, Meet, Teams, FaceTime, QuickTime,
+        // ⇧⌘3…): others see the plain notch area. Test hook "capture:on" shows it until a restart.
+        panel.sharingType = .none
+        // Its menus too (right-click, output device): each menu window is hidden the moment it opens.
+        for name in [NSMenu.didBeginTrackingNotification, NSWindow.didChangeOcclusionStateNotification,
+                     NSWindow.didUpdateNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                self?.hideWindowsFromCapture(note.object as? NSWindow)    // a menu: every window
+            }
+        }
         // Above the menu bar: macOS draws its menu-bar tint at a high level, so lower levels look brown.
         // Highest level: macOS 27 draws its menu-bar tint above even screen-saver-level windows.
         // The window is transparent and click-through except where the island is drawn.
@@ -3914,7 +3965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shotWatcher.onShot = { [weak self] url in self?.addScreenshot(url) }
         clipWatcher.onRemote = { [weak self] item in self?.addRemoteCopy(item) }
         watchPasteKey()
-        watchBacklightKeys()
+        backlight.prepare { [weak self] ok in if ok { self?.watchBacklightKeys() } }
         shotWatcher.refresh()
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -4604,6 +4655,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: Hidden from screen sharing
+
+    private var capturable = false      // test hook "capture:on"
+    /// Every window Island has (the island, its menus) stays out of screen shares and screenshots.
+    /// Only Island's own windows: the notifications come from this app alone, so other apps are
+    /// never touched. Cheap when nothing changed (one comparison per window).
+    private func hideWindowsFromCapture(_ one: NSWindow? = nil) {
+        guard !capturable else { return }
+        if let w = one { if w.sharingType != .none { w.sharingType = .none }; return }
+        for w in NSApp.windows where w.sharingType != .none { w.sharingType = .none }
+    }
+
     // MARK: Keyboard backlight
 
     private let backlight = KeyboardBacklight()
@@ -4614,7 +4677,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// settings otherwise); every other key passes straight through, nothing is kept or logged.
     /// Uses the Accessibility permission Island already has; tries again until it's given.
     private func watchBacklightKeys() {
-        guard backlight.available, backlightTap == nil else { return }
+        guard backlightTap == nil else { return }
         let me = Unmanaged.passUnretained(self).toOpaque()
         let mask = CGEventMask(1) << 14          // NX_SYSDEFINED: media and brightness keys
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
@@ -5710,6 +5773,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let b = model.battery ?? BatteryInfo(percent: 80, charging: true, onAC: true)
         switch what {
         case "expand": expand()
+        case "freeze": Thread.sleep(forTimeInterval: 25)    // tests the watchdog: Island restarts itself
+        case "capture:on": capturable = true; panel.sharingType = .readOnly   // for test screenshots, until a restart
+        case "capture:off": capturable = false; hideWindowsFromCapture()
         case "kbup": changeBacklight(by: 1.0 / 32)       // changes your keyboard backlight
         case "kbdown": changeBacklight(by: -1.0 / 32)
         case "kblevel": showLevel(Notice(symbol: "light.max", tint: islandWhite, title: "Keyboard", subtitle: "",
