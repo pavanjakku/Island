@@ -127,7 +127,7 @@ Service: `~/Library/LaunchAgents/local.island.notch.plist`
 
 ## Final test (2026-12-03, v3.0 — final)
 
-Rechecked 2026-12-03 on the same Mac: all 22 alert kinds played and checked one by one (Charging, Full In, Battery, low Battery, Charged, Low Power, Claude Done / Needs You, drive Free / Ejected / Not Ejected, Offline, Online, Hotspot, backup ring and Done, download ring, iPad Extended / Mirroring / Disconnected, headphones), the open player and clipboard, long names scrolling and ending on their start (start and end frames pixel-identical), factory vs renamed names, number-only names, warnings not cut short, no text overlap between alerts. ~0.3% CPU idle, ~70–90 MB memory. The AirPlay maker lookup listens to the network only while a TV connects (stops 3 s after).
+Rechecked 2026-12-03 on the same Mac: all 22 alert kinds played and checked one by one (Charging, Full In, Battery, low Battery, Charged, Low Power, Claude Done / Needs You, drive Free / Ejected / Not Ejected, Offline, Online, Hotspot, backup ring and Done, download ring, iPad Extended / Mirroring / Disconnected, headphones), the open player and clipboard, long names scrolling and ending on their start (start and end frames pixel-identical), factory vs renamed names, number-only names, warnings not cut short, no text overlap between alerts. ~0.3% CPU idle; 34 MB memory (physical footprint, what Activity Monitor shows; peak 35 MB), unchanged after 18 alerts with scrolling names, the open player and clipboard (`ps` RSS reads ~90 MB because it also counts macOS's shared system libraries). The AirPlay maker lookup listens to the network only while a TV connects (stops 3 s after).
 
 First passed 2026-11-30 on a 14" MacBook Pro (M4), macOS 27.2, with Live Music Bars on and off:
 
