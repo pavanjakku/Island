@@ -16,6 +16,10 @@ import AudioToolbox
 import Accelerate
 import Carbon
 import UniformTypeIdentifiers
+import Network
+import CoreLocation
+import CoreWLAN
+import DiskArbitration
 
 /// Island text white. Pure white text on the island's true black blooms on the mini-LED screen.
 let islandWhiteLevel: CGFloat = 246.0 / 255   // a little brighter than menu bar text (237), softer than pure white
@@ -62,9 +66,14 @@ struct Notice: Equatable {
     var trailingIsApp = false            // Pasted/Dropped: "→ App", white and the size of the title (not a small preview)
     var undoable = false                 // clicking it undoes what it reports (resumes the music)
     var opensClipboard = false           // "Copied": clicking it opens the clipboard list
+    var opensApp: String? = nil          // bundle id: clicking it brings that app forward ("Claude · Done")
+    var urgent = false                   // a warning (Low Battery, Not Ejected): background news waits for it
 }
 
-struct BatteryInfo: Equatable { var percent: Int; var charging: Bool; var onAC: Bool }
+struct BatteryInfo: Equatable {
+    var percent: Int; var charging: Bool; var onAC: Bool
+    var minutesToFull: Int? = nil      // macOS's estimate while charging (nil while it's still working it out)
+}
 
 /// Something you copied. Kept in memory only (never written to disk, except a dragged picture
 /// for two minutes), cleared when Island restarts.
@@ -81,8 +90,10 @@ struct ClipItem: Identifiable, Equatable {
     var pinned = false        // kept at the top; never pushed out or forgotten
     var source: String? = nil // the app it was copied from
     var sourceIcon: NSImage? = nil
+    var sourcePath: String? = nil  // that app on disk, so its badge follows app updates
     var file: URL? = nil      // a screenshot saved as a file: where it is (↗ shows it in Finder)
     var expires: Date? = nil  // screenshots (5 min) and codes/cards/IBANs (1 min): gone from the list and clipboard
+    var shotScreen: String? = nil  // a whole-screen screenshot while several screens are on: "Mac", "iPad"…
     var color: NSColor? = nil // a colour code (#FF6A00, rgb(…), hsl(…)): shown as a swatch
     var mask: String? = nil   // cards and IBANs: shown hidden ("Card •••• 4242"), pasted in full
     /// Something that can be opened: a web link, files or a saved screenshot (shown in Finder).
@@ -92,9 +103,26 @@ struct ClipItem: Identifiable, Equatable {
 }
 
 enum IslandState: Equatable { case idle, compact, notice, expanded, clipboard }
-enum Activity: Equatable { case custom, download, music }
+enum Activity: Equatable { case custom, task, download, music }
+
+/// Something macOS is doing that takes a while: a Finder copy, a Time Machine backup.
+struct SystemTask: Equatable {
+    var title: String            // "Copying Movie.mov", "Backing Up"
+    var symbol: String
+    var fraction: Double?        // 0…1 when known
+    var tint: NSColor
+    var value: String { fraction.map { "\(Int(($0 * 100).rounded()))%" } ?? "" }
+}
 
 /// A file downloading in a browser (Chrome/Brave .crdownload, Safari .download, Firefox .part).
+/// A screen the Mac is connected to (an iPad with Sidecar, a monitor, an AirPlay TV) and how.
+struct ScreenLink: Equatable {
+    var name: String          // "iPad", "LG UltraFine", "Living Room"
+    var symbol: String        // ipad.landscape, display, airplayvideo
+    var mirroring: Bool       // showing the same picture as the Mac (else extending it)
+    var mode: String { mirroring ? "Mirroring" : "Extended" }
+}
+
 struct DownloadInfo: Equatable {
     var name: String
     var fraction: Double?        // 0…1 when the browser reports it, else nil
@@ -130,6 +158,7 @@ final class IslandModel: ObservableObject {
     @Published var battery: BatteryInfo?
     @Published var download: DownloadInfo?
     @Published var custom: CustomActivity?
+    @Published var task: SystemTask?                    // a Finder copy or Time Machine backup
     @Published var now = Date()
 
     @Published var expanded = false {
@@ -195,7 +224,10 @@ final class IslandModel: ObservableObject {
 
     /// Wing width beside the notch for what's showing (music is slimmer than % readouts).
     var activeWing: CGFloat { primary == .music ? musicWing : wing }
-    let noticeWing: CGFloat = 100   // alerts (charging, AirPods…) widen the closed island briefly
+    /// Alerts (charging, AirPods…) widen the closed island briefly, always by the same 104 pt a side
+    /// (room for "Low Power"). Every alert's words are chosen to fit (label ≤ 66 pt, value ≤ 88 pt at 13 pt); names that
+    /// don't (a long drive or network name) end in "…". Text is never shrunk.
+    let noticeWing: CGFloat = 104
     let hoverWing: CGFloat = 108    // pointer resting on the island during music: room for the song name (was 130)
 
     /// Pointer resting on the closed island while music shows: reveal title and artist.
@@ -207,13 +239,14 @@ final class IslandModel: ObservableObject {
         if videoFullScreen { return [] }          // watching full screen: no wings beside the notch
         var list: [Activity] = []
         if custom != nil { list.append(.custom) }
+        if task != nil { list.append(.task) }
         if download != nil { list.append(.download) }
         if showMusic, nowPlaying?.isPlaying == true { list.append(.music) }
         return list
     }
     var primary: Activity? { activities.first }
     /// Rows shown in the open island: an alert, your own activity, a download.
-    var activityRowCount: Int { (notice != nil ? 1 : 0) + (custom != nil ? 1 : 0) + (download != nil ? 1 : 0) }
+    var activityRowCount: Int { (notice != nil ? 1 : 0) + (custom != nil ? 1 : 0) + (task != nil ? 1 : 0) + (download != nil ? 1 : 0) }
 
     var state: IslandState {
         if expanded { return showingClipboard ? .clipboard : .expanded }
@@ -297,6 +330,7 @@ struct IslandActions {
     var undoPause: () -> Void
     var openPlayer: () -> Void
     var seek: (Double) -> Void
+    var openApp: (String) -> Void = { _ in }
 }
 
 // MARK: - Views
@@ -327,6 +361,7 @@ struct IslandView: View {
             .onTapGesture {
                 if state == .notice, m.notice?.undoable == true { actions.undoPause() }   // "Paused" → play again
                 else if state == .notice, m.notice?.opensClipboard == true { actions.openClipboard() }
+                else if state == .notice, let app = m.notice?.opensApp { actions.openApp(app) }
                 else if [.idle, .compact, .notice].contains(state) { actions.expand() }
             }
 
@@ -347,7 +382,7 @@ struct IslandView: View {
         case .compact: compact
         // Own identity per notice: a new one replaces the old instead of SwiftUI morphing the text
         // (that morph rendered off-screen and took ~60 MB of graphics memory for a moment).
-        case .notice: if let n = m.notice { noticeView(n).id(n.id) }
+        case .notice: if let n = m.notice { noticeView(n).id(n.id).transition(.swapNotice) }
         case .expanded: expanded
         case .clipboard: clipboard
         }
@@ -389,6 +424,20 @@ struct IslandView: View {
             compactRight(m.primary).frame(width: m.activeWing - 8, alignment: .trailing).padding(.trailing, 8)
         }
         .frame(height: m.notchHeight)
+        .id(activityKey)          // a different activity replaces this one; the same one just updates
+        .transition(.swap)
+    }
+
+    /// Which activity the wings show: changes when another one takes over (copy → backup,
+    /// download → music), not when the same one moves on (its %, the next song).
+    var activityKey: String {
+        switch m.primary {
+        case .task: return "task-" + (m.task?.symbol ?? "")
+        case .custom: return "custom-" + (m.custom?.title ?? "")
+        case .download: return "download"
+        case .music: return "music"
+        case nil: return "none"
+        }
     }
 
     @ViewBuilder func compactLeft(_ a: Activity?) -> some View {
@@ -399,6 +448,8 @@ struct IslandView: View {
                          icon: m.download?.appIcon)
         case .custom:
             if let c = m.custom { ProgressRing(fraction: c.fraction, symbol: c.symbol, tint: .cyan) }
+        case .task:
+            if let t = m.task { ProgressRing(fraction: t.fraction, symbol: t.symbol, tint: Color(nsColor: t.tint)) }
         case nil: EmptyView()
         }
     }
@@ -412,6 +463,8 @@ struct IslandView: View {
                                                   tint: downloadTint) }
         case .custom:
             if let c = m.custom { compactValue(customValue(c), tint: .cyan) }
+        case .task:
+            if let t = m.task { compactValue(t.value, tint: Color(nsColor: t.tint)) }
         case nil: EmptyView()
         }
     }
@@ -446,6 +499,11 @@ struct IslandView: View {
             activityRow(symbol: c.symbol, tint: .cyan, title: c.title, fraction: c.fraction,
                         value: customValue(c), fractionKnown: c.fraction != nil)
         }
+        if let t = m.task {
+            activityRow(symbol: t.symbol, tint: Color(nsColor: t.tint), title: t.title, fraction: t.fraction,
+                        value: t.value, fractionKnown: t.fraction != nil)
+                .id(t.symbol).transition(.swap)        // a copy row and a backup row don't morph
+        }
         if let d = m.download {
             activityRow(symbol: "arrow.down", tint: downloadTint,
                         title: d.count > 1 ? "\(d.name) +\(d.count - 1) more" : d.name,
@@ -477,8 +535,11 @@ struct IslandView: View {
         }
         .frame(height: 26)
         .contentShape(Rectangle())
-        .onTapGesture { if n.undoable { actions.undoPause() } }
-        .transition(.opacity)
+        .onTapGesture {
+            if n.undoable { actions.undoPause() }
+            else if let app = n.opensApp { actions.openApp(app) }   // "Claude · Done" → the app it ran in
+        }
+        .transition(.swap)
     }
 
     func activityRow(symbol: String, tint: Color, title: String, fraction: Double?, value: String,
@@ -504,18 +565,22 @@ struct IslandView: View {
     func noticeView(_ n: Notice) -> some View {
         HStack(spacing: 0) {
             HStack(spacing: 6) {
+                // Every icon sits in the same 22 pt box, so every label starts at the same place.
                 if let icon = n.leadingIcon {      // mirrors the app icon on the right side
                     Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
                         .iconEdge()
-                        .padding(.leading, -1)
+                        .frame(width: 22)
                 } else {
-                    Image(systemName: n.symbol).font(.system(size: 13, weight: .semibold)).foregroundColor(n.tint)
+                    // Battery symbols are twice as wide as the others: a size smaller fits them in the box.
+                    Image(systemName: n.symbol)
+                        .font(.system(size: n.symbol.hasPrefix("battery") ? 10.5 : 13, weight: .semibold))
+                        .foregroundColor(n.tint)
+                        .frame(width: 22)
                 }
-                Text(n.title).font(wingFont).lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                Text(n.title).font(wingFont).lineLimit(1).truncationMode(.tail)
             }
-            .frame(width: m.noticeWing - 12, alignment: .leading)
-            .padding(.leading, 12)
+            .frame(width: m.noticeWing - 9, alignment: .leading)
+            .padding(.leading, 9)                // + the box's 3 pt = the same 12 pt edge as the right side
             .offset(x: m.noticeShown ? 0 : -14)
             .opacity(m.noticeShown ? 1 : 0)
             Spacer(minLength: m.notchWidth)
@@ -526,7 +591,6 @@ struct IslandView: View {
                 let preview = n.opensClipboard && !n.trailingIsApp
                 Text(n.trailing).font(n.trailingIsApp ? wingFont : preview ? .system(size: wingPreviewSize) : wingValueFont)
                     .foregroundColor(n.trailingIsApp ? islandWhite : n.trailingTint).lineLimit(1).truncationMode(.tail)
-                    .minimumScaleFactor(preview ? 1 : 0.8)
                 if let icon = n.trailingIcon {
                     Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
                         .iconEdge()
@@ -551,7 +615,7 @@ struct IslandView: View {
             if m.showMusic, m.nowPlaying != nil { music }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, (m.showMusic && m.nowPlaying != nil) || m.download != nil || m.custom != nil || m.notice != nil ? 8 : 0)
+        .padding(.bottom, (m.showMusic && m.nowPlaying != nil) || m.download != nil || m.custom != nil || m.task != nil || m.notice != nil ? 8 : 0)
     }
 
     @ViewBuilder func artworkView(size: CGFloat, corner: CGFloat) -> some View {
@@ -800,7 +864,7 @@ struct ClipRow: View {
 
     private var label: String {
         switch item.kind {
-        case .image: return item.file != nil ? "Screenshot" : "Image"
+        case .image: return item.file == nil ? "Image" : item.shotScreen.map { "Screenshot · \($0)" } ?? "Screenshot"
         case .files:
             let names = item.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)).lastPathComponent }
             return names.count > 1 ? "\(names[0]) + \(names.count - 1) more" : (names.first ?? "File")
@@ -821,10 +885,25 @@ struct ClipRow: View {
     }
 }
 
+extension AnyTransition {
+    /// One thing replacing another on the same spot (a notice by the next notice, a copy ring by a
+    /// backup ring): the old one is gone in 0.08 s before the new one fades in, so the two never
+    /// overlap and look like one text morphing into the other.
+    static var swap: AnyTransition {
+        .asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.18).delay(0.08)),
+                    removal: .opacity.animation(.easeOut(duration: 0.08)))
+    }
+    /// The same for notices in the wings, whose label and value slide in by themselves.
+    static var swapNotice: AnyTransition {
+        .asymmetric(insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.08)))
+    }
+}
+
 extension View {
     /// A faint light rim that follows an app icon's own outline, so dark icons (TextEdit, Terminal,
-    /// Notes… with the Dark icon style) don't vanish into the island's black.
-    func iconEdge() -> some View { shadow(color: .white.opacity(0.5), radius: 0.7) }
+    /// Notes… with the Dark icon style) don't vanish into the island's black. Also 1 pt lower: macOS
+    /// icons keep room for a shadow under their tile, which otherwise sits ~1.25 pt above the text's centre.
+    func iconEdge() -> some View { shadow(color: .white.opacity(0.5), radius: 0.7).offset(y: 1) }
 }
 
 /// Small circular progress ring with a symbol inside (a short static arc when progress is unknown).
@@ -1783,9 +1862,7 @@ func waveformColor(for image: NSImage?) -> NSColor {
 
 /// An app's icon without the shortcut-arrow badge: on recent macOS some apps (Safari) are only a
 /// symlink in /Applications, and asking for the link's icon adds the arrow.
-func appIcon(atPath path: String) -> NSImage {
-    NSWorkspace.shared.icon(forFile: URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
-}
+func appIcon(atPath path: String) -> NSImage { AppIcons.shared.icon(atPath: path) }
 
 /// File size like Finder shows it ("104.9 MB"), but "0 KB" rather than "Zero KB".
 func sizeText(_ bytes: Int64) -> String {
@@ -1802,15 +1879,75 @@ func ambientControlColor(_ tint: NSColor) -> NSColor {
                    blue: t.blueComponent * 0.3 + 0.7, alpha: 1)       // 30% the song's colour, 70% white
 }
 
-/// The music app's icon for the player row (cached; it never changes).
-private var playerIcons: [String: NSImage] = [:]
+/// App icons, kept in memory and thrown away whenever apps change: an app installed, updated or
+/// removed in /Applications or ~/Applications, or the icon style switched (Light / Dark / Tinted).
+/// Whatever shows an icon then draws the current one, and a newly installed app's icon appears
+/// without restarting Island.
+final class AppIcons: NSObject {
+    static let shared = AppIcons()
+    static let changed = Notification.Name("local.island.appIconsChanged")
+    private var byPath: [String: NSImage] = [:]
+    private var stream: FSEventStreamRef?
+    private var pending: DispatchWorkItem?
+
+    /// The icon of the app at `path` (an alias or symlink is followed, so no arrow badge).
+    func icon(atPath path: String) -> NSImage {
+        let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        if let i = byPath[real] { return i }
+        let i = NSWorkspace.shared.icon(forFile: real)
+        byPath[real] = i
+        return i
+    }
+
+    /// The icon of an installed app, nil while it isn't installed.
+    func icon(bundleID: String) -> NSImage? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID).map { icon(atPath: $0.path) }
+    }
+
+    func start() {
+        let fm = FileManager.default
+        let folders = ["/Applications", fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+            .filter { fm.fileExists(atPath: $0) }
+        var ctx = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                       retain: nil, release: nil, copyDescription: nil)
+        stream = FSEventStreamCreate(nil, { _, info, _, _, _, _ in
+            guard let info else { return }
+            Unmanaged<AppIcons>.fromOpaque(info).takeUnretainedValue().somethingChanged()
+        }, &ctx, folders as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1.0,
+           FSEventStreamCreateFlags(kFSEventStreamCreateFlagNone))
+        if let stream {
+            FSEventStreamSetDispatchQueue(stream, .main)
+            FSEventStreamStart(stream)
+        }
+        // Icon style (System Settings → Appearance → Icon & widget style) and Light/Dark mode.
+        UserDefaults.standard.addObserver(self, forKeyPath: "AppleIconAppearanceTheme", options: [.new], context: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(somethingChanged),
+                                                            name: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
+    }
+
+    override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?,
+                               context: UnsafeMutableRawPointer?) {
+        DispatchQueue.main.async { self.somethingChanged() }
+    }
+
+    /// An install or update touches many files at once: wait until it has been quiet for 2 s.
+    @objc func somethingChanged() {
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.refresh() }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+
+    func refresh() {
+        byPath.removeAll()
+        NotificationCenter.default.post(name: Self.changed, object: nil)
+    }
+}
+
+/// The music app's icon for the player row.
 func playerIcon(_ app: String) -> NSImage {
-    if let i = playerIcons[app] { return i }
-    let id = app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
-    let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { appIcon(atPath: $0.path) }
+    AppIcons.shared.icon(bundleID: app == "Spotify" ? "com.spotify.client" : "com.apple.Music")
         ?? NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)!
-    playerIcons[app] = icon
-    return icon
 }
 
 /// Short everyday app names, so they fit beside the icon ("Brave Browser" → "Brave").
@@ -2337,6 +2474,219 @@ final class MediaWatcher {
     }
 }
 
+// MARK: - Finder copies (the progress Finder publishes on the files it's copying; no permission)
+
+final class FileCopyWatcher: @unchecked Sendable {   // used on the main queue only
+    var onChange: ((SystemTask?) -> Void)?
+    var onFinished: ((String) -> Void)?        // where it went: the destination folder or drive
+    private var copies: [ObjectIdentifier: (p: Progress, since: Date)] = [:]
+    private var tokens: [String: Any] = [:]       // one subscription per place a copy can land
+    private var poll: Timer?
+
+    func start() {
+        // Finder publishes a progress on each copy's destination, but a subscription only hears its own
+        // volume ("/" hears nothing), so: the home folder and every mounted volume, as they come and go.
+        watch(FileManager.default.homeDirectoryForCurrentUser)
+        for v in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
+        where v.path != "/" { watch(v) }
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] n in
+            if let v = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL { self?.watch(v) }
+        }
+        nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] n in
+            if let v = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL, let t = self?.tokens.removeValue(forKey: v.path) {
+                Progress.removeSubscriber(t)
+            }
+        }
+    }
+
+    private func watch(_ url: URL) {
+        guard tokens[url.path] == nil else { return }
+        // The kind and file arrive with the first update, not here, so every file progress is taken
+        // and update() leaves out the ones that turn out not to be copies.
+        tokens[url.path] = Progress.addSubscriber(forFileURL: url) { [weak self] p in
+            guard p.kind == .file else { return nil }
+            DispatchQueue.main.async { self?.added(p) }
+            return { DispatchQueue.main.async { self?.removed(p) } }
+        }
+    }
+
+    private static func isCopy(_ p: Progress) -> Bool {
+        let op = p.userInfo[.fileOperationKindKey] as? String ?? p.fileOperationKind?.rawValue
+        return op == nil || op == Progress.FileOperationKind.copying.rawValue || op == Progress.FileOperationKind.duplicating.rawValue
+    }
+
+    private func added(_ p: Progress) {
+        copies[ObjectIdentifier(p)] = (p, Date())
+        if poll == nil {
+            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.update() }
+            RunLoop.main.add(t, forMode: .common)
+            poll = t
+        }
+    }
+
+    private func removed(_ p: Progress) {
+        guard let c = copies.removeValue(forKey: ObjectIdentifier(p)) else { return }
+        // A real copy that finished (not cancelled), and long enough that you'd want to know.
+        if Self.isCopy(p), !p.isCancelled, p.fractionCompleted >= 0.99 || p.isFinished, Date().timeIntervalSince(c.since) > 2,
+           !copies.values.contains(where: { Self.isCopy($0.p) }) {
+            onFinished?(Self.destination(p.fileURL))
+        }
+        update()
+    }
+
+    private func update() {
+        let shown = copies.values.filter { Date().timeIntervalSince($0.since) > 1 && Self.isCopy($0.p) }   // quick copies: nothing
+        guard !copies.isEmpty else { poll?.invalidate(); poll = nil; onChange?(nil); return }
+        guard !shown.isEmpty else { onChange?(nil); return }      // downloads and the like are not shown here
+        let total = shown.reduce(Int64(0)) { $0 + max($1.p.totalUnitCount, 0) }
+        let done = shown.reduce(Int64(0)) { $0 + max($1.p.completedUnitCount, 0) }
+        let files = shown.reduce(0) { $0 + ($1.p.fileTotalCount ?? 1) }
+        let name = shown.count == 1 && files <= 1 ? shown[0].p.fileURL?.lastPathComponent : nil
+        onChange?(SystemTask(title: name.map { "Copying \($0)" } ?? "Copying \(files) items",
+                             symbol: "doc.on.doc.fill", fraction: total > 0 ? Double(done) / Double(total) : nil,
+                             tint: .systemBlue))
+    }
+
+    /// "T7" for a copy onto a drive, else the folder's name ("Documents").
+    static func destination(_ url: URL?) -> String {
+        guard let url else { return "" }
+        let folder = url.deletingLastPathComponent()
+        if let v = try? folder.resourceValues(forKeys: [.volumeURLKey, .volumeLocalizedNameKey, .volumeIsInternalKey]),
+           v.volumeIsInternal == false, let name = v.volumeLocalizedName { return name }
+        return folder.lastPathComponent
+    }
+}
+
+// MARK: - Drives (plugged in, ejected; disk images and network shares are left out)
+
+final class DriveWatcher {
+    var onMount: ((String, Int64?) -> Void)?           // name, free bytes
+    var onGone: ((String, Bool) -> Void)?              // name, ejected first (safe) or pulled out
+    private var names: [String: String] = [:]          // mount path → name, for drives only
+    private var ejecting: [String: Date] = [:]          // mount path → when an eject started
+
+    func start() {
+        for url in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
+        where Self.isDrive(url) {
+            names[url.path] = Self.name(url)
+        }
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] n in
+            guard let self, let url = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL, Self.isDrive(url) else { return }
+            let name = Self.name(url)
+            self.names[url.path] = name
+            let free = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage
+            self.onMount?(name, free)
+        }
+        nc.addObserver(forName: NSWorkspace.willUnmountNotification, object: nil, queue: .main) { [weak self] n in
+            if let url = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL { self?.ejecting[url.path] = Date() }
+        }
+        nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] n in
+            guard let self, let url = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL else { return }
+            // An eject counts only if it started just now: one that failed (a file was open) and a
+            // pull-out later must still say "Not Ejected". Disk images leave no mark behind either.
+            let ejectedAt = self.ejecting.removeValue(forKey: url.path)
+            guard let name = self.names.removeValue(forKey: url.path) else { return }
+            self.onGone?(name, ejectedAt.map { Date().timeIntervalSince($0) < 30 } ?? false)
+        }
+    }
+
+    private static func name(_ url: URL) -> String {
+        (try? url.resourceValues(forKeys: [.volumeLocalizedNameKey]))?.volumeLocalizedName ?? url.lastPathComponent
+    }
+
+    /// A USB/Thunderbolt drive or SD card: on this Mac, browsable, not built in, and not a disk image.
+    static func isDrive(_ url: URL) -> Bool {
+        guard let v = try? url.resourceValues(forKeys: [.volumeIsLocalKey, .volumeIsInternalKey, .volumeIsBrowsableKey,
+                                                         .volumeIsRootFileSystemKey]),
+              v.volumeIsLocal == true, v.volumeIsBrowsable == true, v.volumeIsRootFileSystem != true,
+              v.volumeIsInternal == false else { return false }
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
+              let d = DADiskCopyDescription(disk) as? [CFString: Any] else { return true }
+        let model = (d[kDADiskDescriptionDeviceModelKey] as? String ?? "").trimmingCharacters(in: .whitespaces)
+        let proto = d[kDADiskDescriptionDeviceProtocolKey] as? String ?? ""
+        return model != "Disk Image" && proto != "Virtual Interface"
+    }
+}
+
+// MARK: - Time Machine (reads `tmutil status`; only while a backup disk is set up)
+
+final class BackupWatcher {
+    var onChange: ((SystemTask?) -> Void)?
+    var onFinished: (() -> Void)?
+    private var configured = false
+    private var running = false
+    private var runningIsFake = false      // ./test.sh backup:… started it, not Time Machine
+    private var timer: Timer?
+    private var lastSetupCheck = Date.distantPast
+    private let queue = DispatchQueue(label: "island.backup")
+    var fakeUntil = Date.distantPast       // ./test.sh backup:… holds off the real tmutil for 30 s
+
+    func start() { tick() }
+
+    /// Look at Time Machine now instead of at the next scheduled check (after a test's fake backup).
+    func checkNow() { timer?.invalidate(); timer = nil; tick() }
+
+    private func tick() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            // Is a backup disk set up? Asked every 10 minutes (nothing else runs while there's none).
+            if Date().timeIntervalSince(self.lastSetupCheck) > 600 {
+                self.lastSetupCheck = Date()
+                let info = Self.run(["destinationinfo"]) ?? ""
+                self.configured = !info.isEmpty && !info.contains("No destinations")
+            }
+            let configured = self.configured
+            let status = configured ? Self.run(["status", "-X"]).flatMap(Self.parse) : nil
+            DispatchQueue.main.async {
+                if Date() > self.fakeUntil { self.apply(status) }
+                self.schedule(configured: configured)
+            }
+        }
+    }
+
+    private func schedule(configured: Bool) {
+        let wait: TimeInterval = running ? 5 : (configured ? 30 : 600)
+        timer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in self?.tick() }
+    }
+
+    /// running, fraction (nil while it's still preparing)
+    func apply(_ status: (running: Bool, fraction: Double?)?, fake: Bool = false) {
+        let now = status?.running ?? false
+        if now {
+            onChange?(SystemTask(title: "Backing Up", symbol: "clock.arrow.circlepath", fraction: status?.fraction,
+                                 tint: .systemGreen))
+        } else if running {
+            onChange?(nil)
+            if fake || !runningIsFake { onFinished?() }   // a test's backup just goes when the real state returns
+        }
+        running = now
+        runningIsFake = fake && now
+    }
+
+    static func parse(_ xml: String) -> (running: Bool, fraction: Double?)? {
+        guard let data = xml.data(using: .utf8),
+              let d = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
+        let running = (d["Running"] as? NSNumber)?.boolValue ?? (d["Running"] as? String == "1")
+        let progress = d["Progress"] as? [String: Any]
+        let pct = (progress?["Percent"] as? NSNumber)?.doubleValue ?? (progress?["Percent"] as? String).flatMap(Double.init)
+            ?? (d["Percent"] as? NSNumber)?.doubleValue
+        return (running, pct.flatMap { $0 >= 0 && $0 <= 1 ? $0 : nil })
+    }
+
+    private static func run(_ args: [String]) -> String? {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/tmutil"); p.arguments = args
+        let out = Pipe(); p.standardOutput = out; p.standardError = out
+        guard (try? p.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(data: data, encoding: .utf8)
+    }
+}
+
 // MARK: - Downloads (watches ~/Downloads; macOS asks once for access to the folder)
 
 final class DownloadWatcher: @unchecked Sendable {   // used on the main queue only
@@ -2593,9 +2943,11 @@ func readBattery() -> BatteryInfo? {
               (d[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType,
               let cur = d[kIOPSCurrentCapacityKey] as? Int, let max = d[kIOPSMaxCapacityKey] as? Int, max > 0
         else { continue }
+        let full = d[kIOPSTimeToFullChargeKey] as? Int ?? -1
         return BatteryInfo(percent: Int((Double(cur) / Double(max) * 100).rounded()),
                            charging: d[kIOPSIsChargingKey] as? Bool ?? false,
-                           onAC: (d[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue)
+                           onAC: (d[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue,
+                           minutesToFull: full > 0 ? full : nil)
     }
     return nil
 }
@@ -3129,7 +3481,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dragClip: { [weak self] c in self?.startDrag(c) },
             undoPause: { [weak self] in self?.undoPause() },
             openPlayer: { [weak self] in self?.openPlayer() },
-            seek: { [weak self] f in self?.seek(to: f) })
+            seek: { [weak self] f in self?.seek(to: f) },
+            openApp: { [weak self] id in self?.openApp(id) })
 
         panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -3152,6 +3505,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         placeOnNotchScreen()
         NotificationCenter.default.addObserver(self, selector: #selector(placeOnNotchScreen),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // Other screens (iPad, monitor, TV): every display change, mirrored ones included.
+        CGDisplayRegisterReconfigurationCallback({ _, flags, ctx in
+            guard !flags.contains(.beginConfigurationFlag), let ctx else { return }
+            let me = Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async { me.screensChanged() }
+        }, Unmanaged.passUnretained(self).toOpaque())
+        updateScreenLinks(announce: false)
 
         // Pointer tracking (cheap polling of the pointer position; needs no permissions).
         let pointer = Timer(timeInterval: 0.06, target: self, selector: #selector(trackPointer), userInfo: nil, repeats: true)
@@ -3172,6 +3532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startDownloadWatch()
         startCustomActivities()
         startLowPowerWatch()
+        startSystemWatch()
         startHeadphoneWatch()
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
         updateOutputInfo()
@@ -3225,6 +3586,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setFrame(NSRect(x: notchCenterX - canvas.width / 2, y: s.frame.maxY - canvas.height,
                               width: canvas.width, height: canvas.height), display: true)
         panel.orderFrontRegardless()
+    }
+
+    // MARK: Other screens
+
+    private var screenNames: [CGDirectDisplayID: String] = [:]   // remembered while a screen shows in NSScreen
+    private var links: [ScreenLink] = []
+    private var lastScreenAlert = "none"          // for ./test.sh screens
+    private var screenCheck: DispatchWorkItem?
+
+    /// macOS goes through a few in-between states while connecting or switching: look once it settles.
+    private func screensChanged() {
+        screenCheck?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.updateScreenLinks(announce: true) }
+        screenCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    /// Reads which other screens are connected and how; a short alert in the wings (only there) when one connects,
+    /// switches between mirroring and extending, or goes.
+    private func updateScreenLinks(announce: Bool) {
+        for s in NSScreen.screens {
+            if let id = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
+                screenNames[id] = s.localizedName
+            }
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16); var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return }
+        let before = links
+        let externals = ids.prefix(Int(count)).filter { CGDisplayIsBuiltin($0) == 0 }
+        links = externals.map { id in
+            // A screen mirrored from the start never shows in NSScreen, so macOS hasn't said its name:
+            // if it's the only one, it's the screen that was there before.
+            let name = screenNames[id] ?? (externals.count == 1 && before.count == 1 ? nil : "Display")
+            var l = Self.screenLink(name: name, mirroring: CGDisplayIsInMirrorSet(id) != 0)
+            if name == nil, let was = before.first { l.name = was.name; l.symbol = was.symbol }
+            return l
+        }
+        guard announce else { return }
+        // Matched by name: macOS gives a screen a new number each time it comes back (and Sidecar
+        // when switching mode), so numbers would make a reconnect look like a disconnect.
+        // Gone first, then new or switched, so the alert left showing is the latest news.
+        var unmatched = links
+        for l in before {
+            if let i = unmatched.firstIndex(where: { $0.name == l.name }) {
+                let n = unmatched.remove(at: i)
+                if n.mirroring != l.mirroring { announceScreen(n) }        // switched mode
+            } else {
+                announceScreenGone(l)
+                lastScreenAlert = "\(l.name) Disconnected at \(Date())"
+            }
+        }
+        unmatched.forEach(announceScreen)                                   // connected
+    }
+
+    private func announceScreenGone(_ l: ScreenLink) {
+        showWhenFree(Notice(symbol: l.symbol, tint: islandWhite, title: l.name, subtitle: "",
+                    trailing: "Disconnected", trailingTint: .gray), for: 3)
+    }
+
+    private func announceScreen(_ l: ScreenLink) {
+        showWhenFree(Notice(symbol: l.symbol, tint: islandWhite, title: l.name, subtitle: "", trailing: l.mode), for: 3)
+        lastScreenAlert = "\(l.name) \(l.mode) at \(Date())"
+    }
+
+    /// "Sidecar Display (AirPlay)" → iPad; "Living Room (AirPlay)" → Living Room, a TV; else the
+    /// monitor's own name ("Display" if macOS hasn't said it yet, e.g. mirrored from the start).
+    static func screenLink(name raw: String?, mirroring: Bool) -> ScreenLink {
+        let raw = raw ?? "Display"
+        if raw.localizedCaseInsensitiveContains("Sidecar") {
+            return ScreenLink(name: "iPad", symbol: "ipad.landscape", mirroring: mirroring)
+        }
+        if raw.hasSuffix(" (AirPlay)") {
+            return ScreenLink(name: String(raw.dropLast(10)), symbol: "airplayvideo", mirroring: mirroring)
+        }
+        return ScreenLink(name: raw, symbol: "display", mirroring: mirroring)
     }
 
     /// Screen rectangle the island occupies in a given state.
@@ -3427,6 +3863,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.source = app.localizedName
             // From the real bundle (a shortcut like /Applications/Safari.app would add an arrow badge).
             item.sourceIcon = app.bundleURL.map { appIcon(atPath: $0.path) } ?? app.icon
+            item.sourcePath = app.bundleURL?.path
         }
         addCopied(item)
     }
@@ -3454,7 +3891,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.text = clean
             item.rtf = nil                                  // its formatted copy still has the trackers
             clipWatcher.replaceText(clean, for: item)       // ⌘V pastes the clean link too
-            title = "Link Cleaned"
+            title = "Clean Link"            // fits the wing ("Link Cleaned" didn't)
         }
         func same(_ a: ClipItem) -> Bool {
             guard a.kind == item.kind else { return false }
@@ -3508,10 +3945,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.file = url
         item.expires = Date().addingTimeInterval(Self.shotLifetime)   // clicking it doesn't extend this
         item.source = "Screenshot"
-        item.sourceIcon = appIcon(atPath: "/System/Applications/Utilities/Screenshot.app")
+        item.sourcePath = "/System/Applications/Utilities/Screenshot.app"
+        item.sourceIcon = appIcon(atPath: item.sourcePath!)
+        // With several screens, ⇧⌘3 saves one picture per screen ("… .png", "… (2).png"): each row
+        // says which screen, and the Mac's own screen's picture is the one on top and on the clipboard.
+        let shot = Self.shotScreen(data)
+        item.shotScreen = shot?.name
+        let base = Self.shotBaseName(url)
+        let macSibling = model.clips.firstIndex { $0.file.map(Self.shotBaseName) == base && $0.shotScreen == "Mac" }
+        let behindMac = shot != nil && shot?.name != "Mac" && macSibling != nil
         let pinned = model.clips.filter(\.pinned).count
         var list = model.clips
-        list.insert(item, at: pinned)
+        list.insert(item, at: behindMac ? max(pinned, macSibling! + 1) : pinned)
         // At most 4 screenshots: the oldest unpinned ones go (the list is newest first).
         var extra = list.filter { $0.file != nil }.count - Self.shotLimit
         for old in list.reversed() where extra > 0 && old.file != nil && !old.pinned {
@@ -3520,6 +3965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             extra -= 1
         }
         model.clips = model.arrange(list)
+        if behindMac { return }        // the Mac screen's picture from the same moment stays on the clipboard
         // On the clipboard too, so ⌘V pastes it straight away. When its 5 minutes are up it leaves
         // the clipboard as well (if nothing else was copied since).
         clipWatcher.write(item)
@@ -3528,6 +3974,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         trailing: "Screenshot", trailingTint: .gray,
                         trailingIcon: item.sourceIcon, opensClipboard: true), for: 2)
         }
+    }
+
+    /// Which screen a whole-screen screenshot shows (its pixel size is that screen's), named for the
+    /// row: "Mac" for the built-in screen, "iPad" for Sidecar, else the display's name. Nil with one
+    /// screen, or for a picture of part of the screen.
+    static func shotScreen(_ data: Data) -> (name: String, screen: NSScreen)? {
+        guard NSScreen.screens.count > 1, let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int
+        else { return nil }
+        for s in NSScreen.screens {
+            let px = s.convertRectToBacking(s.frame).size
+            guard Int(px.width.rounded()) == w, Int(px.height.rounded()) == h else { continue }
+            let id = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+            if CGDisplayIsBuiltin(id) != 0 { return ("Mac", s) }
+            if s.localizedName.localizedCaseInsensitiveContains("Sidecar") { return ("iPad", s) }
+            return (s.localizedName, s)
+        }
+        return nil
+    }
+
+    /// "Screenshot … at 19.35.51 (2).png" → "Screenshot … at 19.35.51": the pictures of one ⇧⌘3.
+    static func shotBaseName(_ url: URL) -> String {
+        let name = url.deletingPathExtension().lastPathComponent
+        guard let r = name.range(of: #" \(\d+\)$"#, options: .regularExpression) else { return name }
+        return String(name[..<r.lowerBound])
     }
 
     /// Copies made while one of these is in front are never kept, even if the app doesn't mark them secret.
@@ -3686,19 +4158,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.expanded = false; leftSince = nil
         let quiet = model.notice.map { !$0.opensClipboard } ?? false   // an alert is showing: leave it be
         // Island never takes focus, so the app you were typing in is still in front: press ⌘V there.
-        // That needs Accessibility permission; without it, it's just copied ("⌘V to paste").
+        // That needs Accessibility permission; without it, it's just copied ("⌘V to Paste").
         if AXIsProcessTrusted() {
             islandPastedAt = Date()        // its ⌘V shouldn't show "Pasted" a second time
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { Self.pressPaste() }
             // The wings say where it went: the app in front (that's the one that gets the ⌘V).
             let target = NSWorkspace.shared.frontmostApplication
-            if !quiet { show(Self.moved(plain ? "Pasted as Text" : "Pasted", c, to: target), for: 1.5) }
+            if !quiet { show(Self.moved(plain ? "Plain Text" : "Pasted", c, to: target), for: 1.5) }
         } else {
             if !askedForPaste {      // once per launch: macOS shows its own "allow Accessibility" prompt
                 askedForPaste = true
                 AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
             }
-            if !quiet { show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Copied as Text" : "Copied",
+            if !quiet { show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: plain ? "Plain Text" : "Copied",
                         subtitle: "", trailing: "⌘V to paste", trailingTint: .gray, opensClipboard: true), for: 2) }
         }
     }
@@ -3960,7 +4432,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Notices
 
+    /// News nobody is waiting for (a copy or backup done, a drive, the network, a screen, Full In): it never
+    /// cuts a warning short. While one shows, the latest such news waits and shows once the warning is gone.
+    private var waiting: (notice: Notice, seconds: Double)?
+    private func showWhenFree(_ n: Notice, for seconds: Double) {
+        if model.notice?.urgent == true { waiting = (n, seconds); return }
+        show(n, for: seconds)
+    }
+
     private func show(_ n: Notice, for seconds: Double) {
+        if !n.urgent, waiting?.notice.id == n.id { waiting = nil }
         model.noticeShown = false
         model.notice = n
         // Next frame: the label and value slide in from the island's edges and fade in, like iPhone.
@@ -3968,7 +4449,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if self?.model.notice?.id == n.id { self?.model.noticeShown = true }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            if self?.model.notice?.id == n.id { self?.model.notice = nil }
+            guard let self, self.model.notice?.id == n.id else { return }
+            self.model.notice = nil
+            if let w = self.waiting { self.waiting = nil; self.show(w.notice, for: w.seconds) }
         }
     }
 
@@ -4003,11 +4486,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         if let next = self.pendingDownload { self.model.download = next }
                         self.pendingDownload = nil
                     }
-                    self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Downloaded", subtitle: "",
+                    self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Saved", subtitle: "",
                                      trailing: name, trailingTint: islandWhite), for: 3)
                 }
             } else {
-                self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Downloaded", subtitle: "",
+                self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Saved", subtitle: "",
                                  trailing: name, trailingTint: islandWhite), for: 3)
             }
         }
@@ -4058,6 +4541,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let symbolName = (d["symbol"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "bolt.fill"
             let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) != nil ? symbolName : "bolt.fill"
             switch action {
+            case "alert":
+                self.appAlert(title: title, detail: d["detail"] as? String ?? "", symbol: symbol,
+                              app: (d["app"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                              iconApp: (d["icon"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+                return
             case "clear":
                 self.customExpiry?.invalidate(); self.customExpiry = nil
                 self.model.custom = nil
@@ -4101,25 +4589,203 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .defaultMode) }
     }
 
+    private var fakePowerUntil = Date.distantPast   // ./test.sh power:… holds off the real battery for 30 s
+
     private func batteryChanged() {
-        guard let b = readBattery() else { return }
+        guard Date() > fakePowerUntil, let b = readBattery() else { return }
+        powerChanged(b)
+    }
+
+    private func powerChanged(_ b: BatteryInfo) {
         model.battery = b
-        defer { lastBattery = b }
+        defer { lastBattery = b; chargeFollowUp(b) }
         guard let old = lastBattery else { return }
         if b.onAC && !old.onAC {
+            pluggedAt = Date(); toldFullIn = false; toldPaused = false; notChargingSince = nil
             // Right after plugging in macOS often still says "not charging", so don't guess.
             show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                         trailing: "\(b.percent)%", trailingTint: .green), for: 3)
         } else if !b.onAC && old.onAC {
-            show(Notice(symbol: batterySymbol(b), tint: islandWhite, title: "On Battery", subtitle: "",
+            show(Notice(symbol: batterySymbol(b), tint: islandWhite, title: "Battery", subtitle: "",
                         trailing: "\(b.percent)%"), for: 3)
         } else if !b.onAC, [20, 10, 5].contains(where: { old.percent > $0 && b.percent <= $0 }) {
-            show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
-                        subtitle: "", trailing: "\(b.percent)%", trailingTint: .red), for: 6)
+            show(Notice(symbol: "battery.25percent", tint: .red, title: "Battery",
+                        subtitle: "", trailing: "\(b.percent)%", trailingTint: .red, urgent: true), for: 6)
         } else if b.onAC, b.percent >= 100, old.percent < 100 {
             show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Charged", subtitle: "",
                         trailing: "100%", trailingTint: .green), for: 3)
         }
+    }
+
+    // MARK: Claude Code, copies, drives, network, backups, charging
+
+    /// Brings an app forward (clicking "Claude · Done").
+    private func openApp(_ id: String) {
+        model.notice = nil
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    /// `island alert "Claude" "Done" asterisk com.apple.Terminal com.anthropic.claudefordesktop` (Claude Code's hooks send this):
+    /// the app's icon and name on the left, the news on the right; click to go there. Not when that app
+    /// is already in front (you're looking at it), and never over another alert.
+    /// `iconApp`: whose icon to show when it isn't the app a click opens (Claude's icon on an alert
+    /// from Claude Code running in Terminal). Without the app's icon, the SF Symbol shows instead.
+    private func appAlert(title: String, detail: String, symbol: String, app: String?, iconApp: String? = nil) {
+        if let app, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == app { return }
+        guard model.notice == nil || model.notice?.opensClipboard == true || model.notice?.opensApp != nil else { return }
+        let icon = (iconApp ?? app).flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.map { appIcon(atPath: $0.path) }
+        let needsYou = detail.lowercased().contains("needs")
+        show(Notice(symbol: symbol, tint: islandWhite, title: title, subtitle: "", trailing: detail,
+                    trailingTint: needsYou ? .orange : islandWhite, leadingIcon: icon, opensApp: app, urgent: needsYou),
+             for: needsYou ? 6 : 4)
+    }
+
+    private let copies = FileCopyWatcher()
+    private let drives = DriveWatcher()
+    private let backups = BackupWatcher()
+    private let netMonitor = NWPathMonitor()
+    private let locator = CLLocationManager()
+    private var copyTask: SystemTask? { didSet { model.task = copyTask ?? backupTask } }
+    private var backupTask: SystemTask? { didSet { model.task = copyTask ?? backupTask } }
+
+    private func startSystemWatch() {
+        AppIcons.shared.start()
+        NotificationCenter.default.addObserver(forName: AppIcons.changed, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            for i in self.model.clips.indices {                // clipboard rows: the source app's current icon
+                if let p = self.model.clips[i].sourcePath { self.model.clips[i].sourceIcon = appIcon(atPath: p) }
+            }
+            self.model.objectWillChange.send()                // the player's music-app icon
+        }
+        // Location access only so macOS reveals the Wi-Fi network's name; Island never asks where you are.
+        if locator.authorizationStatus == .notDetermined { locator.requestWhenInUseAuthorization() }
+        copies.onChange = { [weak self] t in self?.copyTask = t }
+        copies.onFinished = { [weak self] dest in
+            self?.showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Copied", subtitle: "",
+                              trailing: dest, trailingTint: islandWhite), for: 3)
+        }
+        copies.start()
+        drives.onMount = { [weak self] name, free in
+            self?.showWhenFree(Notice(symbol: "externaldrive.fill", tint: islandWhite, title: name, subtitle: "",
+                              trailing: free.map { "\(Self.bytes($0)) Free" } ?? "Connected", trailingTint: .gray), for: 3)
+        }
+        drives.onGone = { [weak self] name, ejected in
+            // Pulled out without ejecting: an orange warning, since a file being saved may be incomplete.
+            let n = Notice(symbol: ejected ? "eject.fill" : "externaldrive.badge.exclamationmark",
+                           tint: ejected ? islandWhite : .orange, title: name,
+                           subtitle: "", trailing: ejected ? "Ejected" : "Not Ejected",
+                           trailingTint: ejected ? .green : .orange, urgent: !ejected)
+            if ejected { self?.showWhenFree(n, for: 3) } else { self?.show(n, for: 4) }
+        }
+        drives.start()
+        backups.onChange = { [weak self] t in self?.backupTask = t }
+        backups.onFinished = { [weak self] in
+            self?.showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Backup", subtitle: "",
+                              trailing: "Done", trailingTint: islandWhite), for: 3)
+        }
+        backups.start()
+        netMonitor.pathUpdateHandler = { [weak self] path in
+            let online = path.status == .satisfied
+            let hotspot = online && path.isExpensive && path.usesInterfaceType(.wifi)
+            let kind = path.usesInterfaceType(.wiredEthernet) ? "Ethernet" : hotspot ? "Hotspot" : "Wi-Fi"
+            DispatchQueue.main.async {
+                guard let self, Date() > self.fakeNetUntil else { return }   // ./test.sh net:… is running
+                self.networkChanged(online: online, hotspot: hotspot, kind: kind)
+            }
+        }
+        netMonitor.start(queue: DispatchQueue(label: "island.network"))
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
+                                                          queue: .main) { [weak self] _ in self?.wokeAt = Date() }
+        let power = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
+            guard let self, self.lastBattery?.onAC == true, Date() > self.fakePowerUntil, let b = readBattery() else { return }
+            self.powerChanged(b)                  // macOS's charge estimate and holds don't always notify
+        }
+        RunLoop.main.add(power, forMode: .common)
+    }
+
+    static func bytes(_ n: Int64) -> String {
+        let f = ByteCountFormatter(); f.countStyle = .file; f.allowedUnits = [.useGB, .useTB, .useMB]
+        return f.string(fromByteCount: n)
+    }
+
+    // Network: "Offline" only once it's lasted 4 s (switching networks drops it for a moment), never
+    // just after waking from sleep, and "Back Online" only after an "Offline". Joining your iPhone's
+    // hotspot says so.
+    private var netOnline: Bool?
+    private var fakeNetUntil = Date.distantPast    // ./test.sh net:… holds off the real network for 30 s
+    private var netHotspot = false
+    private var toldOffline = false
+    private var offlineCheck: DispatchWorkItem?
+    private var wokeAt = Date.distantPast
+
+    private func networkChanged(online: Bool, hotspot: Bool, kind: String) {
+        defer { netOnline = online; netHotspot = hotspot }
+        guard let was = netOnline else { return }            // at launch: just learn the state
+        if !online, was {
+            offlineCheck?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.netOnline == false, Date().timeIntervalSince(self.wokeAt) > 20 else { return }
+                self.toldOffline = true
+                self.showWhenFree(Notice(symbol: "wifi.slash", tint: .red, title: "Offline", subtitle: "",
+                                 trailing: "No Internet", trailingTint: .gray), for: 4)
+            }
+            offlineCheck = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+        } else if online, !was {
+            offlineCheck?.cancel()
+            if toldOffline {
+                toldOffline = false
+                // "Online · Home Wi-Fi": the network's name goes on the right, where a typical name fits
+                // the normal wing. Without Location access macOS hides the name: "Online · Wi-Fi".
+                showWhenFree(Notice(symbol: hotspot ? "personalhotspot" : "wifi", tint: .green, title: "Online",
+                            subtitle: "", trailing: Self.wifiName() ?? kind, trailingTint: islandWhite), for: 3)
+                return
+            }
+        }
+        if online, hotspot, !netHotspot {
+            let name = Self.wifiName()           // the iPhone's hotspot name ("Pavan's iPhone")
+            showWhenFree(Notice(symbol: "personalhotspot", tint: .green, title: "Hotspot", subtitle: "",
+                        trailing: name ?? "Connected", trailingTint: islandWhite), for: 3)
+        }
+    }
+
+    /// The Wi-Fi network's name; nil unless Island has Location access (macOS hides it otherwise).
+    static func wifiName() -> String? {
+        guard let n = CWWiFiClient.shared().interface()?.ssid(), !n.isEmpty else { return nil }
+        return n
+    }
+
+    // Charging: "Full In 1 h 5 min" once macOS has worked it out (within 5 minutes of plugging in),
+    // and "Charging · Paused 80%" when it holds the battery (Optimized Charging, a charge limit) for a minute.
+    private var pluggedAt = Date.distantPast
+    private var toldFullIn = false
+    private var toldPaused = false
+    private var notChargingSince: Date?
+
+    private func chargeFollowUp(_ b: BatteryInfo) {
+        guard b.onAC else { notChargingSince = nil; return }
+        let calm = model.notice == nil || model.notice?.opensClipboard == true
+        if !toldFullIn, b.charging, let m = b.minutesToFull, Date().timeIntervalSince(pluggedAt) < 300, calm {
+            toldFullIn = true
+            show(Notice(symbol: "bolt.fill", tint: .green, title: "Full In", subtitle: "",
+                        trailing: Self.duration(m), trailingTint: .green), for: 3)
+        }
+        if b.charging || b.percent >= 100 { notChargingSince = nil; return }
+        let since = notChargingSince ?? Date()
+        notChargingSince = since
+        // Only after you plug in: Island starting while the Mac is already plugged in and held says nothing.
+        if !toldPaused, pluggedAt != .distantPast, Date().timeIntervalSince(since) >= 60,
+           Date().timeIntervalSince(pluggedAt) >= 60, calm {
+            toldPaused = true
+            // "Charging · Paused 80%" fits the normal wings ("Charge Paused" would widen the island).
+            show(Notice(symbol: "pause.circle.fill", tint: .yellow, title: "Charging", subtitle: "",
+                        trailing: "Paused \(b.percent)%", trailingTint: .yellow), for: 4)
+        }
+    }
+
+    static func duration(_ minutes: Int) -> String {
+        minutes < 60 ? "\(minutes) min" : minutes % 60 == 0 ? "\(minutes / 60) h" : "\(minutes / 60) h \(minutes % 60) min"
     }
 
     // MARK: Headphones
@@ -4549,10 +5215,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "clipboard": holdOpenUntil = Date().addingTimeInterval(4); expand(); model.showingClipboard = true
         case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                                      trailing: "\(b.percent)%", trailingTint: .green), for: 3)
-        case "unplug": show(Notice(symbol: "battery.75percent", tint: islandWhite, title: "On Battery", subtitle: "",
+        case "unplug": show(Notice(symbol: "battery.75percent", tint: islandWhite, title: "Battery", subtitle: "",
                                    trailing: "\(b.percent)%"), for: 3)
-        case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Low Battery",
-                                subtitle: "", trailing: "20%", trailingTint: .red), for: 6)
+        case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Battery",
+                                subtitle: "", trailing: "20%", trailingTint: .red, urgent: true), for: 6)
         case "lowpower": lowPowerChanged()
         case "headphonesgone": pauseForDisconnect(previous: "Pavan's AirPods Pro")   // runs the real pause
         case "play": mediaCommand("play")
@@ -4568,11 +5234,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "close": model.showingClipboard = false
         case "stall":   // simulate a stuck listener: point it at a running but silent process
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
+        case "claudedone": appAlert(title: "Claude", detail: "Done", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
+        case "claudeneeds": appAlert(title: "Claude", detail: "Needs You", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
+        case "drivemount": drives.onMount?("T7", 412_000_000_000)
+        case "driveeject": drives.onGone?("T7", true)
+        case "driveyank": drives.onGone?("T7", false)
+        case _ where what.hasPrefix("net:"):     // net:<online 0/1>:<hotspot 0/1>  (runs the real rules)
+            let f = what.split(separator: ":").map(String.init)
+            if f.count == 3 {
+                fakeNetUntil = Date().addingTimeInterval(30)
+                networkChanged(online: f[1] == "1", hotspot: f[2] == "1", kind: f[2] == "1" ? "Hotspot" : "Wi-Fi")
+                // Afterwards, quietly take the real state back (no notice), so a test never leaves it wrong.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 31) { [weak self] in
+                    guard let self, Date() > self.fakeNetUntil else { return }
+                    let path = self.netMonitor.currentPath
+                    self.offlineCheck?.cancel(); self.toldOffline = false
+                    self.netOnline = path.status == .satisfied
+                    self.netHotspot = self.netOnline == true && path.isExpensive && path.usesInterfaceType(.wifi)
+                }
+            }
+        case "nowoke": wokeAt = .distantPast
+        case _ where what.hasPrefix("backup:"):  // backup:<0-100> running, backup:done finished
+            let v = what.dropFirst(7)
+            backups.fakeUntil = Date().addingTimeInterval(30)
+            backups.apply(v == "done" ? (false, nil) : (true, Double(v).map { $0 / 100 }), fake: true)
+            // Afterwards the real state comes back at once (with no Time Machine disk the next check
+            // would be 10 minutes away), and a test's backup going away says nothing.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 31) { [weak self] in
+                guard let self, Date() > self.backups.fakeUntil else { return }
+                self.backups.checkNow()
+            }
+        case _ where what.hasPrefix("power:"):   // power:<percent>:<onAC>:<charging>:<minutesToFull> (runs the real rules)
+            let f = what.split(separator: ":").map(String.init)
+            if f.count == 5, let pct = Int(f[1]) {
+                fakePowerUntil = Date().addingTimeInterval(30)
+                powerChanged(BatteryInfo(percent: pct, charging: f[3] == "1", onAC: f[2] == "1",
+                                         minutesToFull: Int(f[4]).flatMap { $0 > 0 ? $0 : nil }))
+                // Afterwards the real battery comes back with no notice, so a test never ends in a false
+                // "Charging" or "Battery" alert.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 31) { [weak self] in
+                    guard let self, Date() > self.fakePowerUntil, let b = readBattery() else { return }
+                    self.lastBattery = b; self.model.battery = b
+                    self.pluggedAt = .distantPast; self.notChargingSince = nil
+                }
+            }
+        case "pluggedlongago": pluggedAt = Date().addingTimeInterval(-120); notChargingSince = Date().addingTimeInterval(-90)
+        case _ where what.hasPrefix("iconof:"):   // iconof:<app path>: that app's icon in the wings, as Island has it now
+            show(Notice(symbol: "app", tint: islandWhite, title: "Icon", subtitle: "", trailing: "Now",
+                        leadingIcon: appIcon(atPath: String(what.dropFirst(7)))), for: 3)
+        case "refreshicons": AppIcons.shared.refresh()
+        case "screenalert":       // what a connecting iPad shows in the wings
+            announceScreen(Self.screenLink(name: "Sidecar Display (AirPlay)", mirroring: false))
+        case "screenalert:mirror": announceScreen(Self.screenLink(name: "Sidecar Display (AirPlay)", mirroring: true))
+        case "screenalert:gone": announceScreenGone(Self.screenLink(name: "Sidecar Display (AirPlay)", mirroring: false))
+        case _ where what.hasPrefix("moved:"):   // moved:<Pasted|Dropped>:<bundle id of a running app>, with the newest clip
+            let f = what.split(separator: ":", maxSplits: 2).map(String.init)
+            if f.count == 3, let app = NSRunningApplication.runningApplications(withBundleIdentifier: f[2]).first {
+                show(Self.moved(f[1], model.clips.first, to: app), for: 1.5)
+            }
+        case "screens":           // the connected screens as the island sees them, into status.txt
+            let text = links.map { "\($0.name)|\($0.symbol)|\($0.mode)" }.joined(separator: " ") + " last alert: \(lastScreenAlert)\n"
+            try? text.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt"),
+                            atomically: true, encoding: .utf8)
         case "status":
             let dl = model.download.map { "download=\($0.name)|app=\($0.appIcon != nil)|tint=\($0.appTint.map { String(format: "%.2f,%.2f,%.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "blue") " } ?? ""
             let np = model.nowPlaying
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
-            let text = dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) "   // counts only, never contents
+            let text = clipCount + dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
@@ -4622,6 +5351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "tap:notice":        // a click on the closed island, as the tap gesture handles it
             if model.notice?.undoable == true { undoPause() }
             else if model.notice?.opensClipboard == true { openClipboard() }
+            else if let app = model.notice?.opensApp { openApp(app) }
             else { expand() }
         case _ where what.hasPrefix("tap:delete"): if let i = Int(what.dropFirst(10)), i < model.clips.count { deleteClip(model.clips[i]) }
         case _ where what.hasPrefix("tap:clip"): if let i = Int(what.dropFirst(8)), i < model.clips.count { copyClip(model.clips[i]) }

@@ -24,6 +24,10 @@
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>Dynamic Island shows the song playing in Spotify or Apple Music and lets you play, pause and skip from the notch.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>Dynamic Island shows your Wi-Fi network's name when you get back online. macOS only gives an app the network name with Location access; Island never looks up where you are.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Dynamic Island shows your Wi-Fi network's name when you get back online. macOS only gives an app the network name with Location access; Island never looks up where you are.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Dynamic Island measures how loud the music is so the bars in the notch move with it. Nothing is recorded or saved.</string>
 </dict>

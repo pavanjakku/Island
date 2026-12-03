@@ -30,6 +30,7 @@ mkdir -p "$DEST" "$HOME/Library/LaunchAgents"
 rm -rf "$APP"
 cp -R build/Island.app "$APP"
 cp island "$DEST/island"   # the island command for Shortcuts/Terminal
+cp claude-hook "$DEST/claude-hook"   # Claude Code hooks call this (see README)
 rm -rf build
 
 cat > "$PLIST" <<EOF

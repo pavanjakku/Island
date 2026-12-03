@@ -5,19 +5,28 @@
 #   island show "Backup running" "" externaldrive "Disk 2"   # no progress, SF Symbol, short detail
 #   island done "Export finished"               # tick alert, activity removed
 #   island clear                                # remove it
+#   island alert "Claude" "Done" "" com.anthropic.claudefordesktop   # short alert with that app's icon; click opens it
+#   island alert "Claude" "Done" asterisk com.apple.Terminal com.anthropic.claudefordesktop   # click opens Terminal, Claude's icon
 #
 # Arguments: action, title, progress (0-100 or empty), SF Symbol name (optional), detail (optional).
+# For alert: action, title, detail, SF Symbol (optional), app bundle id (optional), icon app bundle id (optional).
 case $1 in
   show) [[ -n $2 ]] || { echo 'usage: island show "Title" [progress 0-100] [SF Symbol] [detail]'; exit 1; } ;;
   done|clear) ;;
-  *) sed -n '4,7p' "$0" | sed 's/^# *//'; exit 1 ;;     # no or unknown action: print the usage
+  alert) [[ -n $2 ]] || { echo 'usage: island alert "Title" "Detail" [SF Symbol] [app bundle id] [icon app bundle id]'; exit 1; } ;;
+  *) sed -n '4,9p' "$0" | sed 's/^# *//'; exit 1 ;;     # no or unknown action: print the usage
 esac
 osascript -l JavaScript - "$@" <<'JS' >/dev/null
 function run(argv) {
   ObjC.import('Foundation');
-  var p = (argv.length > 2 && argv[2] !== '') ? Number(argv[2]) : null;
-  var o = { action: argv[0] || 'show', title: argv[1] || '', progress: (p === null || isNaN(p)) ? null : p,
-            symbol: argv[3] || '', detail: argv[4] || '' };
+  var o;
+  if (argv[0] === 'alert') {
+    o = { action: 'alert', title: argv[1] || '', detail: argv[2] || '', symbol: argv[3] || '', app: argv[4] || '', icon: argv[5] || '' };
+  } else {
+    var p = (argv.length > 2 && argv[2] !== '') ? Number(argv[2]) : null;
+    o = { action: argv[0] || 'show', title: argv[1] || '', progress: (p === null || isNaN(p)) ? null : p,
+          symbol: argv[3] || '', detail: argv[4] || '' };
+  }
   $.NSDistributedNotificationCenter.defaultCenter
     .postNotificationNameObjectUserInfoDeliverImmediately('local.island.activity', JSON.stringify(o), $(), true);
 }
