@@ -2739,6 +2739,14 @@ final class AirPlayMakers {
         let ready = waiting.filter { $0.name == name }
         waiting.removeAll { $0.name == name }
         ready.forEach { $0.done(m) }
+        // Nothing left to look up: stop listening to the network a moment later (it would otherwise
+        // listen for good, and macOS logs every device that comes and goes).
+        if waiting.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.waiting.isEmpty else { return }
+                self.browser?.cancel(); self.browser = nil
+            }
+        }
     }
 
     private func start() {
