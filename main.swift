@@ -70,6 +70,7 @@ struct Notice: Equatable {
     var opensApp: String? = nil          // bundle id: clicking it brings that app forward ("Claude · Done")
     var urgent = false                   // a warning (Low Battery, Not Ejected): background news waits for it
     var scrollsLong = false              // a name you gave (drive, screen, network): scrolls when too long, never "…"
+    var level: Double? = nil             // Keyboard backlight: 0…1, a slim bar in the right wing instead of text
 }
 
 struct BatteryInfo: Equatable {
@@ -599,7 +600,9 @@ struct IslandView: View {
             // the negative padding takes that margin back so the edge gaps match.
             HStack(spacing: 4) {
                 let preview = n.opensClipboard && !n.trailingIsApp
-                if n.scrollsLong && !n.trailingIsApp && !preview && n.trailingIcon == nil {
+                if let level = n.level {
+                    LevelBar(level: level).frame(width: 64, height: 5)
+                } else if n.scrollsLong && !n.trailingIsApp && !preview && n.trailingIcon == nil {
                     ScrollingName(text: n.trailing, font: wingValueFont, color: n.trailingTint, room: m.noticeWing - 12, medium: true,
                                   start: m.noticeShownAt)
                 } else {
@@ -962,6 +965,21 @@ struct ScrollingName: View {
     static func neededTime(_ text: String, room: CGFloat, medium: Bool) -> Double {
         let width = wingTextWidth(text, medium: medium)
         return ceil(width) + 1 > room ? 0.05 + wait + Double((ceil(width) + 2 + gap) / speed) + rest : 0
+    }
+}
+
+/// Keyboard backlight level in the right wing: a slim white bar on a faint track, like the
+/// level bar in macOS's own brightness HUD. It glides to each new level as you press the keys.
+struct LevelBar: View {
+    var level: Double
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.22))
+                Capsule().fill(islandWhite).frame(width: max(0, min(1, level)) * g.size.width)
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: level)
     }
 }
 
@@ -2629,6 +2647,98 @@ final class MediaWatcher {
     }
 }
 
+// MARK: - Keyboard backlight (macOS's own CoreBrightness, the one Control Center's slider uses)
+
+/// Reads and sets the built-in keyboard's backlight. CoreBrightness is a private framework, so
+/// everything is looked up at run time; if a macOS update changes it, the keys just do nothing.
+final class KeyboardBacklight {
+    private typealias GetF = @convention(c) (AnyObject, Selector, UInt64) -> Float
+    private typealias GetB = @convention(c) (AnyObject, Selector, UInt64) -> Bool
+    private typealias SetF = @convention(c) (AnyObject, Selector, Float, Int32, Bool, UInt64) -> Bool
+    private var client: NSObject?
+    private var id: UInt64 = 0
+    private var get: (GetF, Selector)?
+    private var dimmedQ: (GetB, Selector)?
+    private var suppressedQ: (GetB, Selector)?
+    private var target: (level: Double, at: Date)?    // the level just set: macOS reads the old one for a moment
+    private var waitingSteps: Double?                 // presses while waiting for the light to wake: added up
+    private var set: (SetF, Selector)?
+    /// The level last seen lit (while dimmed or kept off macOS reads 0). Kept across restarts.
+    private var lastLit: Double {
+        get { UserDefaults.standard.object(forKey: "keyboardLightLevel") as? Double ?? 0.5 }
+        set { UserDefaults.standard.set(newValue, forKey: "keyboardLightLevel") }
+    }
+
+    var available: Bool { client != nil && get != nil && set != nil }
+
+    init() {
+        guard dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW) != nil,
+              let cls = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type else { return }
+        let c = cls.init()
+        guard let ids = c.perform(NSSelectorFromString("copyKeyboardBacklightIDs"))?.takeRetainedValue() as? [NSNumber],
+              let first = ids.first else { return }
+        func imp<T>(_ name: String, _ t: T.Type) -> (T, Selector)? {
+            let sel = NSSelectorFromString(name)
+            guard let m = class_getInstanceMethod(cls, sel) else { return nil }
+            return (unsafeBitCast(method_getImplementation(m), to: t), sel)
+        }
+        client = c; id = first.uint64Value
+        get = imp("brightnessForKeyboard:", GetF.self)
+        set = imp("setBrightness:fadeSpeed:commit:forKeyboard:", SetF.self)
+        dimmedQ = imp("isBacklightDimmedOnKeyboard:", GetB.self)
+        suppressedQ = imp("isBacklightSuppressedOnKeyboard:", GetB.self)
+        if reading > 0.001 { lastLit = reading }    // lit now: remember it
+    }
+
+    private var reading: Double {
+        guard let c = client, let (f, sel) = get else { return 0 }
+        return Double(f(c, sel, id))
+    }
+    private func ask(_ q: (GetB, Selector)?) -> Bool {
+        guard let c = client, let (f, sel) = q else { return false }
+        return f(c, sel, id)
+    }
+
+    /// Moves it by `step` from the level you set (snapped to that step, like macOS's own keys) and
+    /// hands back the new level.
+    /// - Pressed again within 1.5 s: from the level Island just set (macOS still reads the old one).
+    /// - Dimmed after idle it reads 0 until the key you pressed wakes it: wait up to 0.4 s for that,
+    ///   adding up any presses meanwhile.
+    /// - Kept off by a bright room (no wake helps): the level last seen lit, straight away.
+    func change(by step: Double, done: @escaping (Double) -> Void) {
+        guard let c = client, let (f, sel) = set else { return }
+        let size = abs(step)
+        func apply(from level: Double, steps: Double) {
+            let new = min(1, max(0, ((level + steps) / size).rounded() * size))
+            _ = f(c, sel, Float(new), 0, true, id)
+            lastLit = new                      // 0 too: from off, the next press starts at 0
+            target = (new, Date())
+            done(new)
+        }
+        if waitingSteps != nil { waitingSteps! += step; return }
+        if let t = target, Date().timeIntervalSince(t.at) < 1.5 { apply(from: t.level, steps: step); return }
+        let v = reading
+        if v > 0.001 { lastLit = v; apply(from: v, steps: step); return }
+        if ask(suppressedQ) { apply(from: lastLit, steps: step); return }    // bright room
+        if !ask(dimmedQ) { apply(from: 0, steps: step); return }             // really off
+        waitingSteps = step
+        var tries = 0
+        func attempt() {
+            let v = reading
+            tries += 1
+            if v > 0.001 || tries > 8 || !ask(dimmedQ) {
+                let steps = waitingSteps ?? step
+                waitingSteps = nil
+                if v > 0.001 { lastLit = v }
+                apply(from: v > 0.001 ? v : lastLit, steps: steps)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { attempt() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { attempt() }
+    }
+}
+
 // MARK: - Finder copies (the progress Finder publishes on the files it's copying; no permission)
 
 final class FileCopyWatcher: @unchecked Sendable {   // used on the main queue only
@@ -3804,6 +3914,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shotWatcher.onShot = { [weak self] url in self?.addScreenshot(url) }
         clipWatcher.onRemote = { [weak self] item in self?.addRemoteCopy(item) }
         watchPasteKey()
+        watchBacklightKeys()
         shotWatcher.refresh()
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -4493,6 +4604,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: Keyboard backlight
+
+    private let backlight = KeyboardBacklight()
+    private var backlightTap: CFMachPort?
+
+    /// ⌥ + the ☀ brightness keys (F1/F2) set the keyboard backlight in 1/32 steps; ⌥⇧ in half steps. This Mac has
+    /// no backlight keys of its own. Only those two keys with ⌥ are taken (they'd open Displays
+    /// settings otherwise); every other key passes straight through, nothing is kept or logged.
+    /// Uses the Accessibility permission Island already has; tries again until it's given.
+    private func watchBacklightKeys() {
+        guard backlight.available, backlightTap == nil else { return }
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        let mask = CGEventMask(1) << 14          // NX_SYSDEFINED: media and brightness keys
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                          eventsOfInterest: mask, callback: { _, type, event, info in
+            guard let info else { return Unmanaged.passUnretained(event) }
+            let me = Unmanaged<AppDelegate>.fromOpaque(info).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if let t = me.backlightTap { CGEvent.tapEnable(tap: t, enable: true) }
+                return Unmanaged.passUnretained(event)
+            }
+            return me.backlightKey(event) ? nil : Unmanaged.passUnretained(event)
+        }, userInfo: me) else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.watchBacklightKeys() }
+            return
+        }
+        backlightTap = tap
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    /// True when the key was ⌥ + a brightness key (Island handles it and macOS never sees it).
+    private func backlightKey(_ event: CGEvent) -> Bool {
+        guard let e = NSEvent(cgEvent: event), e.subtype.rawValue == 8 else { return false }
+        let code = (e.data1 & 0xFFFF0000) >> 16
+        guard code == 2 || code == 3 else { return false }          // NX_KEYTYPE_BRIGHTNESS_UP / _DOWN
+        let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard mods.contains(.option), !mods.contains(.command), !mods.contains(.control) else { return false }
+        if (e.data1 & 0xFF00) >> 8 == 0xA {                          // key down (and its repeats)
+            let step = mods.contains(.shift) ? 1.0 / 64 : 1.0 / 32
+            changeBacklight(by: code == 2 ? step : -step)
+        }
+        return true                                                  // its key up too
+    }
+
+    private func changeBacklight(by step: Double) {
+        backlight.change(by: step) { [weak self] level in
+            self?.showLevel(Notice(symbol: level > 0 ? "light.max" : "light.min", tint: islandWhite, title: "Keyboard",
+                                   subtitle: "", trailing: "\(Int((level * 100).rounded()))%", level: level))
+        }
+    }
+
+    /// A level notice: the first press slides it in; more presses change the bar in place and keep it
+    /// up 1.5 s after the last one. It never covers a warning.
+    private func showLevel(_ n: Notice) {
+        if model.notice?.urgent == true { return }
+        if var cur = model.notice, cur.level != nil, cur.title == n.title {
+            cur.level = n.level; cur.trailing = n.trailing; cur.symbol = n.symbol
+            model.notice = cur
+            noticeUntil = Date().addingTimeInterval(1.5)
+        } else {
+            show(n, for: 1.5)
+        }
+    }
+
     private func pastedByKey() {
         guard Date().timeIntervalSince(islandPastedAt) > 0.6 else { return }   // Island's own click-paste: already shown
         guard !(NSPasteboard.general.types ?? []).isEmpty else { return }       // nothing to paste
@@ -4756,11 +4932,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             if self?.model.notice?.id == n.id { self?.model.noticeShownAt = Date(); self?.model.noticeShown = true }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            guard let self, self.model.notice?.id == n.id else { return }
-            self.model.notice = nil
-            if let w = self.waiting { self.waiting = nil; self.show(w.notice, for: w.seconds) }
+        noticeUntil = Date().addingTimeInterval(seconds)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.hideNotice(n.id) }
+    }
+
+    /// When the showing notice goes. Only the keyboard level pushes it back (each press keeps it 1.5 s more).
+    private var noticeUntil = Date.distantPast
+    private func hideNotice(_ id: UUID) {
+        guard model.notice?.id == id else { return }
+        let left = noticeUntil.timeIntervalSinceNow
+        if left > 0.02 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + left) { [weak self] in self?.hideNotice(id) }
+            return
         }
+        model.notice = nil
+        if let w = waiting { waiting = nil; show(w.notice, for: w.seconds) }
     }
 
     // MARK: Battery
@@ -5524,6 +5710,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let b = model.battery ?? BatteryInfo(percent: 80, charging: true, onAC: true)
         switch what {
         case "expand": expand()
+        case "kbup": changeBacklight(by: 1.0 / 32)       // changes your keyboard backlight
+        case "kbdown": changeBacklight(by: -1.0 / 32)
+        case "kblevel": showLevel(Notice(symbol: "light.max", tint: islandWhite, title: "Keyboard", subtitle: "",
+                                         trailing: "40%", level: 0.4))   // the notice only, the light is left alone
         case "collapse": model.expanded = false; leftSince = nil
         case "clipboard": holdOpenUntil = Date().addingTimeInterval(4); expand(); model.showingClipboard = true
         case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
