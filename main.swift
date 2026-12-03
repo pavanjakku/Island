@@ -360,7 +360,6 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         section("Island", [
             row("Turn off Island", "Stops it now and at every login; nothing is deleted. To turn it on again, run enable.sh in the Island project.", off),
         ])
-        for (title, _) in peekChoices { peek.addItem(withTitle: title) }
         for (title, _) in forgetChoices { forget.addItem(withTitle: title) }
         for c in [showMusic, liveBars, peek, forget, keyboardKeys, hideSharing] as [NSControl] {
             c.target = self; c.action = #selector(changed(_:))
@@ -388,7 +387,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         w.becomesKeyOnlyIfNeeded = false
         w.title = "Island Settings"
         w.isReleasedWhenClosed = false
-        w.collectionBehavior = [.moveToActiveSpace]
+        // Opens where you are, over a full-screen app too (the island shows there, so Settings… can be chosen there).
+        w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         w.delegate = self
         w.contentView = content
         content.layoutSubtreeIfNeeded()
@@ -480,8 +480,16 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         liveBars.state = bool("liveBars") ? .on : .off
         keyboardKeys.state = bool("keyboardLightKeys") ? .on : .off
         hideSharing.state = bool("hideFromSharing") ? .on : .off
+        // A delay set another way (an older Terminal command, e.g. 1.2 s) shows as itself, not as "1 second".
         let delay = d.object(forKey: "hoverDelay") as? Double ?? 1
-        peek.selectItem(at: peekChoices.firstIndex { Double($0.1) == delay } ?? 1)
+        peek.removeAllItems()
+        for (title, _) in peekChoices { peek.addItem(withTitle: title) }
+        if let i = peekChoices.firstIndex(where: { Double($0.1) == delay }) {
+            peek.selectItem(at: i)
+        } else {
+            peek.addItem(withTitle: String(format: "%g seconds", delay))
+            peek.selectItem(at: peekChoices.count)
+        }
         let f = d.object(forKey: "clipForget") as? Double ?? 28800
         forget.selectItem(at: forgetChoices.firstIndex { Double($0.1) == f } ?? 2)
         clear.isEnabled = clipCount() > 0
@@ -494,7 +502,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         case liveBars: apply("liveBars=\(flag(liveBars))")
         case keyboardKeys: apply("keyboardLightKeys=\(flag(keyboardKeys))")
         case hideSharing: apply("hideFromSharing=\(flag(hideSharing))")
-        case peek: apply("hoverDelay=\(peekChoices[max(0, peek.indexOfSelectedItem)].1)")
+        case peek:
+            let i = peek.indexOfSelectedItem
+            if i >= 0, i < peekChoices.count { apply("hoverDelay=\(peekChoices[i].1)") }   // the custom one: as it is
         case forget: apply("clipForget=\(forgetChoices[max(0, forget.indexOfSelectedItem)].1)")
         default: break
         }
@@ -4127,7 +4137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var leftSince: Date?
     private var hoverSince: Date?
     /// How long the pointer must rest on the island before it reacts (so passing over it doesn't
-    /// wake it). Change with: defaults write local.island.notch hoverDelay -float 1.2
+    /// wake it). Set in the settings window (Peek after).
     private var hoverDelay: TimeInterval { UserDefaults.standard.object(forKey: "hoverDelay") as? Double ?? 1.0 }
     private var powerSource: CFRunLoopSource?
 
@@ -4832,7 +4842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.expanded = false; leftSince = nil
     }
 
-    /// "Forget After" (right-click): 15 min, 1 h or 8 h (default). Pinned items are kept.
+    /// "Forget copies after" (settings window): 15 min, 1 h or 8 h (default). Pinned items are kept.
     private var clipForget: TimeInterval {
         let v = UserDefaults.standard.double(forKey: "clipForget")
         // Not set, the old "Never" (0) or the old "1 Day": 8 Hours (copies are always forgotten).
@@ -5972,39 +5982,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The options only on the open island — a right-click on the
         // closed island does nothing, so they can't be hit by accident.
         guard [.expanded, .clipboard].contains(model.state) else { return }
+        // One item per page: the clipboard page clears its list; the main page opens the settings
+        // window (everything else lives there).
         let menu = NSMenu()
-        let live = NSMenuItem(title: "Live Music Bars", action: #selector(toggleLiveBars),
-                              keyEquivalent: "")
-        live.state = liveBars ? .on : .off
-        let off = NSMenuItem(title: "Turn Off", action: #selector(turnOff), keyEquivalent: "")
-        let clear = NSMenuItem(title: "Clear History", action: #selector(clearClips), keyEquivalent: "")
-        clear.isEnabled = !model.clips.isEmpty
-        // Forget copies after a while (pinned ones stay).
-        let forget = NSMenuItem(title: "Forget After", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        for (title, secs) in [("15 Minutes", 900.0), ("1 Hour", 3600.0), ("8 Hours", 28800.0)] {
-            let it = NSMenuItem(title: title, action: #selector(setClipForget(_:)), keyEquivalent: "")
-            it.target = self
-            it.representedObject = secs
-            it.state = clipForget == secs ? .on : .off
-            sub.addItem(it)
-        }
-        forget.submenu = sub
-        for item in [live, clear, off] { item.target = self }
-        // Each page has its own menu: the clipboard list only its own options; the player page
-        // Live Music Bars and Turn Off.
-        let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: "")
-        settings.target = self
+        menu.autoenablesItems = false              // so Clear History really greys out on an empty list
         if model.state == .clipboard {
+            let clear = NSMenuItem(title: "Clear History", action: #selector(clearClips), keyEquivalent: "")
+            clear.target = self
+            clear.isEnabled = !model.clips.isEmpty
             menu.addItem(clear)
-            menu.addItem(forget)
-            menu.addItem(.separator())
-            menu.addItem(settings)
         } else {
-            menu.addItem(live)
+            let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: "")
+            settings.target = self
             menu.addItem(settings)
-            menu.addItem(.separator())
-            menu.addItem(off)
         }
         outputMenuOpen = true                       // keep the island open while the menu is up
         NSMenu.popUpContextMenu(menu, with: event, for: host)   // returns when the menu closes
@@ -6017,18 +6007,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.clips = []
     }
 
-    @objc private func setClipForget(_ item: NSMenuItem) {
-        UserDefaults.standard.set(item.representedObject as? Double ?? 28800, forKey: "clipForget")
-        forgetOldClips()
-    }
-
-    @objc private func toggleLiveBars() {
-        UserDefaults.standard.set(!liveBars, forKey: "liveBars")
-        updateAudioTap()                      // stops or starts listening straight away
-    }
-
     /// Off now and at future logins; ./enable.sh turns it back on.
-    @objc private func turnOff() {
+    private func turnOff() {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         p.arguments = ["disable", "gui/\(getuid())/local.island.notch"]
