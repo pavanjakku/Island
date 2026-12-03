@@ -153,6 +153,7 @@ First passed 2026-11-30 on a 14" MacBook Pro (M4), macOS 27.2, with Live Music B
 - **Never stays off by accident; restarts are invisible**
 - **Resources (2026-11-30):** ~0.3% CPU idle, ~0.4% open, ~2.4% with music, ~2.8% open with music playing, ~1% downloading; ~30–40 MB memory (never above 43 MB while every feature was exercised)
 
+- **Staying on the notch (2026-12-03):** besides macOS's screen-change notice, the island is placed again once screens have settled (1 s after the last change: closing the lid, docks) and 1 s after waking from sleep, so it can't stay where an old screen was. Checked on the notch after a rebuild; the lid/dock/sleep cases weren't tried
 - **Keyboard light (2026-12-03):** ⌥ + brightness up/down moved the backlight one 1/32 step per press, ⌥⇧ a 1/64 step; the bar updated in place without sliding in again; Displays settings never opened; "Keyboard · 40%" row in the open island
 
 - **Hidden from sharing (2026-12-03):** with a notice showing, a ScreenCaptureKit capture (what Zoom/Meet/Teams use) and `screencapture` both show only the plain notch area; the right-click menu on the open island is hidden too; in a real Chrome screen share (getDisplayMedia, the way Google Meet shares) the shared picture showed an empty notch area with a notice, the open island and its right-click menu; with `./test.sh capture:on` the same notice and menu show (test hook; `capture:off` or a restart hides it again)

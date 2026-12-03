@@ -4270,6 +4270,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wsnc = NSWorkspace.shared.notificationCenter
         wsnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.setAway(2, true) }
         wsnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.setAway(2, false) }
+        // Woken up: back on the notch, even if the screens changed while asleep without telling us.
+        wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.placeOnNotchScreen() }
+        }
 
         // Test hook: `./test.sh <state>` (see test.sh).
         dnc.addObserver(forName: Notification.Name("local.island.test"), object: nil, queue: .main) { [weak self] n in
@@ -4305,7 +4309,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// macOS goes through a few in-between states while connecting or switching: look once it settles.
     private func screensChanged() {
         screenCheck?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.updateScreenLinks(announce: true) }
+        // Placed again too, once settled: macOS can send its screen-change notice before the screens
+        // have their final size and place (closing the lid, docks, waking up).
+        let work = DispatchWorkItem { [weak self] in self?.placeOnNotchScreen(); self?.updateScreenLinks(announce: true) }
         screenCheck = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
