@@ -287,8 +287,8 @@ final class IslandModel: ObservableObject {
 
 // MARK: - Settings window
 
-/// Island's own settings window ("Settings…" in the island's right-click menu). Every change is
-/// used at once, through the same code as the right-click options. Its close button closes it;
+/// Island's own settings window ("Settings…" in the island's right-click menu, main page) — the one
+/// place these options are changed. Every change is used at once. Its close button closes it;
 /// Island keeps running. (No Esc/⌘W: Island never becomes the front app, so keys go to the app
 /// you're in.)
 final class SettingsWindow: NSObject, NSWindowDelegate {
@@ -360,7 +360,6 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         section("Island", [
             row("Turn off Island", "Stops it now and at every login; nothing is deleted. To turn it on again, run enable.sh in the Island project.", off),
         ])
-        for (title, _) in forgetChoices { forget.addItem(withTitle: title) }
         for c in [showMusic, liveBars, peek, forget, keyboardKeys, hideSharing] as [NSControl] {
             c.target = self; c.action = #selector(changed(_:))
         }
@@ -470,7 +469,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         return r
     }
 
-    // Shown again: the right-click menu may have changed something meanwhile.
+    // Shown again: something may have changed meanwhile (copies forgotten or added, a setting reset).
     func windowDidBecomeKey(_ notification: Notification) { refresh() }
 
     private func refresh() {
@@ -490,8 +489,20 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             peek.addItem(withTitle: String(format: "%g seconds", delay))
             peek.selectItem(at: peekChoices.count)
         }
-        let f = d.object(forKey: "clipForget") as? Double ?? 28800
-        forget.selectItem(at: forgetChoices.firstIndex { Double($0.1) == f } ?? 2)
+        // Same for a forget time set another way (e.g. 2 hours). Not set, 0 or 86400: Island uses 8 hours.
+        var f = d.object(forKey: "clipForget") as? Double ?? 28800
+        if f == 0 || f == 86400 { f = 28800 }
+        forget.removeAllItems()
+        for (title, _) in forgetChoices { forget.addItem(withTitle: title) }
+        if let i = forgetChoices.firstIndex(where: { Double($0.1) == f }) {
+            forget.selectItem(at: i)
+        } else {
+            let fmt = DateComponentsFormatter()
+            fmt.unitsStyle = .full
+            fmt.allowedUnits = [.hour, .minute, .second]
+            forget.addItem(withTitle: fmt.string(from: f) ?? "\(Int(f)) seconds")
+            forget.selectItem(at: forgetChoices.count)
+        }
         clear.isEnabled = clipCount() > 0
     }
 
@@ -505,7 +516,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         case peek:
             let i = peek.indexOfSelectedItem
             if i >= 0, i < peekChoices.count { apply("hoverDelay=\(peekChoices[i].1)") }   // the custom one: as it is
-        case forget: apply("clipForget=\(forgetChoices[max(0, forget.indexOfSelectedItem)].1)")
+        case forget:
+            let i = forget.indexOfSelectedItem
+            if i >= 0, i < forgetChoices.count { apply("clipForget=\(forgetChoices[i].1)") }   // the custom one: as it is
         default: break
         }
         refresh()
@@ -4937,7 +4950,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// A change from the settings window, as "key=value". Only these keys and values are taken;
-    /// anything else is ignored. Saved like the right-click options and used at once.
+    /// anything else is ignored. Saved in Island's defaults and used at once.
     private func applySetting(_ change: String) {
         let parts = change.split(separator: "=", maxSplits: 1).map(String.init)
         guard let key = parts.first else { return }
