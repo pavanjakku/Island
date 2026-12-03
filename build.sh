@@ -24,6 +24,9 @@ else
     codesign --force --sign - build/Island.app
 fi
 
+# The old System Settings page (replaced by Island's own settings window): remove it if installed.
+rm -rf "$HOME/Library/PreferencePanes/Island.prefPane"
+
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 rm -rf "$HOME/Library/Application Support/Island/Island.app"   # old location (was indexed by Spotlight)
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents"

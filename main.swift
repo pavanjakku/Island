@@ -285,6 +285,249 @@ final class IslandModel: ObservableObject {
     }
 }
 
+// MARK: - Settings window
+
+/// Island's own settings window ("Settings…" in the island's right-click menu). Every change is
+/// used at once, through the same code as the right-click options. Its close button closes it;
+/// Island keeps running. (No Esc/⌘W: Island never becomes the front app, so keys go to the app
+/// you're in.)
+final class SettingsWindow: NSObject, NSWindowDelegate {
+    private let apply: (String) -> Void          // "key=value", see AppDelegate.applySetting
+    private let turnOff: () -> Void
+    private let clipCount: () -> Int
+    private var window: NSWindow?
+
+    private let showMusic = NSSwitch()
+    private let liveBars = NSSwitch()
+    private let peek = NSPopUpButton()
+    private let forget = NSPopUpButton()
+    private let clear = NSButton(title: "Clear History", target: nil, action: nil)
+    private let keyboardKeys = NSSwitch()
+    private let hideSharing = NSSwitch()
+    private let off = NSButton(title: "Turn Off…", target: nil, action: nil)
+
+    private let peekChoices: [(String, String)] = [("0.5 seconds", "0.5"), ("1 second", "1"), ("1.5 seconds", "1.5"), ("2 seconds", "2")]
+    private let forgetChoices: [(String, String)] = [("15 minutes", "900"), ("1 hour", "3600"), ("8 hours", "28800")]
+
+    init(apply: @escaping (String) -> Void, turnOff: @escaping () -> Void, clipCount: @escaping () -> Int) {
+        self.apply = apply; self.turnOff = turnOff; self.clipCount = clipCount
+    }
+
+    func show() {
+        let w = window ?? makeWindow()
+        window = w
+        refresh()
+        if !w.isVisible { w.center() }
+        // Island has no Dock icon and macOS won't bring such an app forward on request, so this is a
+        // panel that takes the keyboard without making Island the front app (like the island itself).
+        // Island has no Dock icon and never becomes the front app, so this is a panel that shows as
+        // the active window without taking the front from the app you're in (like the island itself).
+        w.orderFrontRegardless()
+        w.makeKey()
+    }
+
+    private final class Window: NSPanel {
+        override var canBecomeKey: Bool { true }
+    }
+
+    private func makeWindow() -> NSWindow {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+
+        func section(_ title: String, _ rows: [NSView]) {
+            if let last = stack.arrangedSubviews.last { stack.setCustomSpacing(18, after: last) }
+            let t = NSTextField(labelWithString: title)
+            t.font = .systemFont(ofSize: 13, weight: .semibold)
+            stack.addArrangedSubview(indent(t, by: 2))
+            stack.addArrangedSubview(group(rows))
+        }
+        section("Music", [
+            row("Show music", "Spotify or Music in the island: artwork, bars and the player.", showMusic),
+            row("Live music bars", "The bars follow the song. Off: they bounce on their own and nothing listens.", liveBars),
+            row("Peek after", "How long the pointer rests on the island before it widens to show the song.", peek),
+        ])
+        section("Clipboard", [
+            row("Forget copies after", "Pinned copies are always kept. History is never saved to disk.", forget),
+            row("Clipboard history", "Removes every copy from the list, pinned ones too.", clear),
+        ])
+        section("More", [
+            row("Keyboard light keys", "⌥ + ☀ brightness keys set the keyboard backlight. Off: they open Displays settings again.", keyboardKeys),
+            row("Hide from screen sharing", "Others in a call, and your screenshots, see the plain notch. This window too.", hideSharing),
+        ])
+        section("Island", [
+            row("Turn off Island", "Stops it now and at every login; nothing is deleted. To turn it on again, run enable.sh in the Island project.", off),
+        ])
+        for (title, _) in peekChoices { peek.addItem(withTitle: title) }
+        for (title, _) in forgetChoices { forget.addItem(withTitle: title) }
+        for c in [showMusic, liveBars, peek, forget, keyboardKeys, hideSharing] as [NSControl] {
+            c.target = self; c.action = #selector(changed(_:))
+        }
+        clear.target = self; clear.action = #selector(clearHistory)
+        off.target = self; off.action = #selector(askTurnOff)
+
+        let width: CGFloat = 500
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            stack.widthAnchor.constraint(equalToConstant: width),
+        ])
+        for v in stack.arrangedSubviews where v is NSBox {
+            v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
+        }
+        let w = Window(contentRect: NSRect(x: 0, y: 0, width: width, height: 600),
+                       styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
+        w.hidesOnDeactivate = false                   // panels hide when their app isn't in front; this one stays
+        w.becomesKeyOnlyIfNeeded = false
+        w.title = "Island Settings"
+        w.isReleasedWhenClosed = false
+        w.collectionBehavior = [.moveToActiveSpace]
+        w.delegate = self
+        w.contentView = content
+        content.layoutSubtreeIfNeeded()
+        content.layoutSubtreeIfNeeded()                // wrapped text knows its height after a pass
+        w.setContentSize(NSSize(width: width, height: ceil(stack.fittingSize.height)))
+        return w
+    }
+
+    private func indent(_ v: NSView, by x: CGFloat) -> NSView {
+        let wrap = NSView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        wrap.addSubview(v)
+        NSLayoutConstraint.activate([
+            v.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: x),
+            v.trailingAnchor.constraint(lessThanOrEqualTo: wrap.trailingAnchor),
+            v.topAnchor.constraint(equalTo: wrap.topAnchor),
+            v.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
+        ])
+        return wrap
+    }
+
+    /// One rounded box of rows with thin lines between them, like System Settings' groups.
+    private func group(_ rows: [NSView]) -> NSBox {
+        let box = NSBox()
+        box.boxType = .custom
+        box.cornerRadius = 10
+        box.borderWidth = 0
+        box.fillColor = NSColor(name: nil) { a in
+            a.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor.white.withAlphaComponent(0.05)
+                                                              : NSColor.black.withAlphaComponent(0.04)
+        }
+        box.contentViewMargins = .zero
+        let inner = NSStackView()
+        inner.orientation = .vertical
+        inner.spacing = 0
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        for (i, r) in rows.enumerated() {
+            if i > 0 {
+                let line = NSBox(); line.boxType = .separator
+                inner.addArrangedSubview(line)
+                line.leadingAnchor.constraint(equalTo: inner.leadingAnchor, constant: 12).isActive = true
+                line.trailingAnchor.constraint(equalTo: inner.trailingAnchor, constant: -12).isActive = true
+            }
+            inner.addArrangedSubview(r)
+            r.leadingAnchor.constraint(equalTo: inner.leadingAnchor).isActive = true
+            r.trailingAnchor.constraint(equalTo: inner.trailingAnchor).isActive = true
+        }
+        box.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            inner.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            inner.topAnchor.constraint(equalTo: box.topAnchor),
+            inner.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+        ])
+        return box
+    }
+
+    /// Title and a line of detail on the left, the control on the right.
+    private func row(_ title: String, _ detail: String, _ control: NSControl) -> NSView {
+        let r = NSView()
+        let t = NSTextField(labelWithString: title)
+        t.font = .systemFont(ofSize: 13)
+        let d = NSTextField(wrappingLabelWithString: detail)
+        d.font = .systemFont(ofSize: 11)
+        d.textColor = .secondaryLabelColor
+        for v in [t, d, control] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; r.addSubview(v) }
+        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            t.leadingAnchor.constraint(equalTo: r.leadingAnchor, constant: 12),
+            t.topAnchor.constraint(equalTo: r.topAnchor, constant: 9),
+            t.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -16),
+            d.leadingAnchor.constraint(equalTo: t.leadingAnchor),
+            d.topAnchor.constraint(equalTo: t.bottomAnchor, constant: 2),
+            d.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -16),
+            d.bottomAnchor.constraint(equalTo: r.bottomAnchor, constant: -9),
+            control.trailingAnchor.constraint(equalTo: r.trailingAnchor, constant: -12),
+            control.centerYAnchor.constraint(equalTo: r.centerYAnchor),
+        ])
+        return r
+    }
+
+    // Shown again: the right-click menu may have changed something meanwhile.
+    func windowDidBecomeKey(_ notification: Notification) { refresh() }
+
+    private func refresh() {
+        let d = UserDefaults.standard
+        func bool(_ k: String) -> Bool { d.object(forKey: k) as? Bool ?? true }
+        showMusic.state = bool("showMusic") ? .on : .off
+        liveBars.state = bool("liveBars") ? .on : .off
+        keyboardKeys.state = bool("keyboardLightKeys") ? .on : .off
+        hideSharing.state = bool("hideFromSharing") ? .on : .off
+        let delay = d.object(forKey: "hoverDelay") as? Double ?? 1
+        peek.selectItem(at: peekChoices.firstIndex { Double($0.1) == delay } ?? 1)
+        let f = d.object(forKey: "clipForget") as? Double ?? 28800
+        forget.selectItem(at: forgetChoices.firstIndex { Double($0.1) == f } ?? 2)
+        clear.isEnabled = clipCount() > 0
+    }
+
+    @objc private func changed(_ sender: NSControl) {
+        func flag(_ s: NSSwitch) -> String { s.state == .on ? "1" : "0" }
+        switch sender {
+        case showMusic: apply("showMusic=\(flag(showMusic))")
+        case liveBars: apply("liveBars=\(flag(liveBars))")
+        case keyboardKeys: apply("keyboardLightKeys=\(flag(keyboardKeys))")
+        case hideSharing: apply("hideFromSharing=\(flag(hideSharing))")
+        case peek: apply("hoverDelay=\(peekChoices[max(0, peek.indexOfSelectedItem)].1)")
+        case forget: apply("clipForget=\(forgetChoices[max(0, forget.indexOfSelectedItem)].1)")
+        default: break
+        }
+        refresh()
+    }
+
+    @objc private func clearHistory() {
+        guard let w = window else { return }
+        let ask = NSAlert()
+        ask.messageText = "Clear clipboard history?"
+        ask.informativeText = "Every copy in the island's list goes, pinned ones too. This can't be undone."
+        ask.addButton(withTitle: "Clear")
+        ask.addButton(withTitle: "Cancel")
+        ask.beginSheetModal(for: w) { [weak self] r in
+            guard r == .alertFirstButtonReturn else { return }
+            self?.apply("clearClipboard=1")
+            self?.refresh()
+        }
+    }
+
+    @objc private func askTurnOff() {
+        guard let w = window else { return }
+        let ask = NSAlert()
+        ask.messageText = "Turn off Island?"
+        ask.informativeText = "It stops now and stays off at every login until you run enable.sh in the Island project. Nothing is deleted."
+        ask.addButton(withTitle: "Turn Off")
+        ask.addButton(withTitle: "Cancel")
+        ask.beginSheetModal(for: w) { [weak self] r in
+            if r == .alertFirstButtonReturn { self?.turnOff() }
+        }
+    }
+}
+
 // MARK: - Watchdog
 
 /// If anything ever holds up Island's main thread for 20 s (a hung app, service or disk it asked
@@ -313,7 +556,7 @@ enum Watchdog {
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/watchdog.log")
             if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile() }
             else { try? line.write(to: url, atomically: true, encoding: .utf8) }
-            exit(3)
+            _exit(3)        // at once: a normal exit runs clean-up that could wait on the frozen thread
         }
         pingSent = now
         DispatchQueue.main.async { queue.async { pingSent = nil } }
@@ -2590,6 +2833,9 @@ final class ClipboardWatcher {
 // MARK: - Now playing (Spotify / Apple Music via AppleScript)
 
 final class MediaWatcher {
+    /// Downloads Spotify artwork without keeping anything on disk (no cache, no cookies): the
+    /// picture showing is held in memory only, so nothing records what you've played.
+    private static let artSession = URLSession(configuration: .ephemeral)
     private let queue = DispatchQueue(label: "island.media")
     private var scripts: [String: NSAppleScript] = [:]
     private var lastArtKey = ""
@@ -2652,7 +2898,7 @@ final class MediaWatcher {
                         // Download in the background so play/pause commands never wait on the network.
                         var req = URLRequest(url: url)
                         req.timeoutInterval = 10
-                        URLSession.shared.dataTask(with: req) { data, _, _ in
+                        Self.artSession.dataTask(with: req) { data, _, _ in
                             let img = data.flatMap { NSImage(data: $0) }
                             self.queue.async {
                                 guard self.lastArtKey == key else { return }          // song changed meanwhile
@@ -3393,8 +3639,10 @@ func isAppleBluetooth(named name: String) -> Bool {
     return bluetoothProps(named: name)?["device_vendorID"] as? String == "0x004C"
 }
 
-/// Runs a helper program (tmutil, lsof, system_profiler) and returns what it printed. Gives up and
-/// stops it after `limit` seconds, so a stuck helper can't leave its feature waiting forever.
+/// Runs a helper program (tmutil, lsof, system_profiler) and returns what it printed, or nil if it
+/// didn't finish within `limit` seconds. The deadline holds even when the helper can't be stopped
+/// (stuck on a network drive that went away) or a process it started keeps its output open: Island
+/// stops waiting, force-stops it and moves on, so its feature just tries again next time.
 /// Always called off the main thread.
 func runTool(_ path: String, _ args: [String], limit: Double) -> Data? {
     let p = Process()
@@ -3404,13 +3652,24 @@ func runTool(_ path: String, _ args: [String], limit: Double) -> Data? {
     p.standardOutput = pipe
     p.standardError = FileHandle.nullDevice
     guard (try? p.run()) != nil else { return nil }
-    let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + limit, execute: killer)
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()   // ends when it exits or is stopped
-    p.waitUntilExit()
-    killer.cancel()
-    return p.terminationReason == .uncaughtSignal ? nil : data
+    let finished = DispatchSemaphore(value: 0)
+    let box = ToolOutput()
+    DispatchQueue.global(qos: .utility).async {
+        box.data = pipe.fileHandleForReading.readDataToEndOfFile()   // until it closes its output
+        finished.signal()
+    }
+    guard finished.wait(timeout: .now() + limit) == .success else {
+        kill(p.processIdentifier, SIGKILL)       // the reader above ends whenever the output closes
+        return nil
+    }
+    let exited = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .utility).async { p.waitUntilExit(); exited.signal() }
+    guard exited.wait(timeout: .now() + 2) == .success else { kill(p.processIdentifier, SIGKILL); return nil }
+    return p.terminationReason == .uncaughtSignal ? nil : box.data
 }
+
+/// What a helper printed, handed from the thread that reads it.
+private final class ToolOutput: @unchecked Sendable { var data = Data() }
 
 /// system_profiler's details for a connected Bluetooth device.
 func bluetoothProps(named name: String) -> [String: Any]? {
@@ -3905,7 +4164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.hasShadow = false
         // Never in screen shares, recordings or screenshots (Zoom, Meet, Teams, FaceTime, QuickTime,
         // ⇧⌘3…): others see the plain notch area. Test hook "capture:on" shows it until a restart.
-        panel.sharingType = .none
+        panel.sharingType = hideFromSharing ? .none : .readOnly
         // Its menus too (right-click, output device): each menu window is hidden the moment it opens.
         for name in [NSMenu.didBeginTrackingNotification, NSWindow.didChangeOcclusionStateNotification,
                      NSWindow.didUpdateNotification] {
@@ -4655,16 +4914,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: Settings window
+
+    private lazy var settingsWindow = SettingsWindow(
+        apply: { [weak self] change in self?.applySetting(change) },
+        turnOff: { [weak self] in self?.turnOff() },
+        clipCount: { [weak self] in self?.model.clips.count ?? 0 })
+
+    @objc private func openSettings() {
+        model.expanded = false; leftSince = nil
+        settingsWindow.show()
+    }
+
+    /// A change from the settings window, as "key=value". Only these keys and values are taken;
+    /// anything else is ignored. Saved like the right-click options and used at once.
+    private func applySetting(_ change: String) {
+        let parts = change.split(separator: "=", maxSplits: 1).map(String.init)
+        guard let key = parts.first else { return }
+        let value = parts.count > 1 ? parts[1] : ""
+        let d = UserDefaults.standard
+        switch (key, value) {
+        case ("showMusic", "1"), ("showMusic", "0"):
+            d.set(value == "1", forKey: "showMusic")
+            model.showMusic = value == "1"
+            refreshMusic(); updateAudioTap()
+        case ("liveBars", "1"), ("liveBars", "0"):
+            d.set(value == "1", forKey: "liveBars"); updateAudioTap()
+        case ("clipForget", "900"), ("clipForget", "3600"), ("clipForget", "28800"):
+            d.set(Double(value) ?? 28800, forKey: "clipForget"); forgetOldClips()
+        case ("hoverDelay", "0.5"), ("hoverDelay", "1"), ("hoverDelay", "1.5"), ("hoverDelay", "2"):
+            d.set(Double(value) ?? 1, forKey: "hoverDelay")
+        case ("keyboardLightKeys", "1"), ("keyboardLightKeys", "0"):
+            d.set(value == "1", forKey: "keyboardLightKeys")
+        case ("hideFromSharing", "1"), ("hideFromSharing", "0"):
+            d.set(value == "1", forKey: "hideFromSharing")
+            hideWindowsFromCapture()
+        case ("clearClipboard", _):
+            clearClips()
+        default: return
+        }
+    }
+
+    /// ⌥ + brightness keys set the keyboard light (Settings can turn that off: the keys then open
+    /// Displays settings again, as macOS does).
+    private var keyboardLightKeys: Bool { UserDefaults.standard.object(forKey: "keyboardLightKeys") as? Bool ?? true }
+
     // MARK: Hidden from screen sharing
 
+    /// Settings can turn the hiding off (on by default).
+    private var hideFromSharing: Bool { UserDefaults.standard.object(forKey: "hideFromSharing") as? Bool ?? true }
     private var capturable = false      // test hook "capture:on"
     /// Every window Island has (the island, its menus) stays out of screen shares and screenshots.
     /// Only Island's own windows: the notifications come from this app alone, so other apps are
     /// never touched. Cheap when nothing changed (one comparison per window).
     private func hideWindowsFromCapture(_ one: NSWindow? = nil) {
-        guard !capturable else { return }
-        if let w = one { if w.sharingType != .none { w.sharingType = .none }; return }
-        for w in NSApp.windows where w.sharingType != .none { w.sharingType = .none }
+        let want: NSWindow.SharingType = capturable || !hideFromSharing ? .readOnly : .none
+        if let w = one { if w.sharingType != want { w.sharingType = want }; return }
+        for w in NSApp.windows where w.sharingType != want { w.sharingType = want }
     }
 
     // MARK: Keyboard backlight
@@ -4704,7 +5010,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let code = (e.data1 & 0xFFFF0000) >> 16
         guard code == 2 || code == 3 else { return false }          // NX_KEYTYPE_BRIGHTNESS_UP / _DOWN
         let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard mods.contains(.option), !mods.contains(.command), !mods.contains(.control) else { return false }
+        guard mods.contains(.option), !mods.contains(.command), !mods.contains(.control),
+              keyboardLightKeys else { return false }
         if (e.data1 & 0xFF00) >> 8 == 0xA {                          // key down (and its repeats)
             let step = mods.contains(.shift) ? 1.0 / 64 : 1.0 / 32
             changeBacklight(by: code == 2 ? step : -step)
@@ -5686,11 +5993,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for item in [live, clear, off] { item.target = self }
         // Each page has its own menu: the clipboard list only its own options; the player page
         // Live Music Bars and Turn Off.
+        let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: "")
+        settings.target = self
         if model.state == .clipboard {
             menu.addItem(clear)
             menu.addItem(forget)
+            menu.addItem(.separator())
+            menu.addItem(settings)
         } else {
             menu.addItem(live)
+            menu.addItem(settings)
             menu.addItem(.separator())
             menu.addItem(off)
         }
@@ -5773,8 +6085,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let b = model.battery ?? BatteryInfo(percent: 80, charging: true, onAC: true)
         switch what {
         case "expand": expand()
+        case "settings": settingsWindow.show()
         case "freeze": Thread.sleep(forTimeInterval: 25)    // tests the watchdog: Island restarts itself
-        case "capture:on": capturable = true; panel.sharingType = .readOnly   // for test screenshots, until a restart
+        case "capture:on": capturable = true; hideWindowsFromCapture()   // for test screenshots, until a restart
         case "capture:off": capturable = false; hideWindowsFromCapture()
         case "kbup": changeBacklight(by: 1.0 / 32)       // changes your keyboard backlight
         case "kbdown": changeBacklight(by: -1.0 / 32)
