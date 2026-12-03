@@ -10,6 +10,7 @@
 
 import Cocoa
 import SwiftUI
+import IOKit
 import IOKit.ps
 import CoreAudio
 import AudioToolbox
@@ -68,6 +69,7 @@ struct Notice: Equatable {
     var opensClipboard = false           // "Copied": clicking it opens the clipboard list
     var opensApp: String? = nil          // bundle id: clicking it brings that app forward ("Claude · Done")
     var urgent = false                   // a warning (Low Battery, Not Ejected): background news waits for it
+    var scrollsLong = false              // a name you gave (drive, screen, network): scrolls when too long, never "…"
 }
 
 struct BatteryInfo: Equatable {
@@ -120,6 +122,8 @@ struct ScreenLink: Equatable {
     var name: String          // "iPad", "LG UltraFine", "Living Room"
     var symbol: String        // ipad.landscape, display, airplayvideo
     var mirroring: Bool       // showing the same picture as the Mac (else extending it)
+    var brand: String? = nil  // the maker, from the screen itself (a monitor's EDID, an AirPlay TV's announcement) or its name
+    var kind: String? = nil   // what it is when the symbol can't say ("Mac" for AirPlay to a Mac)
     var mode: String { mirroring ? "Mirroring" : "Extended" }
 }
 
@@ -173,6 +177,7 @@ final class IslandModel: ObservableObject {
         didSet { if lifted != oldValue { debugHoverLog(lifted ? "lift" : "drop") } }
     }
     @Published var noticeShown = false     // drives the notice's slide-in
+    var noticeShownAt = Date.distantFuture // when it slid in: a long name scrolls from then
     /// A video is playing full screen: keep to the bare notch (alerts still show).
     @Published var videoFullScreen = false
     /// The open island is showing clipboard history instead of the player.
@@ -577,7 +582,12 @@ struct IslandView: View {
                         .foregroundColor(n.tint)
                         .frame(width: 22)
                 }
-                Text(n.title).font(wingFont).lineLimit(1).truncationMode(.tail)
+                if n.scrollsLong {
+                    ScrollingName(text: n.title, font: wingFont, room: m.noticeWing - 9 - 22 - 6, medium: false,
+                                  start: m.noticeShownAt)
+                } else {
+                    Text(n.title).font(wingFont).lineLimit(1).truncationMode(.tail)
+                }
             }
             .frame(width: m.noticeWing - 9, alignment: .leading)
             .padding(.leading, 9)                // + the box's 3 pt = the same 12 pt edge as the right side
@@ -589,8 +599,13 @@ struct IslandView: View {
             // the negative padding takes that margin back so the edge gaps match.
             HStack(spacing: 4) {
                 let preview = n.opensClipboard && !n.trailingIsApp
-                Text(n.trailing).font(n.trailingIsApp ? wingFont : preview ? .system(size: wingPreviewSize) : wingValueFont)
-                    .foregroundColor(n.trailingIsApp ? islandWhite : n.trailingTint).lineLimit(1).truncationMode(.tail)
+                if n.scrollsLong && !n.trailingIsApp && !preview && n.trailingIcon == nil {
+                    ScrollingName(text: n.trailing, font: wingValueFont, color: n.trailingTint, room: m.noticeWing - 12, medium: true,
+                                  start: m.noticeShownAt)
+                } else {
+                    Text(n.trailing).font(n.trailingIsApp ? wingFont : preview ? .system(size: wingPreviewSize) : wingValueFont)
+                        .foregroundColor(n.trailingIsApp ? islandWhite : n.trailingTint).lineLimit(1).truncationMode(.tail)
+                }
                 if let icon = n.trailingIcon {
                     Image(nsImage: icon).resizable().interpolation(.high).frame(width: 16, height: 16)
                         .iconEdge()
@@ -882,6 +897,71 @@ struct ClipRow: View {
         if s < 3600 { return "\(s / 60)m" }
         if s < 86400 { return "\(s / 3600)h" }
         return "\(s / 86400)d"
+    }
+}
+
+/// A name too long for its wing, shown whole, the way Apple Music scrolls a long song title: it rests
+/// on its start while the alert slides in and you read it, glides left until a copy that follows
+/// a gap behind it is back in the same place, then rests on its start again. So it always begins and
+/// ends on a readable name, never on a cut-off piece. The right edge fades where more text is hidden;
+/// the left edge fades only while it moves. A name that fits just sits still.
+struct ScrollingName: View {
+    let text: String
+    let font: Font
+    var color: Color? = nil
+    let room: CGFloat
+    let medium: Bool
+    let start: Date                       // when the alert slid in
+
+    static let speed: CGFloat = 35        // pt a second
+    static let wait: Double = 1.2         // rests on its start first (the alert slides in, you read the start)
+    static let gap: CGFloat = 28          // between the name and the copy that follows it
+    static let rest: Double = 1.5         // on its start again before the alert goes
+
+    var body: some View {
+        let width = wingTextWidth(text, medium: medium)
+        if ceil(width) + 1 <= room {
+            Text(text).font(font).foregroundColor(color).lineLimit(1)
+        } else {
+            // Each copy sits in a slot of a fixed width, so one slot and one gap is exactly where the copy
+            // lands: it ends where the name began and rests without a jump.
+            let slot = ceil(width) + 2
+            let travel = slot + Self.gap
+            let duration = Double(travel / Self.speed)
+            let fade = min(10, room / 6) / room
+            // Timed from when the alert slid in (frame by frame, only while it's on screen).
+            TimelineView(.animation) { ctx in
+                let t = min(max((ctx.date.timeIntervalSince(start) - Self.wait) / duration, 0), 1)
+                let eased = (1 - cos(.pi * t)) / 2                       // gentle start and stop, steady between
+                let moving = min(t * 12, 1) * min((1 - t) * 12, 1)       // 0 at rest, 1 while it glides
+                // A box exactly the wing's room (one line high); the name and its copy slide inside it.
+                Text(text).font(font).lineLimit(1).hidden()
+                    .frame(width: room, alignment: .leading)
+                    .overlay(alignment: .leading) {
+                        HStack(spacing: Self.gap) {
+                            Text(text).font(font).foregroundColor(color).lineLimit(1).fixedSize()
+                                .frame(width: slot, alignment: .leading)
+                            Text(text).font(font).foregroundColor(color).lineLimit(1).fixedSize()
+                                .frame(width: slot, alignment: .leading)
+                        }
+                        .fixedSize()
+                        .offset(x: -travel * eased)
+                    }
+                    .clipped()
+                    .mask(LinearGradient(stops: [.init(color: .black.opacity(1 - moving), location: 0),
+                                                 .init(color: .black, location: fade),
+                                                 .init(color: .black, location: 1 - fade),
+                                                 .init(color: .clear, location: 1)],
+                                         startPoint: .leading, endPoint: .trailing))
+            }
+        }
+    }
+
+    /// How long an alert with this name must stay up: until it has scrolled round once, then 1.5 s
+    /// resting on its start. 0 for a name that fits.
+    static func neededTime(_ text: String, room: CGFloat, medium: Bool) -> Double {
+        let width = wingTextWidth(text, medium: medium)
+        return ceil(width) + 1 > room ? 0.05 + wait + Double((ceil(width) + 2 + gap) / speed) + rest : 0
     }
 }
 
@@ -1950,6 +2030,81 @@ func playerIcon(_ app: String) -> NSImage {
         ?? NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)!
 }
 
+// MARK: - Long names in the wings
+
+/// Room for words in an alert's wings (the 104 pt wing less its edge, icon and gap).
+let wingLabelRoom: CGFloat = 66      // left of the camera, after the icon (13 pt regular)
+let wingValueRoom: CGFloat = 90      // right of the camera (13 pt medium)
+
+func wingTextWidth(_ s: String, medium: Bool) -> CGFloat {
+    let size = NSFont.menuBarFont(ofSize: 0).pointSize
+    // The right side draws digits all one width (wingValueFont), so it's measured that way too.
+    let font = medium ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium) : NSFont.systemFont(ofSize: size)
+    return (s as NSString).size(withAttributes: [.font: font]).width
+}
+
+/// A drive, network or screen name that's too long for the wings: only junk that's never part of
+/// the real name is taken out (underscores, a Wi-Fi band like "5GHz", a code tacked on with "-" or "_"
+/// like "A1B2" or "8472", anything in brackets), then it ends in "…" if it still doesn't fit.
+/// It never guesses or drops real words: "TP-Link_5GHz_A1B2" → "TP-Link", "ATT-WIFI-8472" → "ATT-WIFI",
+/// "LG UltraFine (2)" → "LG UltraFine". A name that fits is never changed.
+func shortName(_ raw: String, room: CGFloat, medium: Bool = false) -> String {
+    if wingTextWidth(raw, medium: medium) <= room { return raw }
+    // A name that's only numbers ("0001-0002-0003-0004", "2024_12_02"): the numbers are the name, so
+    // nothing in it is junk. It stays exactly as it is (and scrolls when long).
+    if !raw.contains(where: \.isLetter) { return raw }
+    var s = raw
+    for (pattern, with) in [(#"\s+[\(\[\{][^\)\]\}]*[\)\]\}]"#, ""),                 // " (2)", " [old]" (not "[LG] …")
+                            (#"(?i)[-_\s]+(5\s?GHz|2\.4\s?GHz|5G|2\.4G)(?=$|[-_\s])"#, ""),   // the Wi-Fi band
+                            (#"[-_]+(?=[0-9A-Fa-f]*\d)[0-9A-Fa-f]{4,}$"#, ""),       // a code: "_A1B2", "-8472"
+                            ("_", " "), (#"\s+"#, " ")] {
+        s = s.replacingOccurrences(of: pattern, with: with, options: .regularExpression)
+    }
+    s = s.trimmingCharacters(in: CharacterSet(charactersIn: " -_"))
+    return s.isEmpty ? raw : s            // still too long: the wing ends it in "…"
+}
+
+/// Makers as they write their own name, for "brand + what it is" labels ("LaCie SSD", "LG Display").
+let knownBrands: [String: String] = [
+    "samsung": "Samsung", "sandisk": "SanDisk", "wd": "WD", "seagate": "Seagate", "lacie": "LaCie", "crucial": "Crucial",
+    "kingston": "Kingston", "lexar": "Lexar", "transcend": "Transcend", "toshiba": "Toshiba", "pny": "PNY", "sony": "Sony",
+    "adata": "ADATA", "sabrent": "Sabrent", "orico": "ORICO", "ugreen": "UGREEN", "netac": "Netac", "teamgroup": "TeamGroup",
+    "lg": "LG", "dell": "Dell", "benq": "BenQ", "asus": "ASUS", "acer": "Acer", "hp": "HP", "aoc": "AOC", "msi": "MSI",
+    "philips": "Philips", "viewsonic": "ViewSonic", "lenovo": "Lenovo", "eizo": "EIZO", "gigabyte": "Gigabyte",
+    "apple": "Apple", "xiaomi": "Xiaomi", "sharp": "Sharp", "vizio": "Vizio", "hisense": "Hisense", "tcl": "TCL",
+    "panasonic": "Panasonic", "huawei": "Huawei", "canon": "Canon", "nikon": "Nikon", "fujifilm": "Fujifilm", "gopro": "GoPro",
+    "dji": "DJI"]
+
+/// The maker written in a name, only when a word is exactly a known maker ("SanDisk Extreme Pro" → "SanDisk").
+func brandIn(_ name: String) -> String? {
+    let lower = name.lowercased()
+    if lower.contains("western digital") { return "WD" }
+    for w in lower.split(whereSeparator: { " _-[]()".contains($0) }) { if let b = knownBrands[String(w)] { return b } }
+    return nil
+}
+
+/// Whether a name is still the one the maker gave it, so the maker's name and what it is can stand in
+/// for it: it has the maker's name or the model in it ("Samsung 7 Series (55)", "[LG] webOS TV OLED55C2",
+/// "My Passport" on a "My Passport 25E2"). A name you chose ("Thunderstormers", "Pavan's Living Room")
+/// is never replaced by a brand.
+func isFactoryName(_ name: String, brand: String, model: String?) -> Bool {
+    if brandIn(name) == brand { return true }
+    let n = name.lowercased()
+    guard let m = model?.trimmingCharacters(in: .whitespaces).lowercased(), m.count >= 3 else { return false }
+    if n.contains(m) || m.contains(n) { return true }
+    return m.split(whereSeparator: { " _-".contains($0) })
+        .contains { $0.count >= 3 && $0.contains(where: \.isNumber) && n.contains($0) }
+}
+
+/// A drive's or screen's name for the left wing: as you named it when it fits; else its maker and what
+/// it is, read from the device ("LG Display", "LaCie SSD", "Samsung SSD", "TCL TV"), which scrolls when
+/// it's wider than the wing; with no known maker, your name (scrolling when long).
+func deviceLabel(name: String, brand: String?, kind: String) -> String {
+    if wingTextWidth(name, medium: false) <= wingLabelRoom { return name }
+    if let brand { return "\(brand) \(kind)" }
+    return shortName(name, room: wingLabelRoom)
+}
+
 /// Short everyday app names, so they fit beside the icon ("Brave Browser" → "Brave").
 func shortAppName(_ n: String) -> String {
     var n = n
@@ -2552,33 +2707,97 @@ final class FileCopyWatcher: @unchecked Sendable {   // used on the main queue o
     static func destination(_ url: URL?) -> String {
         guard let url else { return "" }
         let folder = url.deletingLastPathComponent()
-        if let v = try? folder.resourceValues(forKeys: [.volumeURLKey, .volumeLocalizedNameKey, .volumeIsInternalKey]),
-           v.volumeIsInternal == false, let name = v.volumeLocalizedName { return name }
+        if let v = try? folder.resourceValues(forKeys: [.volumeURLKey, .volumeLocalizedNameKey]),
+           let vol = v.volume, DriveWatcher.isDrive(vol), let name = v.volumeLocalizedName { return name }   // SD cards too
         return folder.lastPathComponent
+    }
+}
+
+// MARK: - AirPlay TVs' makers (as they announce themselves on the network)
+
+/// Who made an AirPlay TV, from what it announces on the network (Bonjour _airplay._tcp:
+/// manufacturer=TCL, model=55QM67K), so its label doesn't depend on the name you gave it.
+/// Browsing starts the first time an AirPlay screen connects; macOS asks once for Local Network access.
+final class AirPlayMakers {
+    struct Maker { var brand: String; var kind: String; var model: String }
+    private(set) var known: [String: Maker] = [:]       // AirPlay name → maker
+    private var browser: NWBrowser?
+    private var waiting: [(name: String, done: (Maker?) -> Void)] = []
+
+    /// The maker of the AirPlay device with this name: at once if known, else as soon as it's heard
+    /// (nil after 2 s: no access, or it doesn't say).
+    func lookup(_ name: String, done: @escaping (Maker?) -> Void) {
+        if let m = known[name] { done(m); return }
+        start()
+        waiting.append((name, done))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.answer(name, giveUp: true) }
+    }
+
+    private func answer(_ name: String, giveUp: Bool) {
+        let m = known[name]
+        guard m != nil || giveUp else { return }
+        let ready = waiting.filter { $0.name == name }
+        waiting.removeAll { $0.name == name }
+        ready.forEach { $0.done(m) }
+    }
+
+    private func start() {
+        guard browser == nil else { return }
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: "_airplay._tcp", domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { [weak self] results, _ in self?.heard(results) }
+        b.stateUpdateHandler = { [weak self] state in                // failed: look again next time
+            if case .failed = state { self?.browser?.cancel(); self?.browser = nil }
+        }
+        b.start(queue: .main)
+        browser = b
+    }
+
+    private func heard(_ results: Set<NWBrowser.Result>) {
+        for r in results {
+            guard case let .service(name, _, _, _) = r.endpoint, case let .bonjour(txt) = r.metadata else { continue }
+            let model = txt.dictionary["model"] ?? ""
+            var brand = txt.dictionary["manufacturer"].map(Self.clean)
+            var kind = "TV"
+            if model.hasPrefix("AppleTV") { brand = "Apple" }
+            else if model.hasPrefix("Mac") || model.hasPrefix("iMac") { brand = "Apple"; kind = "Mac" }
+            guard let brand, !brand.isEmpty else { continue }
+            known[name] = Maker(brand: brand, kind: kind, model: model)
+            answer(name, giveUp: false)
+        }
+    }
+
+    /// "LG Electronics" → "LG", "Samsung Electronics Co., Ltd." → "Samsung"; a maker not on the list as it writes itself.
+    static func clean(_ raw: String) -> String {
+        var m = raw.trimmingCharacters(in: .whitespaces)
+        if let b = knownBrands[m.lowercased()] ?? brandIn(m) { return b }
+        for tail in [" Co., Ltd.", " Co.,Ltd.", " Ltd.", " Inc.", " Inc", " Corporation", " Corp.", " Electronics"] where m.hasSuffix(tail) {
+            m = String(m.dropLast(tail.count))
+        }
+        return m
     }
 }
 
 // MARK: - Drives (plugged in, ejected; disk images and network shares are left out)
 
 final class DriveWatcher {
-    var onMount: ((String, Int64?) -> Void)?           // name, free bytes
-    var onGone: ((String, Bool) -> Void)?              // name, ejected first (safe) or pulled out
-    private var names: [String: String] = [:]          // mount path → name, for drives only
+    var onMount: ((String, Int64?, String) -> Void)?   // label, free bytes, symbol (an SD card or a drive)
+    var onGone: ((String, Bool) -> Void)?              // label, ejected first (safe) or pulled out
+    private var names: [String: String] = [:]          // mount path → label, for drives only
     private var ejecting: [String: Date] = [:]          // mount path → when an eject started
 
     func start() {
         for url in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
         where Self.isDrive(url) {
-            names[url.path] = Self.name(url)
+            names[url.path] = Self.identity(url).label
         }
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] n in
             guard let self, let url = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL, Self.isDrive(url) else { return }
-            let name = Self.name(url)
-            self.names[url.path] = name
+            let id = Self.identity(url)
+            self.names[url.path] = id.label
             let free = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
                 .volumeAvailableCapacityForImportantUsage
-            self.onMount?(name, free)
+            self.onMount?(id.label, free, id.symbol)
         }
         nc.addObserver(forName: NSWorkspace.willUnmountNotification, object: nil, queue: .main) { [weak self] n in
             if let url = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL { self?.ejecting[url.path] = Date() }
@@ -2597,18 +2816,54 @@ final class DriveWatcher {
         (try? url.resourceValues(forKeys: [.volumeLocalizedNameKey]))?.volumeLocalizedName ?? url.lastPathComponent
     }
 
-    /// A USB/Thunderbolt drive or SD card: on this Mac, browsable, not built in, and not a disk image.
+    /// The drive's label for the wings and its icon. A long name becomes the maker and what it is,
+    /// read from the drive itself ("Samsung" + an SSD), never guessed from the name's other words.
+    static func identity(_ url: URL) -> (label: String, symbol: String) {
+        let name = Self.name(url)
+        var vendor: String?, model: String?, kind = "Drive", symbol = "externaldrive.fill"
+        if let session = DASessionCreate(kCFAllocatorDefault),
+           let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
+           let d = DADiskCopyDescription(disk) as? [CFString: Any] {
+            if d[kDADiskDescriptionDeviceProtocolKey] as? String == "Secure Digital" {
+                kind = "SD Card"; symbol = "sdcard.fill"        // the card's maker isn't known, only the slot's
+            } else {
+                model = d[kDADiskDescriptionDeviceModelKey] as? String
+                vendor = (d[kDADiskDescriptionDeviceVendorKey] as? String)
+                    .flatMap { knownBrands[$0.trimmingCharacters(in: .whitespaces).lowercased()] }
+                    ?? model.flatMap(brandIn)
+                if isSolidState(disk) { kind = "SSD" }
+            }
+        }
+        // The maker's name only while the drive still has the name it came with; one you renamed stays
+        // yours (even if it has another maker's name in it: "Apple Photos" on a Samsung drive).
+        if let v = vendor {
+            return (deviceLabel(name: name, brand: isFactoryName(name, brand: v, model: model) ? v : nil, kind: kind), symbol)
+        }
+        return (deviceLabel(name: name, brand: brandIn(name), kind: kind), symbol)
+    }
+
+    private static func isSolidState(_ disk: DADisk) -> Bool {
+        let media = DADiskCopyIOMedia(disk)
+        guard media != 0 else { return false }
+        defer { IOObjectRelease(media) }
+        let c = IORegistryEntrySearchCFProperty(media, kIOServicePlane, "Device Characteristics" as CFString, kCFAllocatorDefault,
+                                                IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)) as? [String: Any]
+        return c?["Medium Type"] as? String == "Solid State"
+    }
+
+    /// A USB/Thunderbolt drive or SD card: on this Mac, browsable, not the Mac's own disk, and not a disk image.
+    /// The built-in SD card slot counts as "internal" to macOS, so a card in it is let in by its protocol.
     static func isDrive(_ url: URL) -> Bool {
         guard let v = try? url.resourceValues(forKeys: [.volumeIsLocalKey, .volumeIsInternalKey, .volumeIsBrowsableKey,
                                                          .volumeIsRootFileSystemKey]),
-              v.volumeIsLocal == true, v.volumeIsBrowsable == true, v.volumeIsRootFileSystem != true,
-              v.volumeIsInternal == false else { return false }
+              v.volumeIsLocal == true, v.volumeIsBrowsable == true, v.volumeIsRootFileSystem != true else { return false }
         guard let session = DASessionCreate(kCFAllocatorDefault),
               let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
-              let d = DADiskCopyDescription(disk) as? [CFString: Any] else { return true }
+              let d = DADiskCopyDescription(disk) as? [CFString: Any] else { return v.volumeIsInternal == false }
         let model = (d[kDADiskDescriptionDeviceModelKey] as? String ?? "").trimmingCharacters(in: .whitespaces)
         let proto = d[kDADiskDescriptionDeviceProtocolKey] as? String ?? ""
-        return model != "Disk Image" && proto != "Virtual Interface"
+        if model == "Disk Image" || proto == "Virtual Interface" { return false }
+        return v.volumeIsInternal == false || proto == "Secure Digital"
     }
 }
 
@@ -3620,7 +3875,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // if it's the only one, it's the screen that was there before.
             let name = screenNames[id] ?? (externals.count == 1 && before.count == 1 ? nil : "Display")
             var l = Self.screenLink(name: name, mirroring: CGDisplayIsInMirrorSet(id) != 0)
-            if name == nil, let was = before.first { l.name = was.name; l.symbol = was.symbol }
+            if name == nil, let was = before.first { l.name = was.name; l.symbol = was.symbol; l.brand = was.brand }
+            if l.symbol == "display" { l.brand = Self.edidBrand(CGDisplayVendorNumber(id)) ?? l.brand }
+            // An AirPlay TV's maker only while it has its factory name; a TV you renamed keeps your name.
+            if l.symbol == "airplayvideo", let m = airplayMakers.known[l.name] { Self.apply(m, to: &l) }
             return l
         }
         guard announce else { return }
@@ -3637,16 +3895,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 lastScreenAlert = "\(l.name) Disconnected at \(Date())"
             }
         }
-        unmatched.forEach(announceScreen)                                   // connected
+        // Connected. An AirPlay TV says who made it on the network; wait for that (at most 2 s) so a long
+        // factory name can show as "LG TV". Announced only if it's still connected then, as it is then
+        // (unplugged or switched meanwhile: no stale "Extended").
+        for l in unmatched {
+            guard l.symbol == "airplayvideo", airplayMakers.known[l.name] == nil else { announceScreen(l); continue }
+            airplayMakers.lookup(l.name) { [weak self] m in
+                guard let self, let i = self.links.firstIndex(where: { $0.name == l.name }) else { return }
+                if let m { Self.apply(m, to: &self.links[i]) }
+                self.announceScreen(self.links[i])
+            }
+        }
+    }
+
+    private let airplayMakers = AirPlayMakers()
+
+    /// An AirPlay TV's maker, as the TV announces it: it stands in for a long factory name; a TV you
+    /// renamed keeps your name, even one with another maker's name in it ("Sony Room" on a TCL TV).
+    static func apply(_ m: AirPlayMakers.Maker, to l: inout ScreenLink) {
+        if isFactoryName(l.name, brand: m.brand, model: m.model) { l.brand = m.brand; l.kind = m.kind } else { l.brand = nil }
+    }
+
+    /// "LG Display", "Sony TV" when the screen's own name is too long; "iPad" as it is.
+    static func screenLabel(_ l: ScreenLink) -> String {
+        l.symbol == "ipad.landscape" ? l.name
+            : deviceLabel(name: l.name, brand: l.brand, kind: l.kind ?? (l.symbol == "airplayvideo" ? "TV" : "Display"))
+    }
+
+    /// A monitor's maker from the three-letter code in its EDID ("GSM" → LG, "DEL" → Dell).
+    static func edidBrand(_ v: UInt32) -> String? {
+        guard v != 0, v != 0xFFFF_FFFF else { return nil }
+        let code = String([(v >> 10) & 0x1f, (v >> 5) & 0x1f, v & 0x1f].map { Character(UnicodeScalar(UInt8($0 + 64))) })
+        return ["GSM": "LG", "LGD": "LG", "DEL": "Dell", "SAM": "Samsung", "SEC": "Samsung", "APP": "Apple", "BNQ": "BenQ",
+                "AUS": "ASUS", "ACR": "Acer", "HWP": "HP", "HPN": "HP", "AOC": "AOC", "MSI": "MSI", "PHL": "Philips",
+                "VSC": "ViewSonic", "LEN": "Lenovo", "ENC": "EIZO", "SNY": "Sony", "GBT": "Gigabyte", "XMI": "Xiaomi",
+                "SHP": "Sharp", "VIZ": "Vizio", "HEC": "Hisense", "MEI": "Panasonic", "HWV": "Huawei"][code]
     }
 
     private func announceScreenGone(_ l: ScreenLink) {
-        showWhenFree(Notice(symbol: l.symbol, tint: islandWhite, title: l.name, subtitle: "",
-                    trailing: "Disconnected", trailingTint: .gray), for: 3)
+        showWhenFree(Notice(symbol: l.symbol, tint: islandWhite, title: Self.screenLabel(l), subtitle: "",
+                    trailing: "Disconnected", trailingTint: .gray, scrollsLong: true), for: 3)
     }
 
     private func announceScreen(_ l: ScreenLink) {
-        showWhenFree(Notice(symbol: l.symbol, tint: islandWhite, title: l.name, subtitle: "", trailing: l.mode), for: 3)
+        showWhenFree(Notice(symbol: l.symbol, tint: islandWhite, title: Self.screenLabel(l), subtitle: "",
+                            trailing: l.mode, scrollsLong: true), for: 3)
         lastScreenAlert = "\(l.name) \(l.mode) at \(Date())"
     }
 
@@ -3658,9 +3951,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return ScreenLink(name: "iPad", symbol: "ipad.landscape", mirroring: mirroring)
         }
         if raw.hasSuffix(" (AirPlay)") {
-            return ScreenLink(name: String(raw.dropLast(10)), symbol: "airplayvideo", mirroring: mirroring)
+            let name = String(raw.dropLast(10))
+            return ScreenLink(name: name, symbol: "airplayvideo", mirroring: mirroring, brand: brandIn(name))
         }
-        return ScreenLink(name: raw, symbol: "display", mirroring: mirroring)
+        return ScreenLink(name: raw, symbol: "display", mirroring: mirroring, brand: brandIn(raw))
     }
 
     /// Screen rectangle the island occupies in a given state.
@@ -4441,12 +4735,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func show(_ n: Notice, for seconds: Double) {
+        var seconds = seconds
+        if n.scrollsLong {        // a long name: up until it has scrolled round once, then 1.5 s more
+            seconds = max(seconds, ScrollingName.neededTime(n.title, room: model.noticeWing - 9 - 22 - 6, medium: false),
+                          ScrollingName.neededTime(n.trailing, room: model.noticeWing - 12, medium: true))
+        }
         if !n.urgent, waiting?.notice.id == n.id { waiting = nil }
+        model.noticeShownAt = .distantFuture      // its name rests on its start until it has slid in
         model.noticeShown = false
         model.notice = n
         // Next frame: the label and value slide in from the island's edges and fade in, like iPhone.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            if self?.model.notice?.id == n.id { self?.model.noticeShown = true }
+            if self?.model.notice?.id == n.id { self?.model.noticeShownAt = Date(); self?.model.noticeShown = true }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard let self, self.model.notice?.id == n.id else { return }
@@ -4636,9 +4936,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard model.notice == nil || model.notice?.opensClipboard == true || model.notice?.opensApp != nil else { return }
         let icon = (iconApp ?? app).flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.map { appIcon(atPath: $0.path) }
         let needsYou = detail.lowercased().contains("needs")
-        show(Notice(symbol: symbol, tint: islandWhite, title: title, subtitle: "", trailing: detail,
-                    trailingTint: needsYou ? .orange : islandWhite, leadingIcon: icon, opensApp: app, urgent: needsYou),
-             for: needsYou ? 6 : 4)
+        let n = Notice(symbol: symbol, tint: islandWhite, title: title, subtitle: "", trailing: detail,
+                       trailingTint: needsYou ? .orange : islandWhite, leadingIcon: icon, opensApp: app, urgent: needsYou)
+        // Another session's "Done" waits for a "Needs You" to finish showing instead of replacing it.
+        if needsYou { show(n, for: 6) } else { showWhenFree(n, for: 4) }
     }
 
     private let copies = FileCopyWatcher()
@@ -4663,19 +4964,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         copies.onChange = { [weak self] t in self?.copyTask = t }
         copies.onFinished = { [weak self] dest in
             self?.showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Copied", subtitle: "",
-                              trailing: dest, trailingTint: islandWhite), for: 3)
+                              trailing: shortName(dest, room: wingValueRoom, medium: true), trailingTint: islandWhite,
+                              scrollsLong: true), for: 3)
         }
         copies.start()
-        drives.onMount = { [weak self] name, free in
-            self?.showWhenFree(Notice(symbol: "externaldrive.fill", tint: islandWhite, title: name, subtitle: "",
-                              trailing: free.map { "\(Self.bytes($0)) Free" } ?? "Connected", trailingTint: .gray), for: 3)
+        drives.onMount = { [weak self] label, free, symbol in
+            self?.showWhenFree(Notice(symbol: symbol, tint: islandWhite, title: label, subtitle: "",
+                              trailing: free.map { "\(Self.bytes($0)) Free" } ?? "Connected", trailingTint: .gray,
+                              scrollsLong: true), for: 3)
         }
         drives.onGone = { [weak self] name, ejected in
             // Pulled out without ejecting: an orange warning, since a file being saved may be incomplete.
             let n = Notice(symbol: ejected ? "eject.fill" : "externaldrive.badge.exclamationmark",
                            tint: ejected ? islandWhite : .orange, title: name,
                            subtitle: "", trailing: ejected ? "Ejected" : "Not Ejected",
-                           trailingTint: ejected ? .green : .orange, urgent: !ejected)
+                           trailingTint: ejected ? .green : .orange, urgent: !ejected, scrollsLong: true)
             if ejected { self?.showWhenFree(n, for: 3) } else { self?.show(n, for: 4) }
         }
         drives.start()
@@ -4739,14 +5042,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // "Online · Home Wi-Fi": the network's name goes on the right, where a typical name fits
                 // the normal wing. Without Location access macOS hides the name: "Online · Wi-Fi".
                 showWhenFree(Notice(symbol: hotspot ? "personalhotspot" : "wifi", tint: .green, title: "Online",
-                            subtitle: "", trailing: Self.wifiName() ?? kind, trailingTint: islandWhite), for: 3)
+                            subtitle: "", trailing: shortName(Self.wifiName() ?? kind, room: wingValueRoom, medium: true),
+                            trailingTint: islandWhite, scrollsLong: true), for: 3)
                 return
             }
         }
         if online, hotspot, !netHotspot {
             let name = Self.wifiName()           // the iPhone's hotspot name ("Pavan's iPhone")
             showWhenFree(Notice(symbol: "personalhotspot", tint: .green, title: "Hotspot", subtitle: "",
-                        trailing: name ?? "Connected", trailingTint: islandWhite), for: 3)
+                        trailing: shortName(name ?? "Connected", room: wingValueRoom, medium: true),
+                        trailingTint: islandWhite, scrollsLong: true), for: 3)
         }
     }
 
@@ -5236,7 +5541,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "claudedone": appAlert(title: "Claude", detail: "Done", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "claudeneeds": appAlert(title: "Claude", detail: "Needs You", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
-        case "drivemount": drives.onMount?("T7", 412_000_000_000)
+        case "drivemount": drives.onMount?("T7", 412_000_000_000, "externaldrive.fill")
+        case _ where what.hasPrefix("drivemount:"):   // drivemount:<name>[|ssd|sd|hdd[|maker]]: what a drive like that shows
+            let f = what.dropFirst(11).split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            let kind = f.count > 1 ? (f[1] == "sd" ? "SD Card" : f[1] == "ssd" ? "SSD" : "Drive") : "Drive"
+            let maker = f.count > 2 ? knownBrands[f[2].lowercased()] : nil
+            // as identity(): a maker the drive reports only for its factory name; none reported → a maker in the name
+            let brand = kind == "SD Card" ? brandIn(f[0])
+                : maker.map { isFactoryName(f[0], brand: $0, model: f.count > 3 ? f[3] : nil) ? $0 : nil } ?? brandIn(f[0])
+            drives.onMount?(deviceLabel(name: f[0], brand: brand, kind: kind),
+                            412_000_000_000, kind == "SD Card" ? "sdcard.fill" : "externaldrive.fill")
+        case _ where what.hasPrefix("screenname:"):   // screenname:<name>[|maker]: a screen with that name connects
+            let f = what.dropFirst(11).split(separator: "|").map(String.init)
+            var l = Self.screenLink(name: f.first ?? "", mirroring: false)
+            // screenname:<name>|<maker>[|<model>]: a monitor always has its maker's name; an AirPlay TV
+            // only while it has its factory name
+            if f.count > 1, let b = knownBrands[f[1].lowercased()] {
+                if l.symbol == "airplayvideo" { Self.apply(.init(brand: b, kind: "TV", model: f.count > 2 ? f[2] : ""), to: &l) }
+                else { l.brand = b }
+            }
+            announceScreen(l)
+        case _ where what.hasPrefix("wifiname:"):     // wifiname:<name>: "Online" with that network name
+            show(Notice(symbol: "wifi", tint: .green, title: "Online", subtitle: "",
+                        trailing: shortName(String(what.dropFirst(9)), room: wingValueRoom, medium: true),
+                        trailingTint: islandWhite, scrollsLong: true), for: 3)
         case "driveeject": drives.onGone?("T7", true)
         case "driveyank": drives.onGone?("T7", false)
         case _ where what.hasPrefix("net:"):     // net:<online 0/1>:<hotspot 0/1>  (runs the real rules)
@@ -5285,6 +5613,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "refreshicons": AppIcons.shared.refresh()
         case "screenalert":       // what a connecting iPad shows in the wings
             announceScreen(Self.screenLink(name: "Sidecar Display (AirPlay)", mirroring: false))
+        case _ where what.hasPrefix("airplay:"):     // airplay:<AirPlay name>: that TV connects (its maker read from the network)
+            let name = String(what.dropFirst(8))
+            airplayMakers.lookup(name) { [weak self] m in
+                var l = Self.screenLink(name: name + " (AirPlay)", mirroring: false)
+                if let m { Self.apply(m, to: &l) }
+                self?.announceScreen(l)
+            }
         case "screenalert:mirror": announceScreen(Self.screenLink(name: "Sidecar Display (AirPlay)", mirroring: true))
         case "screenalert:gone": announceScreenGone(Self.screenLink(name: "Sidecar Display (AirPlay)", mirroring: false))
         case _ where what.hasPrefix("moved:"):   // moved:<Pasted|Dropped>:<bundle id of a running app>, with the newest clip

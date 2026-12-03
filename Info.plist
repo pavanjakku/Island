@@ -28,6 +28,12 @@
     <string>Dynamic Island shows your Wi-Fi network's name when you get back online. macOS only gives an app the network name with Location access; Island never looks up where you are.</string>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>Dynamic Island shows your Wi-Fi network's name when you get back online. macOS only gives an app the network name with Location access; Island never looks up where you are.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Dynamic Island reads who made an AirPlay TV (it announces this on your network) so the TV shows by its maker, like "TCL TV", whatever you named it.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_airplay._tcp</string>
+    </array>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Dynamic Island measures how loud the music is so the bars in the notch move with it. Nothing is recorded or saved.</string>
 </dict>

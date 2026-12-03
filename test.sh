@@ -1,3 +1,10 @@
 #!/bin/zsh
-# Shows an Island state for testing: hold | samplemusic | nomusic | tap:playpause | tap:next | tap:previous | tap:clipboard | tap:clip<N> | tap:delete<N> | tap:pin<N> | tap:plain<N> | tap:open<N> | ageclip<N>|ageshots | key:clipboard | copiedfrom:<app path> | drop:<x>,<y> | tap:notice | outputs | expand | collapse | clipboard | close | status | screens | screenalert | screenalert:mirror | screenalert:gone | moved:<Pasted|Dropped>:<bundle id> | claudedone | claudeneeds | drivemount | driveeject | driveyank | nowoke | net:<online>:<hotspot> | backup:<pct>|backup:done | power:<pct>:<onAC>:<charging>:<minToFull> | pluggedlongago | iconof:<app path> | refreshicons | audioapps | stall | lowpower | headphonesgone | play | liveoff | liveon | download | downloadunknown | nodownload | charging | unplug | low | full | headphones | reset
-osascript -l JavaScript -e "ObjC.import('Foundation'); \$.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately('local.island.test', '${1:?usage: ./test.sh <state> (see top of file)}', \$(), true)" >/dev/null
+# Shows an Island state for testing: hold | samplemusic | nomusic | tap:playpause | tap:next | tap:previous | tap:clipboard | tap:clip<N> | tap:delete<N> | tap:pin<N> | tap:plain<N> | tap:open<N> | ageclip<N>|ageshots | key:clipboard | copiedfrom:<app path> | drop:<x>,<y> | tap:notice | outputs | expand | collapse | clipboard | close | status | screens | screenalert | screenalert:mirror | screenalert:gone | screenname:<name> | moved:<Pasted|Dropped>:<bundle id> | claudedone | claudeneeds | drivemount | drivemount:<name> | driveeject | driveyank | wifiname:<name> | nowoke | net:<online>:<hotspot> | backup:<pct>|backup:done | power:<pct>:<onAC>:<charging>:<minToFull> | pluggedlongago | iconof:<app path> | refreshicons | audioapps | stall | lowpower | headphonesgone | play | liveoff | liveon | download | downloadunknown | nodownload | charging | unplug | low | full | headphones | reset
+# The state goes to JavaScript as an argument, so names with quotes or apostrophes ("Pavan's iPhone") work.
+osascript -l JavaScript - "${1:?usage: ./test.sh <state> (see top of file)}" <<'JS' >/dev/null
+function run(argv) {
+  ObjC.import('Foundation');
+  $.NSDistributedNotificationCenter.defaultCenter
+    .postNotificationNameObjectUserInfoDeliverImmediately('local.island.test', argv[0], $(), true);
+}
+JS
