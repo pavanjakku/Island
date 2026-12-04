@@ -159,7 +159,12 @@ final class IslandModel: ObservableObject {
     @Published var artColor: NSColor = .white   // tint for the waveform, taken from the artwork
     @Published var outputName = ""              // current sound output (for the output button icon)
     @Published var outputKind: UInt32 = 0
-    @Published var notice: Notice?
+    @Published var notice: Notice? {
+        didSet { if notice == nil { noticeClosing = false } }   // gone however it went: not closing any more
+    }
+    /// The notice that counts as showing: one that is closing is already gone for everything else
+    /// (a copy, a tap, other news, the open island), though it is still drawn while it fades.
+    var liveNotice: Notice? { noticeClosing ? nil : notice }
     @Published var battery: BatteryInfo?
     @Published var download: DownloadInfo?
     @Published var custom: CustomActivity?
@@ -178,6 +183,8 @@ final class IslandModel: ObservableObject {
         didSet { if lifted != oldValue { debugHoverLog(lifted ? "lift" : "drop") } }
     }
     @Published var noticeShown = false     // drives the notice's slide-in
+    /// The notice is going: the island closes to what comes next while its text fades with it.
+    @Published var noticeClosing = false
     var noticeShownAt = Date.distantFuture // when it slid in: a long name scrolls from then
     /// A video is playing full screen: keep to the bare notch (alerts still show).
     @Published var videoFullScreen = false
@@ -252,7 +259,7 @@ final class IslandModel: ObservableObject {
     }
     var primary: Activity? { activities.first }
     /// Rows shown in the open island: an alert, your own activity, a download.
-    var activityRowCount: Int { (notice != nil ? 1 : 0) + (custom != nil ? 1 : 0) + (task != nil ? 1 : 0) + (download != nil ? 1 : 0) }
+    var activityRowCount: Int { (liveNotice != nil ? 1 : 0) + (custom != nil ? 1 : 0) + (task != nil ? 1 : 0) + (download != nil ? 1 : 0) }
 
     var state: IslandState {
         if expanded { return showingClipboard ? .clipboard : .expanded }
@@ -268,7 +275,9 @@ final class IslandModel: ObservableObject {
         case .compact:
             if showsSongPeek { return CGSize(width: notchWidth + hoverWing * 2, height: notchHeight + lift.1) }
             return CGSize(width: notchWidth + activeWing * 2 + lift.0, height: notchHeight + lift.1)
-        case .notice: return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
+        case .notice:
+            if noticeClosing { return size(for: primary != nil ? .compact : .idle) }   // closing to that
+            return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
             // No music app running (or stopped): no music card, just the clipboard button and Siri.
             let hasMusic = showMusic && nowPlaying != nil
@@ -661,18 +670,21 @@ struct IslandView: View {
                     .id(state)
             }
             .frame(width: size.width, height: size.height)
-            .clipped()
+            // Trimmed to the island's own rounded shape, not a rectangle: a notice fading out as the island
+            // closes is drawn as one black layer, and a rectangle let it square off the rounded corners.
+            .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: radius, bottomTrailingRadius: radius, style: .continuous))
             .contentShape(Rectangle())
             .onTapGesture {
-                if state == .notice, m.notice?.undoable == true { actions.undoPause() }   // "Paused" → play again
-                else if state == .notice, m.notice?.opensClipboard == true { actions.openClipboard() }
-                else if state == .notice, let app = m.notice?.opensApp { actions.openApp(app) }
+                if state == .notice, m.liveNotice?.undoable == true { actions.undoPause() }   // "Paused" → play again
+                else if state == .notice, m.liveNotice?.opensClipboard == true { actions.openClipboard() }
+                else if state == .notice, let app = m.liveNotice?.opensApp { actions.openApp(app) }
                 else if [.idle, .compact, .notice].contains(state) { actions.expand() }
             }
 
         }
         .animation(springy, value: state)
         .animation(springy, value: m.notice)
+        .animation(springy, value: m.noticeClosing)
         .animation(springy, value: m.lifted)
         .animation(springy, value: m.showsSongPeek)
         .animation(springy, value: m.clips.count)
@@ -799,7 +811,7 @@ struct IslandView: View {
     @ViewBuilder var activityRows: some View {
         // An alert (charging, low battery…) that arrives while the island is open: a row of its own,
         // since the open island covers the spot beside the notch where it would otherwise show.
-        if let n = m.notice { noticeRow(n).id(n.id) }     // own identity: no text morph (memory)
+        if let n = m.liveNotice { noticeRow(n).id(n.id) }     // own identity: no text morph (memory)
         if let c = m.custom {
             activityRow(symbol: c.symbol, tint: .cyan, title: c.title, fraction: c.fraction,
                         value: customValue(c), fractionKnown: c.fraction != nil)
@@ -891,8 +903,8 @@ struct IslandView: View {
             }
             .frame(width: m.noticeWing - 9, alignment: .leading)
             .padding(.leading, 9)                // + the box's 3 pt = the same 12 pt edge as the right side
-            .offset(x: m.noticeShown ? 0 : -14)
-            .opacity(m.noticeShown ? 1 : 0)
+            .offset(x: m.noticeShown || m.noticeClosing ? 0 : -14)   // closing: fades where it is
+            .opacity(m.noticeShown && !m.noticeClosing ? 1 : 0)
             Spacer(minLength: m.notchWidth)
             // Mirrors the left side: text, then the app icon at the outer edge (like the symbol on the
             // left). App icons carry ~10% transparent margin, so 16 pt reads as the 13 pt symbol's size;
@@ -916,11 +928,14 @@ struct IslandView: View {
             }
             .frame(width: m.noticeWing - 12, alignment: .trailing)
             .padding(.trailing, 12)
-            .offset(x: m.noticeShown ? 0 : 14)
-            .opacity(m.noticeShown ? 1 : 0)
+            .offset(x: m.noticeShown || m.noticeClosing ? 0 : 14)   // closing: fades where it is
+            .opacity(m.noticeShown && !m.noticeClosing ? 1 : 0)
         }
         .frame(height: m.notchHeight)
         .animation(.spring(response: 0.45, dampingFraction: 0.82), value: m.noticeShown)
+        // Fades quicker than the island closes (0.12 s, easing out), so the text is gone before the
+        // closing edges reach it instead of being cut through by them.
+        .animation(.easeOut(duration: 0.12), value: m.noticeClosing)
     }
 
     // MARK: Expanded
@@ -932,7 +947,7 @@ struct IslandView: View {
             if m.showMusic, m.nowPlaying != nil { music }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, (m.showMusic && m.nowPlaying != nil) || m.download != nil || m.custom != nil || m.task != nil || m.notice != nil ? 8 : 0)
+        .padding(.bottom, (m.showMusic && m.nowPlaying != nil) || m.download != nil || m.custom != nil || m.task != nil || m.liveNotice != nil ? 8 : 0)
     }
 
     @ViewBuilder func artworkView(size: CGFloat, corner: CGFloat) -> some View {
@@ -1223,7 +1238,7 @@ struct ScrollingName: View {
     var body: some View {
         let width = wingTextWidth(text, medium: medium)
         if ceil(width) + 1 <= room {
-            Text(text).font(font).foregroundColor(color).lineLimit(1)
+            Text(text).font(font).foregroundColor(color ?? islandWhite).lineLimit(1)
         } else {
             // Each copy sits in a slot of a fixed width, so one slot and one gap is exactly where the copy
             // lands: it ends where the name began and rests without a jump.
@@ -1241,9 +1256,9 @@ struct ScrollingName: View {
                     .frame(width: room, alignment: .leading)
                     .overlay(alignment: .leading) {
                         HStack(spacing: Self.gap) {
-                            Text(text).font(font).foregroundColor(color).lineLimit(1).fixedSize()
+                            Text(text).font(font).foregroundColor(color ?? islandWhite).lineLimit(1).fixedSize()
                                 .frame(width: slot, alignment: .leading)
-                            Text(text).font(font).foregroundColor(color).lineLimit(1).fixedSize()
+                            Text(text).font(font).foregroundColor(color ?? islandWhite).lineLimit(1).fixedSize()
                                 .frame(width: slot, alignment: .leading)
                         }
                         .fixedSize()
@@ -4659,7 +4674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Brief "Copied" in the wings, with what was copied (secret copies never get here).
         // Never over an alert (Paused with its undo, Resume, Low Battery…) or a full-screen video.
-        if !model.expanded, !model.videoFullScreen, model.notice == nil || model.notice?.opensClipboard == true {
+        if !model.expanded, !model.videoFullScreen, model.liveNotice == nil || model.liveNotice?.opensClipboard == true {
             show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: title, subtitle: "",
                         trailing: Self.copiedPreview(item), trailingTint: .gray,
                         // a colour shows its swatch; anything else the icon of the app it came from
@@ -4720,7 +4735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // On the clipboard too, so ⌘V pastes it straight away. When its 5 minutes are up it leaves
         // the clipboard as well (if nothing else was copied since).
         clipWatcher.write(item)
-        if !model.expanded, !model.videoFullScreen, model.notice == nil || model.notice?.opensClipboard == true {
+        if !model.expanded, !model.videoFullScreen, model.liveNotice == nil || model.liveNotice?.opensClipboard == true {
             show(Notice(symbol: "doc.on.clipboard", tint: islandWhite, title: "Copied", subtitle: "",
                         trailing: "Screenshot", trailingTint: .gray,
                         trailingIcon: item.sourceIcon, opensClipboard: true), for: 2)
@@ -4794,7 +4809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Opens the island straight on the clipboard list (clicking a "Copied" notice, or ⌥V).
     private func openClipboard() {
-        let alert = model.notice.flatMap { $0.opensClipboard ? nil : $0 }   // a real alert stays, as a row
+        let alert = model.liveNotice.flatMap { $0.opensClipboard ? nil : $0 }   // a real alert stays, as a row
         expand()
         if let alert { model.notice = alert }
         model.now = Date()
@@ -4907,7 +4922,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.clips = model.arrange(list)
         }
         model.expanded = false; leftSince = nil
-        let quiet = model.notice.map { !$0.opensClipboard } ?? false   // an alert is showing: leave it be
+        let quiet = model.liveNotice.map { !$0.opensClipboard } ?? false   // an alert is showing: leave it be
         // Island never takes focus, so the app you were typing in is still in front: press ⌘V there.
         // That needs Accessibility permission; without it, it's just copied ("⌘V to Paste").
         if AXIsProcessTrusted() {
@@ -5057,9 +5072,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A level notice: the first press slides it in; more presses change the bar in place and keep it
     /// up 1.5 s after the last one. It never covers a warning.
     private func showLevel(_ n: Notice) {
-        if model.notice?.urgent == true { return }
+        if model.liveNotice?.urgent == true { return }
         if var cur = model.notice, cur.level != nil, cur.title == n.title {
             cur.level = n.level; cur.trailing = n.trailing; cur.symbol = n.symbol
+            model.noticeClosing = false            // pressed again while it was closing: open again
             model.notice = cur
             noticeUntil = Date().addingTimeInterval(1.5)
         } else {
@@ -5071,7 +5087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard Date().timeIntervalSince(islandPastedAt) > 0.6 else { return }   // Island's own click-paste: already shown
         guard !(NSPasteboard.general.types ?? []).isEmpty else { return }       // nothing to paste
         guard !model.expanded, !model.videoFullScreen,
-              model.notice == nil || model.notice?.opensClipboard == true else { return }   // never over an alert
+              model.liveNotice == nil || model.liveNotice?.opensClipboard == true else { return }   // never over an alert
         guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
         let item = clipWatcher.current.flatMap { id in model.clips.first { $0.id == id } }
         show(Self.moved("Pasted", item, to: app), for: 1.5)
@@ -5312,7 +5328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// cuts a warning short. While one shows, the latest such news waits and shows once the warning is gone.
     private var waiting: (notice: Notice, seconds: Double)?
     private func showWhenFree(_ n: Notice, for seconds: Double) {
-        if model.notice?.urgent == true { waiting = (n, seconds); return }
+        if model.liveNotice?.urgent == true { waiting = (n, seconds); return }
         show(n, for: seconds)
     }
 
@@ -5325,6 +5341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !n.urgent, waiting?.notice.id == n.id { waiting = nil }
         model.noticeShownAt = .distantFuture      // its name rests on its start until it has slid in
         model.noticeShown = false
+        model.noticeClosing = false
         model.notice = n
         // Next frame: the label and value slide in from the island's edges and fade in, like iPhone.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
@@ -5343,8 +5360,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + left) { [weak self] in self?.hideNotice(id) }
             return
         }
-        model.notice = nil
-        if let w = waiting { waiting = nil; show(w.notice, for: w.seconds) }
+        // News waiting behind it takes its place at once (the island stays open).
+        if let w = waiting { waiting = nil; show(w.notice, for: w.seconds); return }
+        // The island closes to what comes next and the text fades with it, together; once closed
+        // the notice is gone. (Removing the notice at once made the text vanish in one frame.)
+        model.noticeClosing = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self, self.model.notice?.id == id else { return }       // another notice took over
+            guard self.model.noticeClosing else { self.hideNotice(id); return } // a key press opened it again
+            self.model.notice = nil
+            self.model.noticeClosing = false
+            if let w = self.waiting { self.waiting = nil; self.show(w.notice, for: w.seconds) }
+        }
     }
 
     // MARK: Battery
@@ -5534,7 +5561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                        trailingTint: needsYou ? .orange : islandWhite, leadingIcon: icon, opensApp: app, urgent: needsYou)
         // Another alert on screen (Saved, Charging, Low Battery…): this one waits and shows once that
         // goes, instead of being lost.
-        if !(model.notice == nil || model.notice?.opensClipboard == true || model.notice?.opensApp != nil) {
+        if !(model.liveNotice == nil || model.liveNotice?.opensClipboard == true || model.liveNotice?.opensApp != nil) {
             waiting = (n, needsYou ? 6 : 4); return
         }
         // Another session's "Done" waits for a "Needs You" to finish showing instead of replacing it.
@@ -5670,7 +5697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func chargeFollowUp(_ b: BatteryInfo) {
         guard b.onAC else { notChargingSince = nil; return }
-        let calm = model.notice == nil || model.notice?.opensClipboard == true
+        let calm = model.liveNotice == nil || model.liveNotice?.opensClipboard == true
         if !toldFullIn, b.charging, let m = b.minutesToFull, Date().timeIntervalSince(pluggedAt) < 300, calm {
             toldFullIn = true
             show(Notice(symbol: "bolt.fill", tint: .green, title: "Full In", subtitle: "",
@@ -6267,9 +6294,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 forgetOldClips()
             }
         case "tap:notice":        // a click on the closed island, as the tap gesture handles it
-            if model.notice?.undoable == true { undoPause() }
-            else if model.notice?.opensClipboard == true { openClipboard() }
-            else if let app = model.notice?.opensApp { openApp(app) }
+            if model.liveNotice?.undoable == true { undoPause() }
+            else if model.liveNotice?.opensClipboard == true { openClipboard() }
+            else if let app = model.liveNotice?.opensApp { openApp(app) }
             else { expand() }
         case _ where what.hasPrefix("tap:delete"): if let i = Int(what.dropFirst(10)), i < model.clips.count { deleteClip(model.clips[i]) }
         case _ where what.hasPrefix("tap:clip"): if let i = Int(what.dropFirst(8)), i < model.clips.count { copyClip(model.clips[i]) }
