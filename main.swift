@@ -318,8 +318,6 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         window = w
         refresh()
         if !w.isVisible { w.center() }
-        // Island has no Dock icon and macOS won't bring such an app forward on request, so this is a
-        // panel that takes the keyboard without making Island the front app (like the island itself).
         // Island has no Dock icon and never becomes the front app, so this is a panel that shows as
         // the active window without taking the front from the app you're in (like the island itself).
         w.orderFrontRegardless()
@@ -3341,6 +3339,7 @@ final class BackupWatcher {
 
     private func schedule(configured: Bool) {
         let wait: TimeInterval = running ? 5 : (configured ? 30 : 600)
+        timer?.invalidate()      // checkNow() during a check would otherwise leave two loops running
         timer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in self?.tick() }
     }
 
@@ -5379,11 +5378,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         if let next = self.pendingDownload { self.model.download = next }
                         self.pendingDownload = nil
                     }
-                    self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Saved", subtitle: "",
-                                     trailing: name, trailingTint: islandWhite), for: 3)
+                    self.showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Saved", subtitle: "",
+                                             trailing: name, trailingTint: islandWhite), for: 3)
                 }
             } else {
-                self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Saved", subtitle: "",
+                self.showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Saved", subtitle: "",
                                  trailing: name, trailingTint: islandWhite), for: 3)
             }
         }
@@ -5445,7 +5444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "done":
                 self.customExpiry?.invalidate(); self.customExpiry = nil
                 self.model.custom = nil
-                self.show(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Done", subtitle: "",
+                self.showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Done", subtitle: "",
                                  trailing: title, trailingTint: islandWhite), for: 3)
             default:
                 let pct = (d["progress"] as? NSNumber)?.doubleValue
@@ -5494,7 +5493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         defer { lastBattery = b; chargeFollowUp(b) }
         guard let old = lastBattery else { return }
         if b.onAC && !old.onAC {
-            pluggedAt = Date(); toldFullIn = false; toldPaused = false; notChargingSince = nil
+            pluggedAt = Date(); toldFullIn = false; toldPaused = false; toldCharged = false; notChargingSince = nil
             // Right after plugging in macOS often still says "not charging", so don't guess.
             show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                         trailing: "\(b.percent)%", trailingTint: .green), for: 3)
@@ -5504,7 +5503,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if !b.onAC, [20, 10, 5].contains(where: { old.percent > $0 && b.percent <= $0 }) {
             show(Notice(symbol: "battery.25percent", tint: .red, title: "Battery",
                         subtitle: "", trailing: "\(b.percent)%", trailingTint: .red, urgent: true), for: 6)
-        } else if b.onAC, b.percent >= 100, old.percent < 100 {
+        } else if b.onAC, b.percent >= 100, old.percent < 100, !toldCharged {
+            // Once per plug-in: left on the charger, macOS lets the battery slip to 99% and tops it up
+            // again and again, which would announce "Charged" each time.
+            toldCharged = true
             show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Charged", subtitle: "",
                         trailing: "100%", trailingTint: .green), for: 3)
         }
@@ -5526,11 +5528,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// from Claude Code running in Terminal). Without the app's icon, the SF Symbol shows instead.
     private func appAlert(title: String, detail: String, symbol: String, app: String?, iconApp: String? = nil) {
         if let app, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == app { return }
-        guard model.notice == nil || model.notice?.opensClipboard == true || model.notice?.opensApp != nil else { return }
         let icon = (iconApp ?? app).flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.map { appIcon(atPath: $0.path) }
         let needsYou = detail.lowercased().contains("needs")
         let n = Notice(symbol: symbol, tint: islandWhite, title: title, subtitle: "", trailing: detail,
                        trailingTint: needsYou ? .orange : islandWhite, leadingIcon: icon, opensApp: app, urgent: needsYou)
+        // Another alert on screen (Saved, Charging, Low Battery…): this one waits and shows once that
+        // goes, instead of being lost.
+        if !(model.notice == nil || model.notice?.opensClipboard == true || model.notice?.opensApp != nil) {
+            waiting = (n, needsYou ? 6 : 4); return
+        }
         // Another session's "Done" waits for a "Needs You" to finish showing instead of replacing it.
         if needsYou { show(n, for: 6) } else { showWhenFree(n, for: 4) }
     }
@@ -5658,6 +5664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // and "Charging · Paused 80%" when it holds the battery (Optimized Charging, a charge limit) for a minute.
     private var pluggedAt = Date.distantPast
     private var toldFullIn = false
+    private var toldCharged = false              // "Charged" already shown since plugging in
     private var toldPaused = false
     private var notChargingSince: Date?
 
