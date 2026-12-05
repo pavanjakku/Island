@@ -4,9 +4,9 @@
 // Idle      just the black notch; it "lifts" slightly when the pointer is over it
 // Compact   wings beside the notch while music plays (artwork + live waveform)
 // Notice    drops down for a few seconds (charging, low battery, headphones)
-// Expanded  click the island: music controls, clipboard and Siri buttons
+// Expanded  click the island: music controls, clipboard, Siri and Settings buttons
 // Clipboard click 📋 in the open island: the last things you copied; click one to copy it again
-// Right-click the island for its settings.
+// Settings  the ⚙︎ button beside Siri in the open island (right-click the clipboard page: Clear History).
 
 import Cocoa
 import SwiftUI
@@ -167,6 +167,8 @@ final class IslandModel: ObservableObject {
     /// (a copy, a tap, other news, the open island), though it is still drawn while it fades.
     var liveNotice: Notice? { noticeClosing ? nil : notice }
     @Published var battery: BatteryInfo?
+    /// Connected Bluetooth devices that report a battery (AirPods, a Magic Mouse…), lowest first.
+    @Published var devices: [DeviceBattery] = []
     @Published var download: DownloadInfo?
     @Published var custom: CustomActivity?
     @Published var task: SystemTask?                    // a Finder copy or Time Machine backup
@@ -230,7 +232,7 @@ final class IslandModel: ObservableObject {
         if hoverClip != lit { hoverClip = lit }
     }
 
-    // Settings (right-click menu), remembered between launches.
+    // Settings (the settings window), remembered between launches.
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
 
     let wing: CGFloat = 54     // narrow enough to clear the menu bar items beside the notch
@@ -297,7 +299,7 @@ final class IslandModel: ObservableObject {
 
 // MARK: - Settings window
 
-/// Island's own settings window ("Settings…" in the island's right-click menu, main page) — the one
+/// Island's own settings window (the ⚙︎ button beside Siri in the open island) — the one
 /// place these options are changed. Every change is used at once. Its close button closes it;
 /// Island keeps running. (No Esc/⌘W: Island never becomes the front app, so keys go to the app
 /// you're in.)
@@ -636,6 +638,7 @@ struct IslandActions {
     var expand: () -> Void
     var toggleClipboard: () -> Void
     var openSiri: () -> Void
+    var openSettings: () -> Void = {}
     var copyClip: (ClipItem) -> Void
     var deleteClip: (ClipItem) -> Void
     var openClipboard: () -> Void
@@ -1042,19 +1045,26 @@ struct IslandView: View {
         }
     }
 
-    /// Top band beside the notch: Siri on the left, clipboard on the right.
+    /// Top band beside the notch: Siri and Settings on the left, a connected device's icon and battery
+    /// (shown, not a button) and the clipboard on the right.
     /// Every row shares the same left edge (the artwork's) and right edge (the bars').
     /// Icon buttons have 5 pt of tap area around the glyph; the -5 puts the glyph on the edge.
     var topRow: some View {
         HStack {
-            SiriButton(size: 14) { actions.openSiri() }      // same size as the menu bar's icons (~14 pt)
-                .padding(.leading, -5)
-            Spacer()
-            IconButton(symbol: m.showingClipboard ? "doc.on.clipboard.fill" : "doc.on.clipboard", size: 14) {
-                actions.toggleClipboard()
+            HStack(spacing: 2) {                // 8 pt between the two tiles, as between the ring and 📋
+                SiriButton(size: 14) { actions.openSiri() }  // the Siri app's icon, as big as Settings' beside it
+                SettingsButton(size: 14) { actions.openSettings() }   // Island's settings window
             }
-            .help(m.showingClipboard ? "Back to music" : "Clipboard history")
-            .padding(.trailing, -5)
+            .padding(.leading, -5)               // the tiles 14 pt from the edge, as 📋 is on the right
+            Spacer()
+            HStack(spacing: 2) {
+                if let d = m.devices.first { DeviceRing(device: d, all: m.devices) }   // the lowest battery
+                IconButton(symbol: m.showingClipboard ? "doc.on.clipboard.fill" : "doc.on.clipboard", size: 15) {
+                    actions.toggleClipboard()
+                }
+                .help(m.showingClipboard ? "Back to music" : "Clipboard history")
+            }
+            .padding(.trailing, -7)          // 📋's glyph is narrower than its box: 14 pt from the edge, as Siri is on the left
         }
         .frame(height: m.notchHeight)                     // centred like the menu bar's own items
     }
@@ -1413,21 +1423,85 @@ struct IconButton: View {
     }
 }
 
-/// Siri-style colourful orb.
-struct SiriButton: View {
+/// The System Settings app's own icon (the one in the Dock), as the Siri button is Siri's orb. Drawn
+/// 8 pt larger than the 14 pt symbols: app icons carry ~10% transparent margin on each side and the
+/// dark tile's edge barely shows on black, so its tile reads about the height of the 📋 glyph.
+/// Taken from the app each time icons change, so it follows Light/Dark/Tinted icon styles.
+struct SettingsButton: View {
+    static let app = "/System/Applications/System Settings.app"
     let size: CGFloat
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Circle()
-                .fill(AngularGradient(colors: [.purple, .pink, .orange, .blue, .purple], center: .center))
-                .frame(width: size, height: size)
-                .overlay(Circle().fill(Color.black.opacity(0.35)).padding(size * 0.28))
-                .frame(width: size + 10, height: size + 10)
-                .contentShape(Rectangle())
+            Group {
+                if FileManager.default.fileExists(atPath: Self.app) {
+                    Image(nsImage: appIcon(atPath: Self.app)).resizable().interpolation(.high)
+                        .frame(width: size + 8, height: size + 8)
+                } else {
+                    Image(systemName: "gearshape.fill").font(.system(size: size))   // the app gone or moved
+                }
+            }
+            .frame(width: size + 10, height: size + 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressFade())
+        .help("Settings")
+        .accessibilityLabel("Settings")             // a picture, so VoiceOver needs its name
+    }
+}
+
+/// A connected Bluetooth device's battery: its icon inside a ring that fills with the level, like
+/// iPhone's Batteries widget (green, red at 20% and under). No number; the hover text has every
+/// device's exact numbers. Only shown, not a button.
+struct DeviceRing: View {
+    let device: DeviceBattery
+    let all: [DeviceBattery]
+    static let diameter: CGFloat = 22             // outer edge; larger than Siri, Settings and 📋 (18 pt) on purpose
+    var body: some View {
+        let tint: Color = device.percent <= 20 ? .red : .green
+        ZStack {
+            Circle().strokeBorder(islandWhite.opacity(0.22), lineWidth: 2.25)
+            Circle().inset(by: 1.125).trim(from: 0, to: CGFloat(max(0, min(100, device.percent))) / 100)
+                .stroke(tint, style: StrokeStyle(lineWidth: 2.25, lineCap: .round))
+                .rotationEffect(.degrees(-90))      // fills clockwise from 12 o'clock, like iPhone's Batteries widget
+            Image(systemName: device.symbol).resizable().scaledToFit().fontWeight(.semibold)
+                .frame(width: 13.5, height: 11)     // fits inside the ring (17.5 pt across) for tall and wide icons alike
+                .foregroundColor(islandWhite)
+        }
+        .frame(width: Self.diameter, height: Self.diameter)
+        .frame(width: 26, height: 26)
+        .padding(.trailing, -1)                     // 8 pt to 📋, the same gap as Siri to Settings
+        .help(all.map { "\($0.name): \($0.detail)" }.joined(separator: "\n"))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(all.map { "\($0.name) \($0.detail)" }.joined(separator: ", "))
+    }
+}
+
+/// The Siri app's own icon (as in the Dock and Launchpad), the same size as the Settings icon beside it
+/// and following the Light/Dark/Tinted icon style. If the app is ever missing: a Siri-style orb.
+struct SiriButton: View {
+    static let app = "/System/Applications/Siri.app"
+    let size: CGFloat
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if FileManager.default.fileExists(atPath: Self.app) {
+                    Image(nsImage: appIcon(atPath: Self.app)).resizable().interpolation(.high)
+                        .frame(width: size + 8, height: size + 8)
+                } else {
+                    Circle()
+                        .fill(AngularGradient(colors: [.purple, .pink, .orange, .blue, .purple], center: .center))
+                        .frame(width: size, height: size)
+                        .overlay(Circle().fill(Color.black.opacity(0.35)).padding(size * 0.28))
+                }
+            }
+            .frame(width: size + 10, height: size + 10)
+            .contentShape(Rectangle())
         }
         .buttonStyle(PressFade())
         .help("Siri")
+        .accessibilityLabel("Siri")
     }
 }
 
@@ -2012,6 +2086,9 @@ final class AudioLevelTap {
     private var averageDB = [Float](repeating: -60, count: 5)   // slower running average (for beats)
     private var smoothed = [Float](repeating: 0, count: 5)
     private var lastSent = Date.distantPast
+    /// The bars wait this long before showing a reading: the tap hears the music as it leaves the app,
+    /// but Bluetooth headphones play it ~170 ms later. Set from the output device on every start.
+    private var delay: TimeInterval = 0
 
     /// Note: while this tap runs, macOS treats Bluetooth headphones as busy, so AirPods don't
     /// switch to another device automatically (you chose live bars over that; use the
@@ -2086,6 +2163,13 @@ final class AudioLevelTap {
                                                mScope: kAudioObjectPropertyScopeGlobal,
                                                mElement: kAudioObjectPropertyElementMain)
         AudioObjectSetPropertyData(agg, &fAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &frames)
+        // The meter is already late by itself (a 1024-frame chunk to arrive, the analysis window, the
+        // smoothing and the bars' 70 ms glide), and on AirPods macOS starts the sound a little early.
+        // Tuned by ear on AirPods Pro: no wait was early, 171 ms and 104 ms late. 120 ms → waits ~50 ms.
+        let ownLag = 0.12
+        let wait = max(0, outputLatency(defaultOutputID()) - ownLag)   // the tap restarts on an output change, so this follows it
+        queue.sync { self.delay = wait }               // before the first reading, not after
+        startLog += String(format: " delay=%.0fms", wait * 1000)
         let startStatus = AudioDeviceStart(agg, proc)
         startLog += " start=\(startStatus)"
         guard startStatus == noErr else { stop(); return false }
@@ -2202,7 +2286,9 @@ final class AudioLevelTap {
         // Bar order on screen.
         let order = [0, 1, 2, 3, 4]           // like Apple's: bass on the left, treble on the right
         let display = order.map { levels[$0] }
-        DispatchQueue.main.async { self.onLevels?(display) }
+        // Shown when you hear it, not when the app sends it (AirPods ~170 ms later).
+        if delay > 0.005 { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.onLevels?(display) } }
+        else { DispatchQueue.main.async { self.onLevels?(display) } }
     }
 
     // MARK: Helpers
@@ -3791,6 +3877,42 @@ func bluetoothProps(named name: String) -> [String: Any]? {
     return nil
 }
 
+/// A connected Bluetooth device's battery for the open island's ring.
+struct DeviceBattery: Equatable {
+    let name: String
+    let symbol: String
+    let percent: Int        // the lowest part (an AirPod, not the case)
+    let detail: String      // "L 40% · R 41% · case 26%" or "62%"
+}
+
+/// Every connected Bluetooth device that reports a battery, lowest first. Runs system_profiler
+/// (~0.2 s): call it off the main thread.
+func connectedDeviceBatteries() -> [DeviceBattery] {
+    guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let sections = json["SPBluetoothDataType"] as? [[String: Any]] else { return [] }
+    var out: [DeviceBattery] = []
+    for section in sections {
+        for entry in section["device_connected"] as? [[String: Any]] ?? [] {
+            for (name, value) in entry {
+                guard let props = value as? [String: Any] else { continue }
+                func pct(_ k: String) -> Int? { (props[k] as? String).flatMap { Int($0.replacingOccurrences(of: "%", with: "")) } }
+                let l = pct("device_batteryLevelLeft"), r = pct("device_batteryLevelRight")
+                let main = pct("device_batteryLevelMain"), caseLevel = pct("device_batteryLevelCase")
+                guard let lowest = [l, r].compactMap({ $0 }).min() ?? main else { continue }
+                var parts: [String] = []
+                if let l, let r { parts = l == r ? ["\(l)%"] : ["L \(l)%", "R \(r)%"] }
+                else { parts = ["\(lowest)%"] }
+                if let caseLevel { parts.append("case \(caseLevel)%") }
+                let kind = (props["device_minorType"] as? String ?? "").lowercased()
+                let symbol = deviceSymbol(kind: kind, name: name)
+                out.append(DeviceBattery(name: name, symbol: symbol, percent: lowest, detail: parts.joined(separator: " · ")))
+            }
+        }
+    }
+    return out.sorted { $0.percent < $1.percent }
+}
+
 /// "L 84%  R 80%" style battery text for a connected Bluetooth device, or nil.
 func bluetoothBattery(named name: String) -> (text: String, lowest: Int)? {
     guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15) else { return nil }
@@ -3807,6 +3929,19 @@ func bluetoothBattery(named name: String) -> (text: String, lowest: Int)? {
         }
     }
     return nil
+}
+
+/// A Bluetooth device's icon from its kind (system_profiler's minor type, lowercased) and name.
+func deviceSymbol(kind: String, name: String) -> String {
+    switch true {
+    case kind.contains("headphone") || kind.contains("headset"): return headphoneSymbol(name)
+    case kind.contains("mouse"): return "magicmouse.fill"
+    case kind.contains("keyboard"): return "keyboard.fill"
+    case kind.contains("trackpad"): return "rectangle.and.hand.point.up.left.fill"
+    case kind.contains("game"): return "gamecontroller.fill"
+    case kind.contains("speaker"): return "hifispeaker.fill"
+    default: return headphoneSymbol(name) == "headphones" ? "dot.radiowaves.left.and.right" : headphoneSymbol(name)
+    }
 }
 
 func headphoneSymbol(_ name: String) -> String {
@@ -3895,6 +4030,30 @@ func defaultOutputID() -> AudioObjectID {
     var id = AudioObjectID(0)
     _ = audioProperty(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, &id)
     return id
+}
+
+/// How long sound takes from the Mac to your ears on this output, as the device reports it (what video
+/// players use to keep lips in sync): ~170 ms for AirPods, a few ms for the built-in speakers.
+func outputLatency(_ id: AudioObjectID) -> TimeInterval {
+    let out = kAudioObjectPropertyScopeOutput
+    var rate = Float64(0), size = UInt32(MemoryLayout<Float64>.size)
+    var ra = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    guard AudioObjectGetPropertyData(id, &ra, 0, nil, &size, &rate) == noErr, rate > 0 else { return 0 }
+    var latency: UInt32 = 0, safety: UInt32 = 0, buffer: UInt32 = 0, stream: UInt32 = 0
+    _ = audioProperty(id, kAudioDevicePropertyLatency, scope: out, &latency)
+    _ = audioProperty(id, kAudioDevicePropertySafetyOffset, scope: out, &safety)
+    _ = audioProperty(id, kAudioDevicePropertyBufferFrameSize, &buffer)
+    var sa = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: out, mElement: kAudioObjectPropertyElementMain)
+    var ss: UInt32 = 0
+    if AudioObjectGetPropertyDataSize(id, &sa, 0, nil, &ss) == noErr, ss >= UInt32(MemoryLayout<AudioStreamID>.size) {
+        var streams = [AudioStreamID](repeating: 0, count: Int(ss) / MemoryLayout<AudioStreamID>.size)
+        if AudioObjectGetPropertyData(id, &sa, 0, nil, &ss, &streams) == noErr, let first = streams.first {
+            _ = audioProperty(first, kAudioStreamPropertyLatency, &stream)
+        }
+    }
+    let frames = Double(latency) + Double(safety) + Double(buffer) + Double(stream)
+    return min(max(frames / rate, 0), 0.5)        // never hold the bars back more than half a second
 }
 
 func setDefaultOutput(_ id: AudioObjectID) {
@@ -4206,7 +4365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastOutputBluetooth = false
     private var lastOutputID = AudioObjectID(0)
     private var userPickedOutputAt = Date.distantPast
-    /// Pause music when headphones disconnect, like iPhone (right-click setting).
+    /// Pause music when headphones disconnect, like iPhone (a setting in the settings window).
     private var pauseOnDisconnect: Bool { UserDefaults.standard.object(forKey: "pauseOnDisconnect") as? Bool ?? true }
     private var pauseForOtherAudio: Bool { UserDefaults.standard.object(forKey: "pauseForOtherAudio") as? Bool ?? true }
     /// When each other app's sound started, and which starts were already handled.
@@ -4253,6 +4412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.model.now = Date(); self?.model.clipPointerY = nil; self?.model.clipScrollY = 0; self?.model.showingClipboard.toggle()
             },
             openSiri: { [weak self] in self?.openSiri() },
+            openSettings: { [weak self] in self?.openSettings() },
             copyClip: { [weak self] c in self?.copyClip(c, plain: NSEvent.modifierFlags.contains(.option)) },
             deleteClip: { [weak self] c in self?.deleteClip(c) },
             openClipboard: { [weak self] in self?.openClipboard() },
@@ -4288,7 +4448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isMovable = false
 
         host = IslandHostingView(rootView: IslandView(m: model, actions: actions))
-        host.onRightClick = { [weak self] e in self?.showSettings(e) }
+        host.onRightClick = { [weak self] e in self?.showRightClickMenu(e) }
         host.onDragEnded = { [weak self] p, op in self?.dragEnded(at: p, operation: op) }
         panel.contentView = host
 
@@ -4680,8 +4840,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.expanded = false; leftSince = nil
     }
 
+    /// Reads the connected devices' batteries for the open island (on opening, then each minute while open).
+    private var devicesReadAt = Date.distantPast
+    private var fakeDevicesUntil = Date.distantPast    // ./test.sh devices:… holds off the real ones for 30 s
+    private func refreshDevices() {
+        guard Date() > fakeDevicesUntil else { return }
+        guard Date().timeIntervalSince(devicesReadAt) > 5 else { return }   // opened again just now: keep it
+        devicesReadAt = Date()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let d = connectedDeviceBatteries()
+            DispatchQueue.main.async { if self?.model.devices != d { self?.model.devices = d } }
+        }
+    }
+
     private func expand() {
         leftSince = nil          // a stale "pointer left at…" from the last open would close it at once
+        refreshDevices()
         model.lifted = false
         model.notice = nil
         model.expanded = true
@@ -5213,6 +5387,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Music normally updates from Spotify/Music's own announcements; poll only as a backup,
         // or every 4 s while the island is open so the progress bar stays exact.
         if (model.expanded && ticks % 4 == 0) || ticks % 30 == 0 { refreshMusic() }
+        // The device ring in the open island: read again each minute while it stays open.
+        if model.expanded, Date().timeIntervalSince(devicesReadAt) >= 60 { refreshDevices() }
         // Listener couldn't start (player not making sound yet): retry every 3 s while music plays.
         if !audioTap.isRunning, ticks % 3 == 0, liveBars, model.nowPlaying?.isPlaying == true { updateAudioTap() }
 
@@ -6439,26 +6615,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         loudnessProbes.removeAll()
     }
 
-    // MARK: Settings (right-click)
+    // MARK: Right-click (the clipboard page's Clear History)
 
-    private func showSettings(_ event: NSEvent) {
-        // The options only on the open island — a right-click on the
-        // closed island does nothing, so they can't be hit by accident.
-        guard [.expanded, .clipboard].contains(model.state) else { return }
-        // One item per page: the clipboard page clears its list; the main page opens the settings
-        // window (everything else lives there).
+    private func showRightClickMenu(_ event: NSEvent) {
+        // Only the clipboard page has one (Clear History). Settings are the ⚙︎ button beside Siri;
+        // a right-click anywhere else (the closed island, the main page) does nothing.
+        guard model.state == .clipboard else { return }
         let menu = NSMenu()
         menu.autoenablesItems = false              // so Clear History really greys out on an empty list
-        if model.state == .clipboard {
-            let clear = NSMenuItem(title: "Clear History", action: #selector(clearClips), keyEquivalent: "")
-            clear.target = self
-            clear.isEnabled = !model.clips.isEmpty
-            menu.addItem(clear)
-        } else {
-            let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: "")
-            settings.target = self
-            menu.addItem(settings)
-        }
+        let clear = NSMenuItem(title: "Clear History", action: #selector(clearClips), keyEquivalent: "")
+        clear.target = self
+        clear.isEnabled = !model.clips.isEmpty
+        menu.addItem(clear)
         outputMenuOpen = true                       // keep the island open while the menu is up
         NSMenu.popUpContextMenu(menu, with: event, for: host)   // returns when the menu closes
         outputMenuOpen = false
@@ -6575,6 +6743,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "claudedone": appAlert(title: "Claude", detail: "Done", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "claudeneeds": appAlert(title: "Claude", detail: "Waiting", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "drivemount": drives.onMount?("T7", 412_000_000_000, "externaldrive.fill", nil)
+        case _ where what.hasPrefix("devices:"):   // devices:<name>,<pct>,<kind>;… (kind headphones|mouse|keyboard|…) | devices:none | devices:real
+            let arg = String(what.dropFirst(8))
+            if arg == "real" { fakeDevicesUntil = .distantPast; devicesReadAt = .distantPast; refreshDevices(); break }
+            fakeDevicesUntil = Date().addingTimeInterval(30)
+            model.devices = arg == "none" ? [] : arg.split(separator: ";").compactMap { e in
+                let f = e.split(separator: ",").map(String.init)
+                guard f.count >= 2, let p = Int(f[1]) else { return nil }
+                let kind = f.count > 2 ? f[2] : "headphones"
+                let symbol = deviceSymbol(kind: kind, name: f[0])
+                return DeviceBattery(name: f[0], symbol: symbol, percent: p, detail: "\(p)%")
+            }.sorted { $0.percent < $1.percent }
         case _ where what.hasPrefix("installed:"):   // installed:<app path>: the alert for that app being installed
             announceInstalled(String(what.dropFirst(10)))
         case _ where what.hasPrefix("drivemountat:"):   // drivemountat:<path>: a drive mounted there (real measuring, Time Machine check)
