@@ -4252,6 +4252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startDownloadWatch()
         startCustomActivities()
         startLowPowerWatch()
+        startThermalWatch()
         startSystemWatch()
         startHeadphoneWatch()
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
@@ -5497,6 +5498,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     trailingTint: on ? .yellow : .gray), for: 3)
     }
 
+    // MARK: Mac running hot
+
+    /// macOS slows the Mac down when it gets too hot ("serious"/"critical" thermal state) and says nothing.
+    /// Island says so, with the app using the most CPU right then ("Hot · Brave"); click → Activity Monitor.
+    /// Once per 10 minutes, unless it gets worse (critical: red, a warning nothing cuts short).
+    private var toldHotAt = Date.distantPast
+    private var toldHotLevel = ProcessInfo.ThermalState.nominal
+
+    private func startThermalWatch() {
+        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil,
+                                               queue: .main) { [weak self] _ in
+            self?.thermalChanged(ProcessInfo.processInfo.thermalState)
+        }
+    }
+
+    private func thermalChanged(_ state: ProcessInfo.ThermalState, fakeApp: String? = nil) {
+        guard state == .serious || state == .critical else { return }
+        let worse = state.rawValue > toldHotLevel.rawValue
+        guard worse || Date().timeIntervalSince(toldHotAt) > 600 else { return }
+        toldHotAt = Date(); toldHotLevel = state
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let top: (String, String?)? = fakeApp == "" ? nil : fakeApp.map { ($0, nil) } ?? Self.busiestApp()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let critical = state == .critical
+                let tint: Color = critical ? .red : .orange
+                let icon = top?.1.map { appIcon(atPath: $0) }
+                // Orange: "Throttling · Brave" (macOS is slowing the Mac; the app working it hardest).
+                // Red: "Hot · Brave". With no app using the CPU the right side says "Overheating".
+                // The app's name is in the app's colour, like Paused and Resume.
+                self.show(Notice(symbol: "thermometer.high", tint: tint, title: critical ? "Hot" : "Throttling", subtitle: "",
+                                 trailing: top.map { shortName($0.0, room: wingValueRoom, medium: true) } ?? "Overheating",
+                                 trailingTint: icon.map { Color(nsColor: appColor(for: $0)) } ?? (top == nil ? tint : islandWhite),
+                                 trailingIcon: icon,
+                                 opensApp: "com.apple.ActivityMonitor", urgent: critical), for: 6)
+            }
+        }
+    }
+
+    /// The app using the most CPU, its helper processes added in (Brave's tabs count as Brave), as its
+    /// name and path. macOS's own background processes are left out (cryptic names); only with no app
+    /// using any CPU does the right side say "Overheating".
+    private static func busiestApp() -> (String, String?)? {
+        guard let data = runTool("/bin/ps", ["-Ao", "pcpu=,comm="], limit: 5) else { return nil }
+        var byApp: [String: Double] = [:]
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
+            guard parts.count == 2, let cpu = Double(parts[0]), cpu > 0,
+                  let r = parts[1].range(of: ".app/") else { continue }
+            byApp[String(parts[1][..<r.lowerBound]) + ".app", default: 0] += cpu   // the outermost app
+        }
+        // Only real apps with an icon of their own: tools that ship as a bare bundle (Claude Code's
+        // "claude") would show a lowercase name and a blank icon, so the next busiest app is named.
+        let hasIcon = { (app: String) -> Bool in
+            let info = Bundle(path: app)?.infoDictionary
+            return info?["CFBundleIconFile"] != nil || info?["CFBundleIconName"] != nil
+        }
+        guard let (app, cpu) = byApp.filter({ !$0.key.hasPrefix("/System/") && hasIcon($0.key) })
+                                    .max(by: { $0.value < $1.value }), cpu >= 1 else { return nil }
+        let name = FileManager.default.displayName(atPath: app).replacingOccurrences(of: ".app", with: "")
+        return (shortAppName(name), app)
+    }
+
     private func startBatteryWatch() {
         lastBattery = readBattery()
         model.battery = lastBattery
@@ -6163,6 +6227,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Battery",
                                 subtitle: "", trailing: "20%", trailingTint: .red, urgent: true), for: 6)
         case "lowpower": lowPowerChanged()
+        case _ where what.hasPrefix("hot"):   // hot | hot:critical | hot:none (no app) | hot:<app name> (runs the real rules)
+            let arg = what.dropFirst(4)
+            toldHotAt = .distantPast; toldHotLevel = .nominal
+            thermalChanged(arg == "critical" ? .critical : .serious,
+                           fakeApp: arg == "none" ? "" : arg.isEmpty || arg == "critical" ? nil : String(arg))
         case "headphonesgone": pauseForDisconnect(previous: "Pavan's AirPods Pro")   // runs the real pause
         case "play": mediaCommand("play")
         case "liveoff": UserDefaults.standard.set(false, forKey: "liveBars"); updateAudioTap()
