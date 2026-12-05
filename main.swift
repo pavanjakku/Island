@@ -5687,6 +5687,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startBatteryWatch() {
         lastBattery = readBattery()
         model.battery = lastBattery
+        // Restarted while still on the charger: carry on with this plug-in. Within its first 5 minutes the
+        // plug-in time too (Full In may still be due); what was already said is never said again
+        // ("Charged", "Paused", "Full In").
+        let d = UserDefaults.standard, at = Date(timeIntervalSince1970: d.double(forKey: "pluggedAt"))
+        let since = Date().timeIntervalSince(at)
+        if lastBattery?.onAC == true {
+            pluggedAt = since >= 0 && since < 300 ? at : .distantPast     // (a clock set back: not trusted)
+            toldFullIn = d.bool(forKey: "toldFullIn")
+            toldCharged = d.bool(forKey: "toldCharged"); toldPaused = d.bool(forKey: "toldPaused")
+        } else {
+            pluggedAt = .distantPast
+        }
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         powerSource = IOPSNotificationCreateRunLoopSource({ ctx in
             guard let ctx else { return }
@@ -5712,7 +5724,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                         trailing: "\(b.percent)%", trailingTint: .green), for: 3)
         } else if !b.onAC && old.onAC {
-            show(Notice(symbol: batterySymbol(b), tint: islandWhite, title: "Battery", subtitle: "",
+            show(Notice(symbol: batterySymbol(b), tint: islandWhite, title: "On Battery", subtitle: "",
                         trailing: "\(b.percent)%"), for: 3)
         } else if !b.onAC, [20, 10, 5].contains(where: { old.percent > $0 && b.percent <= $0 }) {
             show(Notice(symbol: "battery.25percent", tint: .red, title: "Battery",
@@ -5931,10 +5943,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Charging: "Full In 1 h 5 min" once macOS has worked it out (within 5 minutes of plugging in),
     // and "Charging · Paused 80%" when it holds the battery (Optimized Charging, a charge limit) for a minute.
-    private var pluggedAt = Date.distantPast
-    private var toldFullIn = false
-    private var toldCharged = false              // "Charged" already shown since plugging in
-    private var toldPaused = false
+    // Kept across restarts (an update, a rebuild, the watchdog): Island restarting a minute after you
+    // plug in, before macOS has worked out the time, would otherwise forget the plug-in and say nothing.
+    private var pluggedAt = Date.distantPast {
+        didSet { UserDefaults.standard.set(pluggedAt.timeIntervalSince1970, forKey: "pluggedAt") }
+    }
+    private var toldFullIn = false {
+        didSet { UserDefaults.standard.set(toldFullIn, forKey: "toldFullIn") }
+    }
+    private var toldCharged = false {            // "Charged" already shown since plugging in
+        didSet { UserDefaults.standard.set(toldCharged, forKey: "toldCharged") }
+    }
+    private var toldPaused = false {
+        didSet { UserDefaults.standard.set(toldPaused, forKey: "toldPaused") }
+    }
     private var notChargingSince: Date?
 
     private func chargeFollowUp(_ b: BatteryInfo) {
@@ -6372,7 +6394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "clipboard": holdOpenUntil = Date().addingTimeInterval(4); expand(); model.showingClipboard = true
         case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                                      trailing: "\(b.percent)%", trailingTint: .green), for: 3)
-        case "unplug": show(Notice(symbol: "battery.75percent", tint: islandWhite, title: "Battery", subtitle: "",
+        case "unplug": show(Notice(symbol: "battery.75percent", tint: islandWhite, title: "On Battery", subtitle: "",
                                    trailing: "\(b.percent)%"), for: 3)
         case "low": show(Notice(symbol: "battery.25percent", tint: .red, title: "Battery",
                                 subtitle: "", trailing: "20%", trailingTint: .red, urgent: true), for: 6)
