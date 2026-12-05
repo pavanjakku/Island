@@ -5621,6 +5621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self, Date() > self.fakeNetUntil else { return }   // ./test.sh net:… is running
                 self.networkChanged(online: online, hotspot: hotspot, kind: kind)
+                self.wifiMaybeChanged(onWifi: online && path.usesInterfaceType(.wifi))
             }
         }
         netMonitor.start(queue: DispatchQueue(label: "island.network"))
@@ -5639,7 +5640,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // Network: "Offline" only once it's lasted 4 s (switching networks drops it for a moment), never
-    // just after waking from sleep, and "Back Online" only after an "Offline". Joining your iPhone's
+    // just after waking from sleep, and "Back Online" only after an "Offline" or on joining a different
+    // Wi-Fi network (see wifiMaybeChanged). Joining your iPhone's
     // hotspot says so.
     private var netOnline: Bool?
     private var fakeNetUntil = Date.distantPast    // ./test.sh net:… holds off the real network for 30 s
@@ -5647,6 +5649,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var toldOffline = false
     private var offlineCheck: DispatchWorkItem?
     private var wokeAt = Date.distantPast
+    private var lastWifi: String?                  // the Wi-Fi network last joined, by name
+    private var wifiCheck: DispatchWorkItem?
+    private var toldOnlineAt = Date.distantPast    // "Online" after "Offline" already named the network
+    private var fakeWifi: String?                  // ./test.sh joinwifi:<name> stands in for the real name
+
+    /// Joined a different Wi-Fi network than the last one: "Online · Its Name". Checked 1 s after the
+    /// connection settles (the name comes with it). Nothing at launch, for the same network again
+    /// (after sleep or a drop), for your iPhone's hotspot (that says "Hotspot"), or without Location
+    /// access (macOS hides the name, so networks can't be told apart).
+    private func wifiMaybeChanged(onWifi: Bool) {
+        wifiCheck?.cancel()
+        guard onWifi else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.netOnline == true, let name = self.fakeWifi ?? Self.wifiName() else { return }
+            let was = self.lastWifi
+            self.lastWifi = name
+            guard let was, was != name, !self.netHotspot,
+                  Date().timeIntervalSince(self.toldOnlineAt) > 3 else { return }
+            self.showWhenFree(Notice(symbol: "wifi", tint: .green, title: "Online", subtitle: "",
+                                     trailing: shortName(name, room: wingValueRoom, medium: true),
+                                     trailingTint: islandWhite, scrollsLong: true), for: 3)
+        }
+        wifiCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
 
     private func networkChanged(online: Bool, hotspot: Bool, kind: String) {
         defer { netOnline = online; netHotspot = hotspot }
@@ -5665,6 +5692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             offlineCheck?.cancel()
             if toldOffline {
                 toldOffline = false
+                toldOnlineAt = Date()
                 // "Online · Home Wi-Fi": the network's name goes on the right, where a typical name fits
                 // the normal wing. Without Location access macOS hides the name: "Online · Wi-Fi".
                 showWhenFree(Notice(symbol: hotspot ? "personalhotspot" : "wifi", tint: .green, title: "Online",
@@ -6191,6 +6219,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.netHotspot = self.netOnline == true && path.isExpensive && path.usesInterfaceType(.wifi)
                 }
             }
+        case _ where what.hasPrefix("joinwifi:"):   // joinwifi:<name>: as if the Mac joined that network (runs the real rules)
+            fakeWifi = String(what.dropFirst(9))
+            wifiMaybeChanged(onWifi: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.fakeWifi = nil }
+        case _ where what.hasPrefix("joinwifi"):    // joinwifi (no name): back to the real network, quietly
+            lastWifi = Self.wifiName()
         case "nowoke": wokeAt = .distantPast
         case _ where what.hasPrefix("backup:"):  // backup:<0-100> running, backup:done finished
             let v = what.dropFirst(7)
