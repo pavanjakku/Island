@@ -69,6 +69,7 @@ struct Notice: Equatable {
     var opensClipboard = false           // "Copied": clicking it opens the clipboard list
     var opensApp: String? = nil          // bundle id: clicking it brings that app forward ("Claude · Done")
     var urgent = false                   // a warning (Low Battery, Not Ejected): background news waits for it
+    var isAppAlert = false               // an `island alert` ("Claude · Done"): the next one may take its place at once
     var scrollsLong = false              // a name you gave (drive, screen, network): scrolls when too long, never "…"
     var level: Double? = nil             // Keyboard backlight: 0…1, a slim bar in the right wing instead of text
 }
@@ -3229,24 +3230,28 @@ final class AirPlayMakers {
 // MARK: - Drives (plugged in, ejected; disk images and network shares are left out)
 
 final class DriveWatcher {
-    var onMount: ((String, Int64?, String) -> Void)?   // label, free bytes, symbol (an SD card or a drive)
+    var onMount: ((String, Int64?, String, String?) -> Void)?   // label, free bytes, symbol (an SD card or a drive), mount path
     var onGone: ((String, Bool) -> Void)?              // label, ejected first (safe) or pulled out
     private var names: [String: String] = [:]          // mount path → label, for drives only
+    private var symbols: [String: String] = [:]        // mount path → its icon
+    /// The drives plugged in now: mount path, label and icon (for the almost-full check).
+    var mounted: [(path: String, label: String, symbol: String)] {
+        names.map { ($0.key, $0.value, symbols[$0.key] ?? "externaldrive.fill") }
+    }
     private var ejecting: [String: Date] = [:]          // mount path → when an eject started
 
     func start() {
         for url in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
         where Self.isDrive(url) {
-            names[url.path] = Self.identity(url).label
+            let id = Self.identity(url)
+            names[url.path] = id.label; symbols[url.path] = id.symbol
         }
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] n in
             guard let self, let url = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL, Self.isDrive(url) else { return }
             let id = Self.identity(url)
-            self.names[url.path] = id.label
-            let free = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-                .volumeAvailableCapacityForImportantUsage
-            self.onMount?(id.label, free, id.symbol)
+            self.names[url.path] = id.label; self.symbols[url.path] = id.symbol
+            self.onMount?(id.label, nil, id.symbol, url.path)        // its free space: measured by onMount
         }
         nc.addObserver(forName: NSWorkspace.willUnmountNotification, object: nil, queue: .main) { [weak self] n in
             if let url = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL { self?.ejecting[url.path] = Date() }
@@ -3256,6 +3261,7 @@ final class DriveWatcher {
             // An eject counts only if it started just now: one that failed (a file was open) and a
             // pull-out later must still say "Not Ejected". Disk images leave no mark behind either.
             let ejectedAt = self.ejecting.removeValue(forKey: url.path)
+            self.symbols[url.path] = nil
             guard let name = self.names.removeValue(forKey: url.path) else { return }
             self.onGone?(name, ejectedAt.map { Date().timeIntervalSince($0) < 30 } ?? false)
         }
@@ -3328,8 +3334,27 @@ final class BackupWatcher {
     private var lastSetupCheck = Date.distantPast
     private let queue = DispatchQueue(label: "island.backup")
     var fakeUntil = Date.distantPast       // ./test.sh backup:… holds off the real tmutil for 30 s
+    private(set) var backupMounts: Set<String> = []   // where Time Machine's backup disks are mounted
 
     func start() { tick() }
+
+    /// Time Machine fills its disk on purpose (it clears old backups itself): no almost-full alert there.
+    /// Its disk's mount point, from `tmutil destinationinfo` (listed only while it's plugged in).
+    private static func mountPoints(_ info: String) -> Set<String> {
+        Set(info.split(separator: "\n").compactMap { line -> String? in
+            let f = line.split(separator: ":", maxSplits: 1)
+            guard f.count == 2, f[0].trimmingCharacters(in: .whitespaces) == "Mount Point" else { return nil }
+            return f[1].trimmingCharacters(in: .whitespaces)
+        })
+    }
+
+    /// Asks Time Machine again now (a drive was just plugged in: is it the backup disk?), then `done` on main.
+    func refreshBackupMounts(_ done: @escaping () -> Void) {
+        queue.async { [weak self] in
+            let mounts = Self.mountPoints(Self.run(["destinationinfo"]) ?? "")
+            DispatchQueue.main.async { self?.backupMounts = mounts; done() }
+        }
+    }
 
     /// Look at Time Machine now instead of at the next scheduled check (after a test's fake backup).
     func checkNow() { timer?.invalidate(); timer = nil; tick() }
@@ -3342,6 +3367,8 @@ final class BackupWatcher {
                 self.lastSetupCheck = Date()
                 let info = Self.run(["destinationinfo"]) ?? ""
                 self.configured = !info.isEmpty && !info.contains("No destinations")
+                let mounts = Self.mountPoints(info)
+                DispatchQueue.main.async { self.backupMounts = mounts }
             }
             let configured = self.configured
             let status = configured ? Self.run(["status", "-X"]).flatMap(Self.parse) : nil
@@ -4253,6 +4280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startCustomActivities()
         startLowPowerWatch()
         startThermalWatch()
+        startDiskWatch()
         startSystemWatch()
         startHeadphoneWatch()
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
@@ -5561,6 +5589,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return (shortAppName(name), app)
     }
 
+    // MARK: Disk almost full
+
+    /// A disk running out of room, the Mac's own ("Storage · 8.4 GB Free") or a plugged-in drive or SD
+    /// card ("T7 · 8.4 GB Free", its own icon): orange under 10 GB free, red under 3 GB (a warning nothing
+    /// cuts short). A drive smaller than 100 GB warns under 10% / 3% instead, so a small stick isn't always
+    /// "full". Free space is what Finder calls Available. Each shows once when the space drops past it,
+    /// and again only after the space came back (1.5× the limit) and dropped again. Checked every minute
+    /// and 10 s after login; a drive that's already almost full says so in its plug-in alert instead.
+    /// Left out: Time Machine's backup disk (it fills it on purpose) and read-only disks.
+    /// Click → Storage settings.
+    private var diskTold: [String: Int] = [:]      // mount path → 0 nothing said, 1 orange said, 2 red said
+    private var fakeDisk: (path: String, free: Int64, total: Int64)?   // ./test.sh disk:… stands in for one disk for 30 s
+    private var fakeDiskUntil = Date.distantPast
+
+    private func startDiskWatch() {
+        let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.checkDisks() }
+        RunLoop.main.add(t, forMode: .common)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkDisks() }
+    }
+
+    /// Free and total bytes of the disk at a path, and whether it's read-only (nothing can fill it).
+    /// The plain free space comes from the kernel (statfs: microseconds, never wakes a sleeping drive).
+    /// Near a limit (or with `finder`) the free space is what Finder shows as Available: the plain free
+    /// space plus what macOS can clear for you (caches, local snapshots). That asks a system service
+    /// (~6 ms) and is never less than the plain free space, so far from a limit the answer (fine) is
+    /// the same without it. Every number Island shows is Finder's.
+    static func space(at path: String, finder: Bool = false) -> (free: Int64, total: Int64, readOnly: Bool)? {
+        var st = statfs()
+        guard statfs(path, &st) == 0, st.f_blocks > 0 else { return nil }
+        let block = Int64(st.f_bsize)
+        let total = Int64(st.f_blocks) * block
+        var free = Int64(st.f_bavail) * block
+        let readOnly = st.f_flags & UInt32(MNT_RDONLY) != 0
+        if finder || !readOnly && free < min(15_000_000_000, total * 15 / 100),   // near a limit (the re-arm level)
+           let important = (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+               .volumeAvailableCapacityForImportantUsage, important > 0 {   // 0: the disk doesn't report it (exFAT…)
+            free = important
+        }
+        return (free, total, readOnly)
+    }
+
+    /// 0 fine, 1 almost full (orange), 2 very nearly full (red). Limits shrink for drives under 100 GB.
+    static func fullness(_ s: (free: Int64, total: Int64, readOnly: Bool)) -> Int {
+        if s.readOnly { return 0 }
+        let low = min(10_000_000_000, s.total / 10), veryLow = min(3_000_000_000, s.total * 3 / 100)
+        return s.free < veryLow ? 2 : s.free < low ? 1 : 0
+    }
+
+    /// The Mac's own disk, measured where your files are: "/" itself is macOS's sealed, read-only
+    /// system volume (same space, but it reports read-only).
+    static let macDisk = "/System/Volumes/Data"
+    private let diskQueue = DispatchQueue(label: "island.disks", qos: .utility)
+
+    private func checkDisks() {
+        var disks: [(path: String, label: String, symbol: String)] = [(Self.macDisk, "Storage", "internaldrive.fill")]
+        disks += drives.mounted.filter { !backups.backupMounts.contains($0.path) }.sorted { $0.path < $1.path }
+        for path in Array(diskTold.keys) where !disks.contains(where: { $0.path == path }) { diskTold[path] = nil }  // unplugged
+        let fake = Date() < fakeDiskUntil ? fakeDisk : nil
+        // Measured off the main thread: a sleeping hard drive can take seconds to answer.
+        diskQueue.async { [weak self] in
+            let measured = disks.compactMap { d -> ((path: String, label: String, symbol: String), (free: Int64, total: Int64, readOnly: Bool))? in
+                if let f = fake, f.path == d.path { return (d, (f.free, f.total, false)) }
+                return Self.space(at: d.path).map { (d, $0) }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // Volumes of one APFS drive share its space (same size and free space): only the first
+                // (by path, so always the same one) says so, not one alert per volume.
+                var seen = Set<String>()
+                for (d, s) in measured where d.path == Self.macDisk || self.drives.mounted.contains(where: { $0.path == d.path }) {
+                    guard seen.insert("\(s.total)/\(s.free)").inserted else { continue }
+                    self.diskChecked(d, s)      // (a drive unplugged while it was measured is left out)
+                }
+            }
+        }
+    }
+
+    private func diskChecked(_ d: (path: String, label: String, symbol: String), _ s: (free: Int64, total: Int64, readOnly: Bool)) {
+        var told = diskTold[d.path] ?? 0
+        let low = min(10_000_000_000, s.total / 10), veryLow = min(3_000_000_000, s.total * 3 / 100)
+        if s.free >= low * 3 / 2 { told = 0 } else if s.free >= veryLow * 3 / 2 { told = min(told, 1) }   // room again
+        let level = Self.fullness(s)
+        defer { diskTold[d.path] = max(told, level) }
+        guard level > told else { return }
+        let veryFull = level == 2
+        let tint: Color = veryFull ? .red : .orange
+        let n = Notice(symbol: d.symbol, tint: tint, title: d.label, subtitle: "",
+                       trailing: "\(Self.bytes(max(s.free, 0))) Free", trailingTint: tint,
+                       opensApp: Self.storageSettings, urgent: veryFull, scrollsLong: d.path != Self.macDisk)
+        if veryFull { show(n, for: 6) } else { showWhenFree(n, for: 4) }
+    }
+
+    /// Not an app: clicking "Storage" opens System Settings on its Storage page.
+    static let storageSettings = "x-apple.systempreferences:com.apple.settings.Storage"
+
     private func startBatteryWatch() {
         lastBattery = readBattery()
         model.battery = lastBattery
@@ -5608,6 +5731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Brings an app forward (clicking "Claude · Done").
     private func openApp(_ id: String) {
         model.notice = nil
+        if id == Self.storageSettings, let url = URL(string: id) { NSWorkspace.shared.open(url); return }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
@@ -5622,10 +5746,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let icon = (iconApp ?? app).flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.map { appIcon(atPath: $0.path) }
         let needsYou = detail.lowercased().contains("needs")
         let n = Notice(symbol: symbol, tint: islandWhite, title: title, subtitle: "", trailing: detail,
-                       trailingTint: needsYou ? .orange : islandWhite, leadingIcon: icon, opensApp: app, urgent: needsYou)
+                       trailingTint: needsYou ? .orange : islandWhite, leadingIcon: icon, opensApp: app, urgent: needsYou, isAppAlert: true)
         // Another alert on screen (Saved, Charging, Low Battery…): this one waits and shows once that
         // goes, instead of being lost.
-        if !(model.liveNotice == nil || model.liveNotice?.opensClipboard == true || model.liveNotice?.opensApp != nil) {
+        if !(model.liveNotice == nil || model.liveNotice?.opensClipboard == true || model.liveNotice?.isAppAlert == true) {
             waiting = (n, needsYou ? 6 : 4); return
         }
         // Another session's "Done" waits for a "Needs You" to finish showing instead of replacing it.
@@ -5658,10 +5782,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                               scrollsLong: true), for: 3)
         }
         copies.start()
-        drives.onMount = { [weak self] label, free, symbol in
-            self?.showWhenFree(Notice(symbol: symbol, tint: islandWhite, title: label, subtitle: "",
-                              trailing: free.map { "\(Self.bytes($0)) Free" } ?? "Connected", trailingTint: .gray,
-                              scrollsLong: true), for: 3)
+        drives.onMount = { [weak self] label, free, symbol, path in
+            guard let self else { return }
+            let announce = { (free: Int64?, level: Int) in
+                self.showWhenFree(Notice(symbol: symbol, tint: islandWhite, title: label, subtitle: "",
+                                  trailing: free.map { "\(Self.bytes($0)) Free" } ?? "Connected",
+                                  trailingTint: level == 2 ? .red : level == 1 ? .orange : .gray,
+                                  scrollsLong: true), for: 3)
+            }
+            guard let path else { announce(free, 0); return }       // ./test.sh drivemount
+            // Already almost full when plugged in: the free space in orange/red, and no second alert for it.
+            // First: is it Time Machine's disk (asked now, it may have just been plugged in)? Then the space
+            // Finder shows, measured off the main thread.
+            self.backups.refreshBackupMounts {
+                let isBackup = self.backups.backupMounts.contains(path)
+                self.diskQueue.async {
+                    let space = Self.space(at: path, finder: true)
+                    DispatchQueue.main.async {
+                        let level = isBackup ? 0 : space.map { Self.fullness($0) } ?? 0
+                        self.diskTold[path] = level
+                        announce(space?.free, level)
+                    }
+                }
+            }
         }
         drives.onGone = { [weak self] name, ejected in
             // Pulled out without ejecting: an orange warning, since a file being saved may be incomplete.
@@ -5698,9 +5841,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         RunLoop.main.add(power, forMode: .common)
     }
 
+    /// A size in Finder's units (1 GB = 1,000,000,000 bytes), short enough for the wing: whole numbers
+    /// from 100 up, else one decimal ("287 GB", "45.2 GB", "8.4 GB", "9 GB", "1.8 TB"). Finder's two
+    /// decimals ("287.19 GB Free") overflowed the wing and scrolled.
     static func bytes(_ n: Int64) -> String {
-        let f = ByteCountFormatter(); f.countStyle = .file; f.allowedUnits = [.useGB, .useTB, .useMB]
-        return f.string(fromByteCount: n)
+        var v = Double(max(n, 0)) / 1e6, unit = "MB"
+        for next in ["GB", "TB"] where v >= 999.5 { v /= 1000; unit = next }
+        let f = NumberFormatter()
+        f.numberStyle = .decimal; f.usesGroupingSeparator = false
+        f.maximumFractionDigits = v >= 99.95 ? 0 : 1; f.minimumFractionDigits = 0
+        return "\(f.string(from: NSNumber(value: v)) ?? "\(Int(v))") \(unit)"
     }
 
     // Network: "Offline" only once it's lasted 4 s (switching networks drops it for a moment), never
@@ -6232,6 +6382,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toldHotAt = .distantPast; toldHotLevel = .nominal
             thermalChanged(arg == "critical" ? .critical : .serious,
                            fakeApp: arg == "none" ? "" : arg.isEmpty || arg == "critical" ? nil : String(arg))
+        case _ where what.hasPrefix("disk:"):   // disk:<GB free>[:<GB total>[:<drive name>]] (runs the real rules); disk:reset
+            let f = what.dropFirst(5).split(separator: ":", maxSplits: 2).map(String.init)
+            if f.first == "reset" { diskTold = [:]; fakeDisk = nil; fakeDiskUntil = .distantPast; break }
+            guard let gb = f.first.flatMap(Double.init) else { break }
+            let total = f.count > 1 ? (Double(f[1]) ?? 500) : 500
+            let d = f.count > 2 ? (path: "/Volumes/" + f[2], label: f[2], symbol: "externaldrive.fill") : (path: Self.macDisk, label: "Storage", symbol: "internaldrive.fill")
+            fakeDisk = (d.path, Int64(gb * 1e9), Int64(total * 1e9)); fakeDiskUntil = Date().addingTimeInterval(30)
+            diskChecked(d, (Int64(gb * 1e9), Int64(total * 1e9), false))
         case "headphonesgone": pauseForDisconnect(previous: "Pavan's AirPods Pro")   // runs the real pause
         case "play": mediaCommand("play")
         case "liveoff": UserDefaults.standard.set(false, forKey: "liveBars"); updateAudioTap()
@@ -6248,7 +6406,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "claudedone": appAlert(title: "Claude", detail: "Done", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "claudeneeds": appAlert(title: "Claude", detail: "Needs You", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
-        case "drivemount": drives.onMount?("T7", 412_000_000_000, "externaldrive.fill")
+        case "drivemount": drives.onMount?("T7", 412_000_000_000, "externaldrive.fill", nil)
+        case _ where what.hasPrefix("drivemountat:"):   // drivemountat:<path>: a drive mounted there (real measuring, Time Machine check)
+            drives.onMount?("Test", nil, "externaldrive.fill", String(what.dropFirst(13)))
         case _ where what.hasPrefix("drivemount:"):   // drivemount:<name>[|ssd|sd|hdd[|maker]]: what a drive like that shows
             let f = what.dropFirst(11).split(separator: "|", omittingEmptySubsequences: false).map(String.init)
             let kind = f.count > 1 ? (f[1] == "sd" ? "SD Card" : f[1] == "ssd" ? "SSD" : "Drive") : "Drive"
@@ -6257,7 +6417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let brand = kind == "SD Card" ? brandIn(f[0])
                 : maker.map { isFactoryName(f[0], brand: $0, model: f.count > 3 ? f[3] : nil) ? $0 : nil } ?? brandIn(f[0])
             drives.onMount?(deviceLabel(name: f[0], brand: brand, kind: kind),
-                            412_000_000_000, kind == "SD Card" ? "sdcard.fill" : "externaldrive.fill")
+                            412_000_000_000, kind == "SD Card" ? "sdcard.fill" : "externaldrive.fill", nil)
         case _ where what.hasPrefix("screenname:"):   // screenname:<name>[|maker]: a screen with that name connects
             let f = what.dropFirst(11).split(separator: "|").map(String.init)
             var l = Self.screenLink(name: f.first ?? "", mirroring: false)
