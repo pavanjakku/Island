@@ -2087,8 +2087,33 @@ final class AudioLevelTap {
     private var smoothed = [Float](repeating: 0, count: 5)
     private var lastSent = Date.distantPast
     /// The bars wait this long before showing a reading: the tap hears the music as it leaves the app,
-    /// but Bluetooth headphones play it ~170 ms later. Set from the output device on every start.
+    /// but Bluetooth headphones play it ~170 ms later. Set from the output device on start and each second.
     private var delay: TimeInterval = 0
+    /// When the last reading is due on screen (on `queue`): a later one is never due before it, so a
+    /// shorter wait (AirPods leaving call mode) can't show older readings after newer ones.
+    private var lastDue = DispatchTime.now()
+    /// Counts starts (main thread; copied to `queue`): readings still waiting from before a restart
+    /// (another output, another app) are dropped instead of shown among the new ones.
+    private var generation = 0
+    private var queueGeneration = 0
+    /// The meter is already late by itself (a 1024-frame chunk to arrive, the analysis window, the
+    /// smoothing and the bars' 70 ms glide), and on AirPods macOS starts the sound a little early.
+    /// Tuned by ear on AirPods Pro: no wait was early, 171 ms and 104 ms late, 51 ms nearly right
+    /// but later "delayed more". 140 ms → waits ~31 ms.
+    static let ownLag = 0.14
+    /// What the bars wait now (for `./test.sh status`), and a fake output delay for `./test.sh latency:<ms>`.
+    private(set) var waitNow: TimeInterval = 0
+    var latencyOverride: TimeInterval?
+
+    /// Reads the output's delay again and changes the wait if it moved. Called on start and each second
+    /// while running: AirPods switching to call mode (an app using their microphone) keep the same
+    /// output but change their delay, which no output-change event reports. A few property reads, no sound.
+    func updateDelay(force: Bool = false) {
+        let wait = max(0, (latencyOverride ?? outputLatency(defaultOutputID())) - Self.ownLag)
+        guard force || abs(wait - waitNow) > 0.005 else { return }
+        waitNow = wait
+        if force { queue.sync { self.delay = wait } } else { queue.async { self.delay = wait } }
+    }
 
     /// Note: while this tap runs, macOS treats Bluetooth headphones as busy, so AirPods don't
     /// switch to another device automatically (you chose live bars over that; use the
@@ -2163,13 +2188,11 @@ final class AudioLevelTap {
                                                mScope: kAudioObjectPropertyScopeGlobal,
                                                mElement: kAudioObjectPropertyElementMain)
         AudioObjectSetPropertyData(agg, &fAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &frames)
-        // The meter is already late by itself (a 1024-frame chunk to arrive, the analysis window, the
-        // smoothing and the bars' 70 ms glide), and on AirPods macOS starts the sound a little early.
-        // Tuned by ear on AirPods Pro: no wait was early, 171 ms and 104 ms late. 120 ms → waits ~50 ms.
-        let ownLag = 0.12
-        let wait = max(0, outputLatency(defaultOutputID()) - ownLag)   // the tap restarts on an output change, so this follows it
-        queue.sync { self.delay = wait }               // before the first reading, not after
-        startLog += String(format: " delay=%.0fms", wait * 1000)
+        generation += 1
+        let gen = generation
+        queue.sync { self.queueGeneration = gen; self.lastDue = .now() }
+        updateDelay(force: true)                       // before the first reading, not after
+        startLog += String(format: " delay=%.0fms", waitNow * 1000)
         let startStatus = AudioDeviceStart(agg, proc)
         startLog += " start=\(startStatus)"
         guard startStatus == noErr else { stop(); return false }
@@ -2286,9 +2309,14 @@ final class AudioLevelTap {
         // Bar order on screen.
         let order = [0, 1, 2, 3, 4]           // like Apple's: bass on the left, treble on the right
         let display = order.map { levels[$0] }
-        // Shown when you hear it, not when the app sends it (AirPods ~170 ms later).
-        if delay > 0.005 { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.onLevels?(display) } }
-        else { DispatchQueue.main.async { self.onLevels?(display) } }
+        // Shown when you hear it, not when the app sends it (AirPods ~170 ms later), and in order.
+        let due = max(DispatchTime.now() + delay, lastDue)
+        lastDue = due
+        let gen = queueGeneration
+        DispatchQueue.main.asyncAfter(deadline: due) { [weak self] in
+            guard let self, gen == self.generation, self.isRunning else { return }
+            self.onLevels?(display)
+        }
     }
 
     // MARK: Helpers
@@ -5390,6 +5418,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The device ring in the open island: read again each minute while it stays open.
         if model.expanded, Date().timeIntervalSince(devicesReadAt) >= 60 { refreshDevices() }
         // Listener couldn't start (player not making sound yet): retry every 3 s while music plays.
+        // AirPods in call mode (an app using their microphone): same output, different delay.
+        if audioTap.isRunning { audioTap.updateDelay() }
         if !audioTap.isRunning, ticks % 3 == 0, liveBars, model.nowPlaying?.isPlaying == true { updateAudioTap() }
 
         // A tap that gets no audio at all never calls levelsArrived; watch for that here.
@@ -6743,6 +6773,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "claudedone": appAlert(title: "Claude", detail: "Done", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "claudeneeds": appAlert(title: "Claude", detail: "Waiting", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "drivemount": drives.onMount?("T7", 412_000_000_000, "externaldrive.fill", nil)
+        case _ where what.hasPrefix("latency:"):   // latency:<ms> fakes the output's delay (as AirPods in call mode) | latency:real
+            let v = what.dropFirst(8)
+            audioTap.latencyOverride = v == "real" ? nil : Double(v).map { $0 / 1000 }
         case _ where what.hasPrefix("devices:"):   // devices:<name>,<pct>,<kind>;… (kind headphones|mouse|keyboard|…) | devices:none | devices:real
             let arg = String(what.dropFirst(8))
             if arg == "real" { fakeDevicesUntil = .distantPast; devicesReadAt = .distantPast; refreshDevices(); break }
@@ -6858,7 +6891,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let np = model.nowPlaying
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
             let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) "   // counts only, never contents
-            let text = clipCount + dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = clipCount + dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
