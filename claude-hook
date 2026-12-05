@@ -10,7 +10,7 @@ case $TERM_PROGRAM in               # the app the session runs in, so a click on
   ghostty)        app=com.mitchellh.ghostty ;;
   *)              app=com.anthropic.claudefordesktop ;;
 esac
-[[ $1 == needs ]] && text="Needs You" || text="Done"
+[[ $1 == needs ]] && text="Waiting" || text="Done"
 # Claude's icon whichever app it runs in (an asterisk if the Claude app isn't installed)
 "${0:A:h}/island" alert Claude "$text" asterisk "$app" com.anthropic.claudefordesktop
 exit 0

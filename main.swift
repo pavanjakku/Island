@@ -5400,8 +5400,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// News nobody is waiting for (a copy or backup done, a drive, the network, a screen, Full In): it never
     /// cuts a warning short. While one shows, the latest such news waits and shows once the warning is gone.
     private var waiting: (notice: Notice, seconds: Double)?
+    /// One alert waits its turn. A warning waiting there ("Claude · Waiting", Low Battery) is never
+    /// pushed out by plain news that comes after it (a "Done", a copy): that news is dropped instead.
+    private func queueBehind(_ n: Notice, for seconds: Double) {
+        if waiting?.notice.urgent == true, !n.urgent { return }
+        waiting = (n, seconds)
+    }
+
     private func showWhenFree(_ n: Notice, for seconds: Double) {
-        if model.liveNotice?.urgent == true { waiting = (n, seconds); return }
+        if model.liveNotice?.urgent == true { queueBehind(n, for: seconds); return }
         show(n, for: seconds)
     }
 
@@ -5891,15 +5898,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func appAlert(title: String, detail: String, symbol: String, app: String?, iconApp: String? = nil) {
         if let app, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == app { return }
         let icon = (iconApp ?? app).flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.map { appIcon(atPath: $0.path) }
-        let needsYou = detail.lowercased().contains("needs")
+        // "Waiting" (Claude Code asking your permission; was "Needs You", still understood): orange,
+        // a warning other news waits behind.
+        // Exactly "Waiting": your own `island alert … "Waiting for review"` stays plain news.
+        let d = detail.lowercased().trimmingCharacters(in: .whitespaces)
+        let needsYou = d == "waiting" || d.contains("needs")
         let n = Notice(symbol: symbol, tint: islandWhite, title: title, subtitle: "", trailing: detail,
                        trailingTint: needsYou ? .orange : islandWhite, leadingIcon: icon, opensApp: app, urgent: needsYou, isAppAlert: true)
         // Another alert on screen (Saved, Charging, Low Battery…): this one waits and shows once that
         // goes, instead of being lost.
         if !(model.liveNotice == nil || model.liveNotice?.opensClipboard == true || model.liveNotice?.isAppAlert == true) {
-            waiting = (n, needsYou ? 6 : 4); return
+            queueBehind(n, for: needsYou ? 6 : 4); return
         }
-        // Another session's "Done" waits for a "Needs You" to finish showing instead of replacing it.
+        // Another session's "Done" waits for a "Waiting" to finish showing instead of replacing it.
         if needsYou { show(n, for: 6) } else { showWhenFree(n, for: 4) }
     }
 
@@ -6562,7 +6573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "stall":   // simulate a stuck listener: point it at a running but silent process
             audioTap.stop(); audioTap.start(bundleID: "com.apple.PowerChime"); lastTapRestart = .distantPast
         case "claudedone": appAlert(title: "Claude", detail: "Done", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
-        case "claudeneeds": appAlert(title: "Claude", detail: "Needs You", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
+        case "claudeneeds": appAlert(title: "Claude", detail: "Waiting", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "drivemount": drives.onMount?("T7", 412_000_000_000, "externaldrive.fill", nil)
         case _ where what.hasPrefix("installed:"):   // installed:<app path>: the alert for that app being installed
             announceInstalled(String(what.dropFirst(10)))
