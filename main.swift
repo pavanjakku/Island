@@ -3425,6 +3425,8 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
     private var poll: Timer?
     private var inProgress: [String: URL] = [:]      // in-progress file name → URL
     private static let suffixes = [".crdownload", ".download", ".part"]
+    /// Finished files in the folder (to notice one that arrives already finished).
+    private var known: Set<String> = []
 
     /// Download progress other apps publish for Finder's progress bar on a downloading file.
     /// Chrome/Brave/Edge report their % this way only (not on the file itself).
@@ -3436,6 +3438,7 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
             DispatchQueue.main.async { self?.published.append(p) }
             return { [weak self] in DispatchQueue.main.async { self?.published.removeAll { $0 === p } } }
         }
+        known = Set(((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !Self.isPartial($0) })
         let fd = open(folder.path, O_EVTONLY)
         if fd >= 0 {
             let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename],
@@ -3454,8 +3457,45 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
         return name
     }
 
+    private static func isPartial(_ name: String) -> Bool { suffixes.contains { name.hasSuffix($0) } }
+
+    /// Downloaded from the internet within the last 2 minutes: macOS's quarantine mark (which every
+    /// browser and download app sets) carries when. A file you copy or move into Downloads keeps its
+    /// old mark or has none, so it isn't taken for a download.
+    static func justDownloaded(_ url: URL) -> Bool {
+        var buf = [CChar](repeating: 0, count: 512)
+        let n = getxattr(url.path, "com.apple.quarantine", &buf, buf.count - 1, 0, 0)
+        guard n > 0 else { return false }
+        let fields = String(cString: buf).split(separator: ";", omittingEmptySubsequences: false)
+        guard fields.count > 1, let t = UInt64(fields[1], radix: 16) else { return false }
+        let age = Date().timeIntervalSince1970 - Double(t)
+        return age >= -5 && age < 120
+    }
+
+    /// Some apps (the Claude app's browser, download managers) download somewhere else and move the
+    /// file into Downloads only when it's done: no in-progress file, so no ring, but still "Saved".
+    private func arrivedFinished(_ names: [String], finishedNow: Set<String>, inProgressNow: [String: URL]) {
+        let fresh = names.filter { !Self.isPartial($0) && !$0.hasPrefix(".") && !known.contains($0) }
+        known = Set(names.filter { !Self.isPartial($0) })
+        // Still being downloaded under its in-progress name (Safari can put the file in place a moment
+        // before removing its .download): the ring's own finish says "Saved", not this.
+        let underway = Set(inProgressNow.keys.map { realNames[$0] ?? finalName($0) })
+        for name in fresh where !finishedNow.contains(name) && !underway.contains(name) {
+            if Self.justDownloaded(folder.appendingPathComponent(name)) { onFinished?(name) }
+            else {
+                // The mark can land a moment after the file: look once more.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let self, let url = Optional(self.folder.appendingPathComponent(name)),
+                          FileManager.default.fileExists(atPath: url.path), Self.justDownloaded(url) else { return }
+                    self.onFinished?(name)
+                }
+            }
+        }
+    }
+
     private func scan() {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        var finishedNow = Set<String>()                  // told by the in-progress path below
         var now: [String: URL] = [:]
         for n in names where Self.suffixes.contains(where: { n.hasSuffix($0) }) {
             now[n] = folder.appendingPathComponent(n)
@@ -3466,12 +3506,15 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
         for (old, url) in inProgress where now[old] == nil {
             var done = finalName(old)
             if old.hasPrefix("Unconfirmed "), let real = realNames[old] { done = real }
-            if names.contains(done) { onFinished?(done) }
+            if names.contains(done) { onFinished?(done); finishedNow.insert(done) }
             else if old.hasPrefix("Unconfirmed "), let newest = Self.newestFile(in: folder, names: names) {
-                onFinished?(newest)                                   // renamed to something else (e.g. "x (1).dat")
+                onFinished?(newest); finishedNow.insert(newest)        // renamed to something else (e.g. "x (1).dat")
             }
             _ = url
         }
+        // A finished file that an in-progress one becomes later (Chrome renames at the very end) is in
+        // `known` by then only if it arrived on its own: those that came from a ring were told above.
+        arrivedFinished(names, finishedNow: finishedNow, inProgressNow: now)
         realNames = realNames.filter { now[$0.key] != nil }
         inProgress = now
         appCache = appCache.filter { now[$0.key] != nil }
@@ -4281,6 +4324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startLowPowerWatch()
         startThermalWatch()
         startDiskWatch()
+        startAppInstallWatch()
         startSystemWatch()
         startHeadphoneWatch()
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
@@ -5589,6 +5633,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return (shortAppName(name), app)
     }
 
+    // MARK: New apps
+
+    /// An app installed in /Applications or ~/Applications (also one folder down, like "Adobe Photoshop/"
+    /// or "Chrome Apps"): "Installed · Name" with its icon and its name in its colour; click opens it.
+    /// Only once the app is all there: not while Finder is still copying it or a download is half
+    /// done. An update (the same app replaced, or removed and put back within 2 minutes) and the apps
+    /// already there when Island starts say nothing.
+    private var knownApps: Set<String> = []                 // app paths seen complete
+    private var pendingApps: Set<String> = []               // new, still being copied or downloaded
+    private var removedApps: [String: Date] = [:]           // path → when it went (an update puts it back)
+    private var pendingAppCheck: Timer?
+
+    private func startAppInstallWatch() {
+        knownApps = Self.installedApps()
+        // AppIcons already watches both folders (and waits for 2 s of quiet after an install's burst).
+        NotificationCenter.default.addObserver(forName: AppIcons.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.appsChanged()
+        }
+    }
+
+    static let appFolders = ["/Applications", NSHomeDirectory() + "/Applications"]
+
+    /// Every app in the folders and one folder down (a few hundred entries: milliseconds).
+    static func installedApps() -> Set<String> {
+        let fm = FileManager.default
+        var apps = Set<String>()
+        for dir in appFolders {
+            for name in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where !name.hasPrefix(".") {
+                let path = dir + "/" + name
+                if name.hasSuffix(".app") { apps.insert(path); continue }
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+                for inner in (try? fm.contentsOfDirectory(atPath: path)) ?? [] where inner.hasSuffix(".app") && !inner.hasPrefix(".") {
+                    apps.insert(path + "/" + inner)
+                }
+            }
+        }
+        return apps
+    }
+
+    /// All there: its Info.plist names a program that exists, and Finder isn't still copying it
+    /// (Finder marks an item it's copying with the type 'brok').
+    static func appComplete(_ path: String) -> Bool {
+        guard let exe = appInfo(path)["CFBundleExecutable"] as? String,
+              let size = (try? FileManager.default.attributesOfItem(atPath: path + "/Contents/MacOS/" + exe))?[.size] as? Int64,
+              size > 0 else { return false }
+        var info = [UInt8](repeating: 0, count: 32)
+        if getxattr(path, "com.apple.FinderInfo", &info, 32, 0, 0) >= 8, String(bytes: info[0..<4], encoding: .ascii) == "brok" {
+            return false
+        }
+        return true
+    }
+
+    /// The app's Info.plist, read fresh each time. (Bundle(path:) keeps the first answer for a path:
+    /// a copy that failed and was tried again at the same place would read as unfinished for good.)
+    static func appInfo(_ path: String) -> [String: Any] {
+        NSDictionary(contentsOfFile: path + "/Contents/Info.plist") as? [String: Any] ?? [:]
+    }
+
+    private func appsChanged() {
+        let now = Self.installedApps()
+        for gone in knownApps.subtracting(now) { removedApps[gone] = Date() }
+        removedApps = removedApps.filter { Date().timeIntervalSince($0.value) < 120 }
+        knownApps.formIntersection(now)
+        pendingApps.formIntersection(now)                     // a copy cancelled: forget it
+        for path in now.subtracting(knownApps).subtracting(pendingApps) {
+            if removedApps.removeValue(forKey: path) != nil { knownApps.insert(path) }   // an update: put back
+            else { pendingApps.insert(path) }
+        }
+        for path in pendingApps where Self.appComplete(path) {
+            pendingApps.remove(path); knownApps.insert(path)
+            announceInstalled(path)
+        }
+        // Still arriving (a download paused, so the folders went quiet): look again every 10 s.
+        pendingAppCheck?.invalidate(); pendingAppCheck = nil
+        if !pendingApps.isEmpty {
+            pendingAppCheck = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self] _ in self?.appsChanged() }
+        }
+    }
+
+    private func announceInstalled(_ path: String) {
+        let info = Self.appInfo(path)
+        let name = (info["CFBundleDisplayName"] as? String)
+            ?? FileManager.default.displayName(atPath: path).replacingOccurrences(of: ".app", with: "")
+        let icon = appIcon(atPath: path)
+        showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Installed", subtitle: "",
+                            trailing: shortName(name, room: wingValueRoom, medium: true),   // the full name: a long one scrolls
+                            trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon,
+                            opensApp: info["CFBundleIdentifier"] as? String, scrollsLong: true), for: 4)
+    }
+
     // MARK: Disk almost full
 
     /// A disk running out of room, the Mac's own ("Storage · 8.4 GB Free") or a plugged-in drive or SD
@@ -6429,6 +6564,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "claudedone": appAlert(title: "Claude", detail: "Done", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "claudeneeds": appAlert(title: "Claude", detail: "Needs You", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "drivemount": drives.onMount?("T7", 412_000_000_000, "externaldrive.fill", nil)
+        case _ where what.hasPrefix("installed:"):   // installed:<app path>: the alert for that app being installed
+            announceInstalled(String(what.dropFirst(10)))
         case _ where what.hasPrefix("drivemountat:"):   // drivemountat:<path>: a drive mounted there (real measuring, Time Machine check)
             drives.onMount?("Test", nil, "externaldrive.fill", String(what.dropFirst(13)))
         case _ where what.hasPrefix("drivemount:"):   // drivemount:<name>[|ssd|sd|hdd[|maker]]: what a drive like that shows
