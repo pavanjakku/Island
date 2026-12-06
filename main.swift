@@ -169,6 +169,8 @@ final class IslandModel: ObservableObject {
     @Published var battery: BatteryInfo?
     /// Connected Bluetooth devices that report a battery (AirPods, a Magic Mouse…), lowest first.
     @Published var devices: [DeviceBattery] = []
+    /// The ring shows the AirPods' case for 3 s, 3 s after the island opens.
+    @Published var showingCase = false
     @Published var download: DownloadInfo?
     @Published var custom: CustomActivity?
     @Published var task: SystemTask?                    // a Finder copy or Time Machine backup
@@ -1058,7 +1060,7 @@ struct IslandView: View {
             .padding(.leading, -5)               // the tiles 14 pt from the edge, as 📋 is on the right
             Spacer()
             HStack(spacing: 2) {
-                if let d = m.devices.first { DeviceRing(device: d, all: m.devices) }   // the lowest battery
+                if let d = m.devices.first { DeviceRing(device: d, all: m.devices, showCase: m.showingCase) }   // the lowest battery
                 IconButton(symbol: m.showingClipboard ? "doc.on.clipboard.fill" : "doc.on.clipboard", size: 15) {
                     actions.toggleClipboard()
                 }
@@ -1456,19 +1458,35 @@ struct SettingsButton: View {
 struct DeviceRing: View {
     let device: DeviceBattery
     let all: [DeviceBattery]
+    var showCase = false                          // the AirPods' case instead (3 s after the island opens)
     static let diameter: CGFloat = 22             // outer edge; larger than Siri, Settings and 📋 (18 pt) on purpose
     var body: some View {
-        let tint: Color = device.percent <= 20 ? .red : .green
+        let onCase = showCase && device.caseLevel != nil
+        let percent = onCase ? device.caseLevel! : device.percent
+        let symbol = onCase ? (device.caseSymbol ?? "airpods.chargingcase.fill") : device.symbol
+        let charging = onCase ? device.caseCharging : device.charging
+        let tint: Color = charging || percent > 20 ? .green : .red
         ZStack {
             Circle().strokeBorder(islandWhite.opacity(0.22), lineWidth: 2.25)
-            Circle().inset(by: 1.125).trim(from: 0, to: CGFloat(max(0, min(100, device.percent))) / 100)
+            Circle().inset(by: 1.125).trim(from: 0, to: CGFloat(max(0, min(100, percent))) / 100)
                 .stroke(tint, style: StrokeStyle(lineWidth: 2.25, lineCap: .round))
                 .rotationEffect(.degrees(-90))      // fills clockwise from 12 o'clock, like iPhone's Batteries widget
-            Image(systemName: device.symbol).resizable().scaledToFit().fontWeight(.semibold)
+            Image(systemName: symbol).resizable().scaledToFit().fontWeight(.semibold)
                 .frame(width: 13.5, height: 11)     // fits inside the ring (17.5 pt across) for tall and wide icons alike
                 .foregroundColor(islandWhite)
+                .id(symbol)
+                .transition(.opacity)
         }
         .frame(width: Self.diameter, height: Self.diameter)
+        // Charging: a small bolt on the ring's lower right, on a black dot so it reads over the ring.
+        .overlay(alignment: .bottomTrailing) {
+            if charging {
+                Image(systemName: "bolt.fill").font(.system(size: 6.5, weight: .bold)).foregroundColor(.green)
+                    .frame(width: 9, height: 9).background(Circle().fill(Color.black))
+                    .offset(x: 2.5, y: 2.5)
+            }
+        }
+        .animation(.easeInOut(duration: 0.35), value: onCase)
         .frame(width: 26, height: 26)
         .padding(.trailing, -1)                     // 8 pt to 📋, the same gap as Siri to Settings
         .help(all.map { "\($0.name): \($0.detail)" }.joined(separator: "\n"))
@@ -2085,7 +2103,11 @@ final class AudioLevelTap {
     private var ceilingDB = [Float](repeating: -40, count: 5)   // recent loudest, per band
     private var averageDB = [Float](repeating: -60, count: 5)   // slower running average (for beats)
     private var smoothed = [Float](repeating: 0, count: 5)
-    private var lastSent = Date.distantPast
+    /// When the next reading may go to the bars. Sound arrives in chunks every ~21 ms, each giving two
+    /// readings at once; a plain "33 ms since the last" let only every other chunk through (~23 a second).
+    /// Going by a schedule sends the newest reading of a chunk when it's due: ~30 a second, evenly.
+    private var nextSend: TimeInterval = 0          // Mac uptime: never jumps when the clock is set back
+    private var pendingDisplay: [Float]?
     /// The bars wait this long before showing a reading: the tap hears the music as it leaves the app,
     /// but Bluetooth headphones play it ~170 ms later. Set from the output device on start and each second.
     private var delay: TimeInterval = 0
@@ -2103,6 +2125,7 @@ final class AudioLevelTap {
     static let ownLag = 0.14
     /// What the bars wait now (for `./test.sh status`), and a fake output delay for `./test.sh latency:<ms>`.
     private(set) var waitNow: TimeInterval = 0
+    private(set) var analyses = 0, sent = 0, delivered = 0, dropped = 0   // for `./test.sh status`
     var latencyOverride: TimeInterval?
 
     /// Reads the output's delay again and changes the wait if it moved. Called on start and each second
@@ -2212,6 +2235,7 @@ final class AudioLevelTap {
         bundleID = nil
         queue.async {
             self.samples.removeAll()
+            self.pendingDisplay = nil                  // a reading from before the stop never goes out
             self.smoothed = [Float](repeating: 0, count: 5)
             self.averageDB = [Float](repeating: -60, count: 5)
         }
@@ -2246,10 +2270,31 @@ final class AudioLevelTap {
             analyze(Array(samples.prefix(n)))
             samples.removeFirst(n / 2)        // 50% overlap → ~90 analyses/s at 48 kHz
         }
+        sendIfDue()
+    }
+
+    /// The chunk's newest reading, if one is due (30 a second; a chunk early by under half its length counts).
+    private func sendIfDue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let display = pendingDisplay, now >= nextSend - 0.011 else { return }
+        pendingDisplay = nil
+        nextSend = max(nextSend + 1.0 / 30, now)
+        // Shown when you hear it, not when the app sends it (AirPods ~170 ms later), and in order.
+        let due = max(DispatchTime.now() + delay, lastDue)
+        lastDue = due
+        let gen = queueGeneration
+        sent += 1
+        DispatchQueue.main.asyncAfter(deadline: due) { [weak self] in
+            guard let self else { return }
+            guard gen == self.generation, self.isRunning else { self.dropped += 1; return }
+            self.delivered += 1
+            self.onLevels?(display)
+        }
     }
 
     private func analyze(_ block: [Float]) {
         guard let fft else { return }
+        analyses += 1
         var windowed = [Float](repeating: 0, count: n)
         vDSP_vmul(block, 1, window, 1, &windowed, 1, vDSP_Length(n))
         var real = [Float](repeating: 0, count: n / 2)
@@ -2297,26 +2342,18 @@ final class AudioLevelTap {
                 let jump = db - averageDB[b]
                 if jump > 5 { level = min(1, level + (jump - 5) / 20) }   // gentler, like Apple's
             }
-            // Snappy rise, quick but visible fall.
-            smoothed[b] = level > smoothed[b] ? smoothed[b] + (level - smoothed[b]) * 0.75
-                                              : smoothed[b] + (level - smoothed[b]) * 0.25
+            // Snappy rise, quick but visible fall. The treble bar (cymbals, hi-hats: very short, very
+            // frequent sounds) moved twice as much per reading as the others and looked flickery, so it
+            // rises and falls more gently.
+            let rise: Float = b == 4 ? 0.45 : 0.75, fall: Float = b == 4 ? 0.16 : 0.25
+            smoothed[b] = level > smoothed[b] ? smoothed[b] + (level - smoothed[b]) * rise
+                                              : smoothed[b] + (level - smoothed[b]) * fall
             levels[b] = smoothed[b]
         }
 
-        let now = Date()
-        guard now.timeIntervalSince(lastSent) >= 1.0 / 30 else { return }   // UI at ~30 fps (bars glide between)
-        lastSent = now
         // Bar order on screen.
         let order = [0, 1, 2, 3, 4]           // like Apple's: bass on the left, treble on the right
-        let display = order.map { levels[$0] }
-        // Shown when you hear it, not when the app sends it (AirPods ~170 ms later), and in order.
-        let due = max(DispatchTime.now() + delay, lastDue)
-        lastDue = due
-        let gen = queueGeneration
-        DispatchQueue.main.asyncAfter(deadline: due) { [weak self] in
-            guard let self, gen == self.generation, self.isRunning else { return }
-            self.onLevels?(display)
-        }
+        pendingDisplay = order.map { levels[$0] }      // the newest; sent by sendIfDue() at ~30 a second
     }
 
     // MARK: Helpers
@@ -3911,6 +3948,49 @@ struct DeviceBattery: Equatable {
     let symbol: String
     let percent: Int        // the lowest part (an AirPod, not the case)
     let detail: String      // "L 40% · R 41% · case 26%" or "62%"
+    var isAudio = false     // headphones or a speaker: shown only while the Mac can play through it
+    var charging = false    // the part shown is charging (AirPods both in their case)
+    var caseLevel: Int? = nil       // AirPods' case: shown in the ring for 3 s (after opening, or put on its charger)
+    var caseSymbol: String? = nil
+    var caseCharging = false
+}
+
+/// Headphones and speakers stay "connected" over Bluetooth for a while after AirPods go back in
+/// their case, though the Mac already stopped using them for sound. Keep only those it can still play
+/// through (a sound output with the same name); a mouse or keyboard isn't affected.
+func playable(_ devices: [DeviceBattery]) -> [DeviceBattery] {
+    guard devices.contains(where: { $0.isAudio }) else { return devices }
+    let outputs = Set(outputDevices().map(\.name))
+    return devices.filter { !$0.isAudio || outputs.contains($0.name) }
+}
+
+func isAudioKind(_ kind: String) -> Bool {
+    ["headphone", "headset", "speaker"].contains { kind.contains($0) }
+}
+
+/// Each AirPod's level and whether it sits in its case (charging there), and the case's level and
+/// whether it's charging ("Case"), by AirPods name, from macOS's
+/// accessory power sources (what the battery widget uses): ["Pavan's AirPods Pro": ["Left": (99, false), "Right": (100, true)]].
+/// system_profiler gives both levels but not which one is in the case.
+private typealias PowerSourcesByType = @convention(c) (Int32) -> Unmanaged<CFTypeRef>?
+/// Looked up once: macOS's own call for every power source, AirPods parts included (not in the public list).
+private let powerSourcesByType: PowerSourcesByType? = dlsym(UnsafeMutableRawPointer(bitPattern: -2),   // RTLD_DEFAULT
+                                                            "IOPSCopyPowerSourcesByType").map { unsafeBitCast($0, to: PowerSourcesByType.self) }
+
+func airPodParts() -> [String: [String: (percent: Int, inCase: Bool)]] {
+    guard let info = powerSourcesByType?(0)?.takeRetainedValue(),               // 0 = every source (AirPods parts included)
+          let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return [:] }
+    var out: [String: [String: (percent: Int, inCase: Bool)]] = [:]
+    for ps in list {
+        guard let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
+              let name = d["Name"] as? String, let part = d["Part Identifier"] as? String,
+              ["Left", "Right", "Case"].contains(part), let pct = d["Current Capacity"] as? Int else { continue }
+        let inCase = (d["Power Source State"] as? String) == "AC Power" || (d["Is Charging"] as? Bool ?? false)
+        // The case is listed under its own name ("Pavan's AirPods Pro Case"): file it under the AirPods'.
+        let owner = part == "Case" && name.hasSuffix(" Case") ? String(name.dropLast(5)) : name
+        out[owner, default: [:]][part] = (pct, inCase)
+    }
+    return out
 }
 
 /// Every connected Bluetooth device that reports a battery, lowest first. Runs system_profiler
@@ -3920,6 +4000,7 @@ func connectedDeviceBatteries() -> [DeviceBattery] {
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let sections = json["SPBluetoothDataType"] as? [[String: Any]] else { return [] }
     var out: [DeviceBattery] = []
+    let buds = airPodParts()
     for section in sections {
         for entry in section["device_connected"] as? [[String: Any]] ?? [] {
             for (name, value) in entry {
@@ -3927,18 +4008,32 @@ func connectedDeviceBatteries() -> [DeviceBattery] {
                 func pct(_ k: String) -> Int? { (props[k] as? String).flatMap { Int($0.replacingOccurrences(of: "%", with: "")) } }
                 let l = pct("device_batteryLevelLeft"), r = pct("device_batteryLevelRight")
                 let main = pct("device_batteryLevelMain"), caseLevel = pct("device_batteryLevelCase")
-                guard let lowest = [l, r].compactMap({ $0 }).min() ?? main else { continue }
+                guard var lowest = [l, r].compactMap({ $0 }).min() ?? main else { continue }
                 var parts: [String] = []
                 if let l, let r { parts = l == r ? ["\(l)%"] : ["L \(l)%", "R \(r)%"] }
                 else { parts = ["\(lowest)%"] }
-                if let caseLevel { parts.append("case \(caseLevel)%") }
                 let kind = (props["device_minorType"] as? String ?? "").lowercased()
-                let symbol = deviceSymbol(kind: kind, name: name)
-                out.append(DeviceBattery(name: name, symbol: symbol, percent: lowest, detail: parts.joined(separator: " · ")))
+                var symbol = deviceSymbol(kind: kind, name: name)
+                // One AirPod in your ear, the other in the case: show that one, with its own level.
+                if let b = buds[name], let lb = b["Left"], let rb = b["Right"], lb.inCase != rb.inCase {
+                    let left = !lb.inCase
+                    let worn = left ? lb : rb, docked = left ? rb : lb
+                    lowest = worn.percent
+                    parts = ["\(left ? "L" : "R") \(worn.percent)%", "\(left ? "R" : "L") \(docked.percent)% in case"]
+                    symbol = singleAirPodSymbol(symbol, left: left)
+                }
+                var charging = false
+                if let b = buds[name], let lb = b["Left"], let rb = b["Right"], lb.inCase, rb.inCase { charging = true }
+                let caseCharging = buds[name]?["Case"]?.inCase ?? false
+                if let caseLevel { parts.append("case \(caseLevel)%" + (caseCharging ? " charging" : "")) }
+                out.append(DeviceBattery(name: name, symbol: symbol, percent: lowest, detail: parts.joined(separator: " · "),
+                                         isAudio: isAudioKind(kind), charging: charging, caseLevel: caseLevel,
+                                         caseSymbol: caseLevel == nil ? nil : caseSymbol(deviceSymbol(kind: kind, name: name)),
+                                         caseCharging: caseCharging))
             }
         }
     }
-    return out.sorted { $0.percent < $1.percent }
+    return playable(out).sorted { $0.percent < $1.percent }
 }
 
 /// "L 84%  R 80%" style battery text for a connected Bluetooth device, or nil.
@@ -3969,6 +4064,25 @@ func deviceSymbol(kind: String, name: String) -> String {
     case kind.contains("game"): return "gamecontroller.fill"
     case kind.contains("speaker"): return "hifispeaker.fill"
     default: return headphoneSymbol(name) == "headphones" ? "dot.radiowaves.left.and.right" : headphoneSymbol(name)
+    }
+}
+
+/// The charging case's icon for a pair of AirPods ("airpodspro" → its MagSafe case).
+func caseSymbol(_ pair: String) -> String {
+    switch pair {
+    case "airpodspro": return "airpodspro.chargingcase.wireless.fill"
+    case "beats.headphones", "airpodsmax": return "battery.100percent"   // no case of their own
+    default: return "airpods.chargingcase.fill"
+    }
+}
+
+/// One AirPod's icon for a pair's ("airpodspro" → "airpodpro.left"); other headphones keep theirs.
+func singleAirPodSymbol(_ pair: String, left: Bool) -> String {
+    let side = left ? "left" : "right"
+    switch pair {
+    case "airpodspro": return "airpodpro.\(side)"
+    case "airpods": return "airpod.\(side)"
+    default: return pair
     }
 }
 
@@ -4868,22 +4982,140 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.expanded = false; leftSince = nil
     }
 
-    /// Reads the connected devices' batteries for the open island (on opening, then each minute while open).
-    private var devicesReadAt = Date.distantPast
+    /// Reads the connected devices' batteries for the open island (on opening, every 15 s while open, and 1, 4 and 10 s after the sound output changes).
+    /// Mac uptime of the last read (not the clock: setting the clock back would stop the reads).
+    private var devicesReadAt: TimeInterval = -.infinity
+    /// Numbers each read, so only the newest is shown. A plug-in or unplug updates the ring at once and
+    /// counts as newer than any read already under way (which would put the old charging state back).
+    private var devicesRead = 0, devicesShown = 0
+    private var lastDocked: [String] = []               // which AirPods sit in their case, as last seen
+    private var caseCycle = 0                            // each opening restarts the AirPods → case → AirPods turn
+    /// Whether each AirPods case was charging at the last look (nil: not seen yet, so nothing happens at
+    /// launch or when a case first shows up already on its charger).
+    private var caseWasCharging: [String: Bool] = [:]
+    private var casePluggedAt = Date.distantPast
+
+    /// The case going on its charger, and (island open) an AirPod going into its case or out.
+    private var partsChecks = 0, partsTime: TimeInterval = 0     // for `./test.sh status`
+    private func checkAirPodParts() {
+        let started = CFAbsoluteTimeGetCurrent()
+        defer { partsChecks += 1; partsTime += CFAbsoluteTimeGetCurrent() - started }
+        let parts = airPodParts()
+        checkCaseCharging(parts)
+        if model.expanded {
+            let docked = dockedAirPods(parts)
+            if docked != lastDocked { lastDocked = docked; refreshDevices(force: true) }
+        }
+    }
+    /// A line in Island.noindex/case.log (the last 50): when a case went on its charger and what the ring did.
+    private func caseLog(_ line: String) {
+        let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/case.log")
+        let old = (try? String(contentsOf: url, encoding: .utf8))?.split(separator: "\n").suffix(49).joined(separator: "\n") ?? ""
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+        try? (old + (old.isEmpty ? "" : "\n") + f.string(from: Date()) + " " + line).write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// Each second: an AirPods case put on its charger while the island is open turns the ring to the
+    /// case (level and bolt) for 3 s, then back to the AirPods; while closed, the next opening starts
+    /// on it. Taken off its charger: the bolt goes at once. Nothing in the closed island itself.
+    private func checkCaseCharging(_ parts: [String: [String: (percent: Int, inCase: Bool)]]) {
+        var seen: [String: Bool] = [:]
+        for (name, p) in parts {
+            guard let c = p["Case"] else { continue }
+            seen[name] = c.inCase
+            if c.inCase, caseWasCharging[name] == false { caseChargingAlert(name: name, percent: c.percent) }
+            if !c.inCase, caseWasCharging[name] == true { caseUnplugged(name: name, percent: c.percent) }
+        }
+        caseWasCharging = seen
+    }
+
+    /// Off its charger: the ring's case stops showing the bolt at once (not at the next full read).
+    private func caseUnplugged(name: String, percent: Int) {
+        caseLog("unplugged \(name) \(percent)% expanded=\(model.expanded)")
+        if Date().timeIntervalSince(casePluggedAt) < 60 { casePluggedAt = .distantPast }   // no longer charging: nothing to show
+        guard let i = model.devices.firstIndex(where: { $0.name == name }) else { return }
+        var d = model.devices[i]
+        d.caseLevel = percent; d.caseCharging = false
+        devicesShown = devicesRead                     // a read already under way knows less: it's dropped
+        model.devices[i] = d
+    }
+
+    /// On its charger: the ring's case gets the bolt at once, and shows for 3 s (now, or on the next opening).
+    private func caseChargingAlert(name: String, percent: Int) {
+        casePluggedAt = Date()                                   // closed now: shown when it next opens (within a minute)
+        caseLog("plugged \(name) \(percent)% expanded=\(model.expanded) ring=\(model.devices.first?.name ?? "-")")
+        if let i = model.devices.firstIndex(where: { $0.name == name }) {      // the ring's case, charging, at once
+            var d = model.devices[i]
+            d.caseLevel = percent; d.caseCharging = true
+            if d.caseSymbol == nil { d.caseSymbol = caseSymbol(d.symbol) }
+            devicesShown = devicesRead                 // a read already under way knows less: it's dropped
+            model.devices[i] = d
+        }
+        guard model.expanded else { return }
+        casePluggedAt = .distantPast                             // shown now, not again on the next opening
+        guard model.devices.first?.name == name else { return }   // the ring shows another device
+        showCaseFor3s()
+    }
+    /// The case right now for 3 s, then the AirPods (a case put on its charger while the island is open).
+    private func showCaseFor3s() {
+        caseCycle += 1
+        let cycle = caseCycle
+        model.showingCase = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, cycle == self.caseCycle else { return }
+            self.model.showingCase = false
+        }
+    }
+
+    private func startCaseTurn() {
+        caseCycle += 1
+        let cycle = caseCycle
+        model.showingCase = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, cycle == self.caseCycle, self.model.expanded, self.model.devices.first?.caseLevel != nil else { return }
+            self.model.showingCase = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, cycle == self.caseCycle else { return }
+                self.model.showingCase = false
+            }
+        }
+    }
+    private func dockedAirPods(_ parts: [String: [String: (percent: Int, inCase: Bool)]] = airPodParts()) -> [String] {
+        parts.flatMap { name, parts in parts.map { "\(name) \($0.key) \($0.value.inCase)" } }.sorted()
+    }
     private var fakeDevicesUntil = Date.distantPast    // ./test.sh devices:… holds off the real ones for 30 s
-    private func refreshDevices() {
+    private func refreshDevices(force: Bool = false) {
         guard Date() > fakeDevicesUntil else { return }
-        guard Date().timeIntervalSince(devicesReadAt) > 5 else { return }   // opened again just now: keep it
-        devicesReadAt = Date()
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard force || uptime - devicesReadAt > 5 else { return }   // opened again just now: keep it
+        devicesReadAt = uptime
+        devicesRead += 1
+        let read = devicesRead
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let d = connectedDeviceBatteries()
-            DispatchQueue.main.async { if self?.model.devices != d { self?.model.devices = d } }
+            DispatchQueue.main.async {
+                // Several reads can overlap (opening, an output change, an AirPod moving): an older one
+                // that finishes last mustn't put back what a newer one already replaced.
+                guard let self, read > self.devicesShown else { return }
+                self.devicesShown = read
+                if self.model.devices != d { self.model.devices = d }
+            }
         }
     }
 
     private func expand() {
         leftSince = nil          // a stale "pointer left at…" from the last open would close it at once
+        lastDocked = dockedAirPods()                     // opening reads the ring anyway
         refreshDevices()
+        // The ring: the AirPods for 3 s, their case for 3 s, then the AirPods again (once per opening).
+        if !model.expanded {
+            // The case went on its charger in the last minute while the island was closed: start on it.
+            if Date().timeIntervalSince(casePluggedAt) < 60, model.devices.first?.caseLevel != nil {
+                casePluggedAt = .distantPast                     // only the first opening after plugging in
+                showCaseFor3s()
+            }
+            else { startCaseTurn() }
+        }
         model.lifted = false
         model.notice = nil
         model.expanded = true
@@ -5415,8 +5647,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Music normally updates from Spotify/Music's own announcements; poll only as a backup,
         // or every 4 s while the island is open so the progress bar stays exact.
         if (model.expanded && ticks % 4 == 0) || ticks % 30 == 0 { refreshMusic() }
-        // The device ring in the open island: read again each minute while it stays open.
-        if model.expanded, Date().timeIntervalSince(devicesReadAt) >= 60 { refreshDevices() }
+        // The device ring in the open island: read again every 15 s while it stays open, so a mouse or
+        // keyboard turned on meanwhile shows up (headphones are caught at once, by the output change).
+        if model.expanded, ProcessInfo.processInfo.systemUptime - devicesReadAt >= 15 { refreshDevices() }
+        // AirPods and their case, once a second: the case going on or off its charger, and (island open)
+        // an AirPod going into its case or out. macOS sends no signal for these, so only looking catches
+        // them (under 1 ms a look; the full read runs only when something changed). Four times a second
+        // was tried: no quicker to see, since macOS itself is late to know.
+        checkAirPodParts()
         // Listener couldn't start (player not making sound yet): retry every 3 s while music plays.
         // AirPods in call mode (an app using their microphone): same output, different delay.
         if audioTap.isRunning { audioTap.updateDelay() }
@@ -6363,6 +6601,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         updateOutputInfo()
         if audioTap.isRunning, let b = audioTap.bundleID { audioTap.stop(); audioTap.start(bundleID: b) }
+        // Headphones or a speaker came or went: the ring follows. Gone ones leave at once (the
+        // Bluetooth link outlives the sound output by a while); macOS knows a new device's battery
+        // only a few seconds after it connects, so read it a few times.
+        let still = playable(model.devices)
+        if still != model.devices { model.devices = still }
+        for after in [1.0, 4, 10] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in self?.refreshDevices(force: true) }
+        }
         guard let dev, dev.name != lastOutput else { return }
         lastOutput = dev.name
         lastOutputBluetooth = dev.bluetooth
@@ -6773,19 +7019,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "claudedone": appAlert(title: "Claude", detail: "Done", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "claudeneeds": appAlert(title: "Claude", detail: "Waiting", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "drivemount": drives.onMount?("T7", 412_000_000_000, "externaldrive.fill", nil)
+        case _ where what.hasPrefix("casecharging"):   // casecharging[:<pct>]: the first device's case put on its charger (open island)
+            let pct = Int(what.dropFirst(13)) ?? 45
+            if let name = model.devices.first?.name { caseChargingAlert(name: name, percent: pct) }
         case _ where what.hasPrefix("latency:"):   // latency:<ms> fakes the output's delay (as AirPods in call mode) | latency:real
             let v = what.dropFirst(8)
             audioTap.latencyOverride = v == "real" ? nil : Double(v).map { $0 / 1000 }
         case _ where what.hasPrefix("devices:"):   // devices:<name>,<pct>,<kind>;… (kind headphones|mouse|keyboard|…) | devices:none | devices:real
             let arg = String(what.dropFirst(8))
-            if arg == "real" { fakeDevicesUntil = .distantPast; devicesReadAt = .distantPast; refreshDevices(); break }
+            if arg == "real" { fakeDevicesUntil = .distantPast; devicesReadAt = -.infinity; refreshDevices(); break }
             fakeDevicesUntil = Date().addingTimeInterval(30)
             model.devices = arg == "none" ? [] : arg.split(separator: ";").compactMap { e in
                 let f = e.split(separator: ",").map(String.init)
                 guard f.count >= 2, let p = Int(f[1]) else { return nil }
                 let kind = f.count > 2 ? f[2] : "headphones"
                 let symbol = deviceSymbol(kind: kind, name: f[0])
-                return DeviceBattery(name: f[0], symbol: symbol, percent: p, detail: "\(p)%")
+                let c = f.count > 3 ? f[3] : ""              // case level, "c" at the end = charging: "45c"
+                let cl = Int(c.replacingOccurrences(of: "c", with: ""))
+                return DeviceBattery(name: f[0], symbol: symbol, percent: p, detail: "\(p)%", isAudio: false,   // fake: never filtered
+                                     caseLevel: cl, caseSymbol: cl == nil ? nil : caseSymbol(symbol), caseCharging: c.hasSuffix("c"))
             }.sorted { $0.percent < $1.percent }
         case _ where what.hasPrefix("installed:"):   // installed:<app path>: the alert for that app being installed
             announceInstalled(String(what.dropFirst(10)))
@@ -6891,7 +7143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let np = model.nowPlaying
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
             let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) "   // counts only, never contents
-            let text = clipCount + dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = clipCount + dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
