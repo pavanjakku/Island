@@ -7,4 +7,6 @@ rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
 rm -rf "$HOME/Library/PreferencePanes/Island.prefPane"   # its page in System Settings
 rm -rf "$HOME/Library/Application Support/Island" "$HOME/Library/Application Support/Island.noindex"
 defaults delete "$LABEL" 2>/dev/null || true
+rm -f "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts/local.island.ytmusic.json" \
+      "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/local.island.ytmusic.json"   # Brave link
 echo "Removed Island."

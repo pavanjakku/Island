@@ -23,7 +23,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 
 - **What it is:** a Dynamic Island for the Mac, like the iPhone's: a black island at the top centre of the screen that shows what's going on and opens into controls.
 - **Works on every Mac:** sits in the notch on MacBooks that have one (sized to that model's notch); on Macs without one it draws its own notch at the top centre of the screen with the menu bar, steps aside over full-screen apps, and still shows alerts.
-- **Music:** Spotify / Apple Music artwork with the song's progress ring and live music bars beside the notch; open it for play/pause, skip, a seek bar and the output device.
+- **Music:** Spotify, Apple Music, or YouTube Music in Brave: artwork with the song's progress ring and live music bars beside the notch; open it for play/pause, skip, a seek bar and the output device.
 - **Clipboard history:** ⌥V anywhere (or 📋 in the open island): your last copies, click to paste again, drag out, pin; passwords from password managers are skipped; kept in memory only.
 - **Live activities:** downloads, file copies and backups, device batteries (AirPods and case, keyboards, controllers), your own activities from the `island` command, and Claude Code's "Done / Needs You".
 - **Alerts:** charging, low battery, headphones, screens and iPads, drives and SD cards (and "Not Ejected"), low storage, Wi-Fi/offline, the Mac running hot, new apps installed.
@@ -91,13 +91,30 @@ git pull
 ./uninstall.sh
 ```
 
+## YouTube Music in Brave
+
+Island shows YouTube Music playing in **Brave** like Spotify: artwork, progress ring, live bars, play/pause, skip, seeking, and the Brave button that brings you to the tab. Brave's Shields keep blocking YouTube Music's ads, and the music plays exactly as it does in Brave. It works through a small extension in this folder (`brave-extension/`) and a helper program `build.sh` installs, which Brave starts for that extension only. They pass only the song shown on the island between Brave and Island, on your Mac; nothing is saved or sent anywhere.
+
+**Set it up once** (after `./build.sh`):
+
+1. In Brave, go to **brave://extensions**.
+2. Turn on **Developer mode** (top right).
+3. Click **Load unpacked** and choose the **`brave-extension`** folder inside the Island folder you downloaded.
+4. "Island for YouTube Music" appears in the list. Leave the folder where it is: Brave loads the extension from there.
+5. Open **music.youtube.com** in Brave and play a song (reload the tab if it was already open). It shows on the island within a second.
+
+If several YouTube Music tabs are open, the island follows the one playing. To stop it, turn the extension off or remove it in brave://extensions.
+
+If nothing shows and brave://extensions lists an error "Specified native messaging host not found", run `./build.sh` again (it puts the helper's file where your Brave version looks for it), then reload the YouTube Music tab.
+
 ## Limitations
 
 Know these before you install.
 
 **Music apps**
-- **Only Spotify and Apple Music** show on the island (artwork, progress ring, live bars, controls). Since macOS 15.4, Apple no longer lets apps like Island read the Mac's shared "Now Playing" information, so Island asks each player directly, and only these two answer.
-- **Other players aren't shown:** YouTube or YouTube Music in a browser, Apollo Stream, VLC, IINA, TIDAL, Deezer, Podcasts and the rest. While Spotify or Apple Music plays, Island treats them as "other sound" and pauses your music ("Paused · VLC"). If you don't want that, turn off **Pause for other sound** in Settings → Music.
+- **Spotify, Apple Music, and YouTube Music in Brave** show on the island (artwork, progress ring, live bars, controls). Since macOS 15.4, Apple no longer lets apps like Island read the Mac's shared "Now Playing" information, so Island asks each player directly: Spotify and Apple Music answer by themselves, and YouTube Music in Brave answers through Island's small Brave extension (see *YouTube Music in Brave* below).
+- **Other players aren't shown:** YouTube Music in Safari or Chrome, YouTube videos, Apollo Stream, VLC, IINA, TIDAL, Deezer, Podcasts and the rest. While your music plays, Island treats them as "other sound" and pauses your music ("Paused · VLC"). If you don't want that, turn off **Pause for other sound** in Settings → Music.
+- **YouTube Music in Brave:** the live bars listen to all of Brave's sound (macOS can't tell its tabs apart), and while it plays, a video in another Brave tab doesn't pause it. If YouTube changes its page, skipping and pausing from the island could stop working until the extension is updated; the song, artwork and progress come from the standard information YouTube also gives Control Center, which rarely changes.
 - **The live bars need "System Audio Recording Only" permission.** While they listen, macOS shows its purple recording dot. Nothing is recorded or saved. Turn **Live music bars** off in Settings → Music to avoid it; the bars then loop an idle animation.
 
 **Things macOS keeps to Apple's own apps**
@@ -226,7 +243,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 
 ## Notes
 
-- Music: Spotify and Apple Music only (recent macOS blocks reading browser/YouTube playback). Updates come from the players' own announcements, not constant polling.
+- Music: Spotify, Apple Music, and YouTube Music in Brave through the extension (recent macOS blocks reading other browser/YouTube playback). Updates come from the players' own announcements (the extension reports once a second and at every play, pause and seek), not constant polling.
 - CPU (measured 2026-11-30): ~0.3% idle, ~0.4% with the island open, ~2.4% with music and Live Music Bars on, ~2.8% with the player open while music plays, ~1% during a download. ~30–40 MB memory. The elapsed time ticks in its own Core Animation text layer and the player is polled every 4 s while open, so SwiftUI doesn't re-lay out the island every second. Everything that moves (bars, progress bar sweep and playhead, download rings, spinners) is Core Animation, so the GPU animates it without redrawing the island.
 - **AirPods automatic switching works:** Island's listener keeps time from the built-in speakers (nothing is played there), so it doesn't hold the AirPods, and they move to the iPhone by themselves while Mac music plays with the live bars on (seen 2026-12-06 on macOS 27.2). On 2026-11-28 they didn't, and an earlier version of this note said so.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).

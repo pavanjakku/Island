@@ -37,7 +37,7 @@ let islandWhite = Color(white: islandWhiteLevel)
 // MARK: - Model
 
 struct NowPlaying: Equatable {
-    var app: String            // "Spotify" or "Music"
+    var app: String            // "Spotify", "Music", "Tunes" or "YouTube Music" (see MusicPlayers)
     var title: String
     var artist: String
     var isPlaying: Bool
@@ -2918,7 +2918,17 @@ final class AudioLevelTap {
             var name: Unmanaged<CFString>?
             var sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
             guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &name) == noErr, let n = name else { return false }
-            return (n.takeRetainedValue() as String).hasPrefix(bundlePrefix)
+            let bundle = n.takeRetainedValue() as String
+            if bundle.hasPrefix(bundlePrefix) { return true }
+            // A web player (Tunes) plays through a WebKit helper: take the one working for it.
+            guard bundle.hasPrefix("com.apple.WebKit") else { return false }
+            var pid: pid_t = 0
+            var psz = UInt32(MemoryLayout<pid_t>.size)
+            var pa = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyPID,
+                                                mScope: kAudioObjectPropertyScopeGlobal,
+                                                mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectGetPropertyData(id, &pa, 0, nil, &psz, &pid) == noErr else { return false }
+            return ResponsibleApp.bundle(of: pid) == bundlePrefix
         }
     }
 
@@ -3051,9 +3061,131 @@ final class AppIcons: NSObject {
     }
 }
 
+/// The music players Island shows. Spotify, Apple Music and Tunes (the web music app in
+/// ~/Claude Projects/Tunes: YouTube Music, Spotify web, SoundCloud…) are asked with AppleScript;
+/// YouTube Music playing in Brave is reported by the "Island for YouTube Music" extension (BraveLink).
+enum MusicPlayers {
+    static let scripted: [(app: String, bundle: String)] = [("Spotify", "com.spotify.client"),
+                                                              ("Music", "com.apple.Music"),
+                                                              ("Tunes", "local.tunes")]
+    static let youTubeMusic = "YouTube Music"
+    static let brave = "com.brave.Browser"
+    static let bundles = scripted.map(\.bundle)
+    static func bundle(_ app: String) -> String {
+        app == youTubeMusic ? brave : scripted.first { $0.app == app }?.bundle ?? "com.apple.Music"
+    }
+}
+
+/// The app (bundle ID) responsible for a process: for a WebKit helper, the app whose web page it
+/// plays (Safari, Tunes…). macOS's own answer (libsystem), looked up at run time.
+enum ResponsibleApp {
+    private typealias F = @convention(c) (pid_t) -> pid_t
+    private static let fn: F? = dlsym(dlopen(nil, RTLD_NOW), "responsibility_get_pid_responsible_for_pid")
+        .map { unsafeBitCast($0, to: F.self) }
+    static func bundle(of pid: pid_t) -> String? {
+        guard pid > 0, let fn else { return nil }
+        let owner = fn(pid)
+        return owner > 0 ? NSRunningApplication(processIdentifier: owner)?.bundleIdentifier : nil
+    }
+}
+
+/// YouTube Music playing in Brave, as the "Island for YouTube Music" extension (brave-extension/)
+/// reports it through island-brave-host (brave-host.swift), which Brave starts for that extension
+/// only. Island's buttons go back the same way and press YouTube Music's own buttons. Only the song
+/// shown on the island passes; nothing is kept or sent anywhere else.
+final class BraveLink {
+    static let shared = BraveLink()
+    private struct State {
+        var playing: Bool
+        var title, artist, artwork: String
+        var position, duration: Double
+        var at: Date
+        func positionNow(_ now: Date) -> Double { position + (playing ? now.timeIntervalSince(at) : 0) }
+    }
+    private let lock = NSLock()
+    private var current: State?
+    /// Called on the main queue when the song or play/pause changes, or the position jumps (a seek).
+    var onChange: (() -> Void)?
+
+    private var goneClear: DispatchWorkItem?
+
+    private init() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("local.island.ytmusic.state"), object: nil, queue: .main) { [weak self] n in
+            guard let json = n.userInfo?["json"] as? String,
+                  let d = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return }
+            self?.update(d)
+        }
+        // Brave quitting ends it at once.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            if (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == MusicPlayers.brave {
+                self?.update(["state": "stopped"])
+            }
+        }
+    }
+
+    private func update(_ d: [String: Any]) {
+        goneClear?.cancel(); goneClear = nil
+        // The link closed: Brave puts the extension to sleep while a paused tab sits in the background,
+        // and wakes it with the tab's next report (at least once a minute). Keep the song meanwhile;
+        // only if nothing comes for 90 s is it gone. A closed tab or Brave quitting clears it at once.
+        if d["type"] as? String == "gone" {
+            let work = DispatchWorkItem { [weak self] in self?.update(["state": "stopped"]) }
+            goneClear = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: work)
+            return
+        }
+        let state = d["state"] as? String ?? "stopped"
+        let title = d["title"] as? String ?? ""
+        let now = Date()
+        let new: State? = state == "stopped" || title.isEmpty ? nil :
+            State(playing: state == "playing", title: title, artist: d["artist"] as? String ?? "",
+                  artwork: d["artwork"] as? String ?? "",
+                  position: (d["position"] as? NSNumber)?.doubleValue ?? 0,
+                  duration: (d["duration"] as? NSNumber)?.doubleValue ?? 0, at: now)
+        lock.lock(); let old = current; current = new; lock.unlock()
+        var changed = (old == nil) != (new == nil)
+        if let o = old, let n = new {
+            changed = o.playing != n.playing || o.title != n.title || o.artist != n.artist || o.artwork != n.artwork
+                || abs(n.position - o.positionNow(now)) > 2
+        }
+        if changed { onChange?() }
+    }
+
+    /// YouTube Music is playing in Brave (its sound is then the music, not "other sound").
+    var isPlaying: Bool { lock.lock(); defer { lock.unlock() }; return current?.playing == true }
+
+    func nowPlaying() -> NowPlaying? {
+        lock.lock(); defer { lock.unlock() }
+        guard let s = current else { return nil }
+        return NowPlaying(app: MusicPlayers.youTubeMusic, title: s.title, artist: s.artist, isPlaying: s.playing,
+                          position: s.position, duration: s.duration, fetchedAt: s.at, artworkURL: s.artwork,
+                          shuffle: false)
+    }
+
+    /// Island's AppleScript-style verbs, turned into the extension's commands.
+    func send(_ verb: String) {
+        var info: [String: Any]
+        switch verb {
+        case "playpause", "play", "pause": info = ["cmd": verb]
+        case "next track": info = ["cmd": "next"]
+        case "previous track": info = ["cmd": "previous"]
+        case "focus": info = ["cmd": "focus"]
+        case _ where verb.hasPrefix("set player position to "):
+            guard let v = Double(verb.dropFirst("set player position to ".count)) else { return }
+            info = ["cmd": "seek", "value": v]
+        case _ where verb.hasPrefix("set shuffling"): info = ["cmd": "shuffle"]
+        default: return
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("local.island.ytmusic.command"), object: nil, userInfo: info, deliverImmediately: true)
+    }
+}
+
 /// The music app's icon for the player row.
 func playerIcon(_ app: String) -> NSImage {
-    AppIcons.shared.icon(bundleID: app == "Spotify" ? "com.spotify.client" : "com.apple.Music")
+    AppIcons.shared.icon(bundleID: MusicPlayers.bundle(app))
         ?? NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)!
 }
 
@@ -3567,6 +3699,13 @@ final class MediaWatcher {
     /// Downloads Spotify artwork without keeping anything on disk (no cache, no cookies): the
     /// picture showing is held in memory only, so nothing records what you've played.
     private static let artSession = URLSession(configuration: .ephemeral)
+    /// The player last seen playing, and every player playing at the last look (used on `queue` only).
+    /// Remembered across restarts (an update or rebuild), so a paused YouTube Music or Tunes stays the
+    /// player shown instead of a paused Spotify that happens to be open.
+    private var lastActive: String? = UserDefaults.standard.string(forKey: "lastPlayer") {
+        didSet { if lastActive != oldValue { UserDefaults.standard.set(lastActive, forKey: "lastPlayer") } }
+    }
+    private var wasPlaying: Set<String> = []
     private let queue = DispatchQueue(label: "island.media")
     private var scripts: [String: NSAppleScript] = [:]
     private var lastArtKey = ""
@@ -3592,10 +3731,10 @@ final class MediaWatcher {
             if s is "stopped" then return "stopped"
             set t to current track
             set art to ""
-            \(app == "Spotify" ? "set art to artwork url of t" : "")
+            \(app != "Music" ? "set art to artwork url of t" : "")
             set d to duration of t
             \(app == "Spotify" ? "set d to d / 1000" : "")
-            set sh to \(app == "Spotify" ? "shuffling" : "shuffle enabled")
+            set sh to \(app != "Music" ? "shuffling" : "shuffle enabled")
             return s & "\\n" & (name of t) & "\\n" & (artist of t) & "\\n" & (player position as string) & "\\n" & (d as string) & "\\n" & art & "\\n" & (sh as string)
         end tell
         """
@@ -3612,20 +3751,31 @@ final class MediaWatcher {
     func poll(_ done: @escaping (NowPlaying?, NSImage??) -> Void) {
         queue.async {
             var found: [NowPlaying] = []
-            if self.isRunning("com.spotify.client"), let p = self.query(app: "Spotify") { found.append(p) }
-            if self.isRunning("com.apple.Music"), let p = self.query(app: "Music") { found.append(p) }
-            let current = found.first(where: { $0.isPlaying }) ?? found.first
+            for (app, bundle) in MusicPlayers.scripted where self.isRunning(bundle) {
+                if let p = self.query(app: app) { found.append(p) }
+            }
+            if let p = BraveLink.shared.nowPlaying() { found.append(p) }
+            // Which player the island follows: one you just started (pressed play) first, then the one
+            // already followed while it plays, then any playing one; with nothing playing, the one you
+            // used last stays (a paused Tunes doesn't fall back to Spotify just because Spotify is open).
+            let playing = found.filter(\.isPlaying)
+            let current = playing.first(where: { !self.wasPlaying.contains($0.app) })
+                ?? playing.first(where: { $0.app == self.lastActive }) ?? playing.first
+                ?? found.first(where: { $0.app == self.lastActive }) ?? found.first
+            if let c = current, c.isPlaying { self.lastActive = c.app }
+            self.wasPlaying = Set(playing.map(\.app))
 
             // Artwork only when the track changes. nil = unchanged, .some(nil) = clear.
             var art: NSImage?? = nil
-            let key = current.map { "\($0.app)|\($0.title)|\($0.artist)" } ?? ""
+            // The picture's address counts too: a web player can name the song a moment before its picture.
+            let key = current.map { "\($0.app)|\($0.title)|\($0.artist)|\($0.app == "Music" ? "" : $0.artworkURL)" } ?? ""
             if key != self.lastArtKey {
                 self.lastArtKey = key
                 if let c = current {
                     if c.app == "Music",
                        let data = self.run("tell application \"Music\" to get raw data of artwork 1 of current track")?.data {
                         art = .some(NSImage(data: data))
-                    } else if c.app == "Spotify", let url = URL(string: c.artworkURL) {
+                    } else if c.app != "Music", let url = URL(string: c.artworkURL), ["https", "http"].contains(url.scheme?.lowercased() ?? "") {
                         // Download in the background so play/pause commands never wait on the network.
                         var req = URLRequest(url: url)
                         req.timeoutInterval = 10
@@ -3648,6 +3798,7 @@ final class MediaWatcher {
 
     /// The player's own volume (0–100), or nil if it can't be read. Runs on the player queue.
     func playerVolume(app: String, _ done: @escaping (Int?) -> Void) {
+        if app == MusicPlayers.youTubeMusic { DispatchQueue.main.async { done(nil) }; return }
         queue.async {
             let v = self.run("tell application \"\(app)\" to sound volume")?.int32Value
             DispatchQueue.main.async { done(v.map(Int.init)) }
@@ -3655,6 +3806,7 @@ final class MediaWatcher {
     }
 
     func command(_ verb: String, app: String) {
+        if app == MusicPlayers.youTubeMusic { BraveLink.shared.send(verb); return }
         queue.async { _ = self.run("tell application \"\(app)\" to \(verb)") }
     }
 }
@@ -4878,7 +5030,7 @@ enum OtherAudio {
                                     "com.apple.Photos", "com.apple.iBooksX", "com.apple.mobilephone",
                                     "com.apple.avconferenced"]
     /// The music players themselves, and Island.
-    private static let ownMusic = ["com.spotify.client", "com.apple.Music", "local.island"]
+    private static let ownMusic = MusicPlayers.bundles + ["local.island"]
 
     // Who each audio process is never changes, so it's looked up once and remembered; and only
     // processes that could count (videos, browsers, calls — not the ~50 macOS services) are asked
@@ -4922,7 +5074,11 @@ enum OtherAudio {
         sz = UInt32(MemoryLayout<pid_t>.size)
         a = prop(kAudioProcessPropertyPID)
         AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &pid)
-        let i = (n.takeRetainedValue() as String, pid)
+        var bundle = n.takeRetainedValue() as String
+        // A WebKit helper playing for a music player (Tunes) is that player's own music, not "other sound".
+        if bundle.hasPrefix("com.apple.WebKit"), let owner = ResponsibleApp.bundle(of: pid),
+           MusicPlayers.bundles.contains(owner) { bundle = owner }
+        let i = (bundle, pid)
         identity[id] = i
         return i
     }
@@ -6445,7 +6601,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Spotify and Apple Music announce play/pause/track changes; refresh only then.
     private func startMusicWatch() {
         let dnc = DistributedNotificationCenter.default()
-        for name in ["com.spotify.client.PlaybackStateChanged", "com.apple.Music.playerInfo"] {
+        BraveLink.shared.onChange = { [weak self] in self?.refreshMusic() }
+        for name in ["com.spotify.client.PlaybackStateChanged", "com.apple.Music.playerInfo",
+                     "local.tunes.PlaybackStateChanged"] {
             dnc.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
                 self?.refreshMusic()
             }
@@ -6453,7 +6611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             let id = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-            if id == "com.spotify.client" || id == "com.apple.Music" { self?.refreshMusic() }
+            if let id, MusicPlayers.bundles.contains(id) { self?.refreshMusic() }
         }
         refreshMusic()
     }
@@ -6495,7 +6653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             WaveformDriver.shared.setLive(false)
             return
         }
-        let bundle = np.app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
+        let bundle = MusicPlayers.bundle(np.app)
         if !audioTap.isRunning {                     // fresh start: give it time
             lastLevelsAt = Date(); silentSince = nil; heardMusic = false
             levelCount = 0; macSilent = OutputSilence.shared.isSilent   // first readings already know the Mac is at 0
@@ -6557,13 +6715,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let np = model.nowPlaying, np.isPlaying, model.showMusic else { return }
         lastTapRestart = Date()
         audioTap.stop()
-        audioTap.start(bundleID: np.app == "Spotify" ? "com.spotify.client" : "com.apple.Music")
+        audioTap.start(bundleID: MusicPlayers.bundle(np.app))
     }
 
     private func toggleShuffle() {
         guard let app = model.nowPlaying?.app else { return }
+        if app == "Tunes" { return }          // web services keep their own shuffle; Tunes has no switch for it
         mediaCommand(app == "Spotify" ? "set shuffling to not shuffling"
-                                      : "set shuffle enabled to not shuffle enabled")
+                     : app == MusicPlayers.youTubeMusic ? "set shuffling to true"   // presses YouTube Music's Shuffle
+                     : "set shuffle enabled to not shuffle enabled")
     }
 
     private var outputMenuOpen = false
@@ -7466,7 +7626,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ask once a second (every other tick); loudness checks still run twice a second.
         otherAudioTick += 1
         if otherAudioTick % 2 == 1 || lastSources == nil { lastSources = OtherAudio.playing() }
-        let sources = lastSources ?? []
+        // YouTube Music playing in Brave: Brave's sound is that music, not something to pause it for.
+        let sources = (lastSources ?? []).filter { !(BraveLink.shared.isPlaying && $0.bundle.hasPrefix(MusicPlayers.brave)) }
         let ids = Set(sources.map(\.id))
         if Int(now.timeIntervalSince1970 * 2) % 2 == 0 { updateFullScreenVideo(sources) }   // once a second
         if !otherAudioPrimed {
@@ -7697,10 +7858,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.refreshMusic() }
     }
 
-    /// Brings the music app that's playing (Spotify or Apple Music) to the front.
+    /// Brings the music app that's playing (Spotify, Apple Music, Tunes, or Brave on the YouTube Music tab) to the front.
     private func openPlayer() {
         guard let app = model.nowPlaying?.app else { return }
-        let id = app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
+        if app == MusicPlayers.youTubeMusic { BraveLink.shared.send("focus") }
+        let id = MusicPlayers.bundle(app)
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
         closeAfterClick()
         NSWorkspace.shared.openApplication(at: url, configuration: .init())

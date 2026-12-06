@@ -21,10 +21,16 @@ swiftc -O -swift-version 5 -target arm64-apple-macos$MIN main.swift -o build/Isl
 swiftc -O -swift-version 5 -target x86_64-apple-macos$MIN main.swift -o build/Island-x86_64
 lipo -create build/Island-arm64 build/Island-x86_64 -output build/Island.app/Contents/MacOS/Island
 rm -f build/Island-arm64 build/Island-x86_64
+# The link Brave starts for the "Island for YouTube Music" extension (see brave-extension/).
+swiftc -O -swift-version 5 -target arm64-apple-macos$MIN brave-host.swift -o build/host-arm64
+swiftc -O -swift-version 5 -target x86_64-apple-macos$MIN brave-host.swift -o build/host-x86_64
+lipo -create build/host-arm64 build/host-x86_64 -output build/island-brave-host
+rm -f build/host-arm64 build/host-x86_64
 # Sign with the "Claude Projects Code Signing" certificate, made on the first build if this Mac
 # doesn't have it yet (macOS asks once for your login password); see signing.sh.
 source ./signing.sh
 sign_app build/Island.app
+sign_app build/island-brave-host
 
 # The old System Settings page (replaced by Island's own settings window): remove it if installed.
 rm -rf "$HOME/Library/PreferencePanes/Island.prefPane"
@@ -36,6 +42,25 @@ rm -rf "$APP"
 cp -R build/Island.app "$APP"
 cp island "$DEST/island"   # the island command for Shortcuts/Terminal
 cp claude-hook "$DEST/claude-hook"   # Claude Code hooks call this (see README)
+cp build/island-brave-host "$DEST/island-brave-host"
+# Tell Brave where that link is, and that only the Island for YouTube Music extension may start it
+# (only if Brave has been used on this Mac). Brave 1.85 on macOS looks in Google Chrome's folder for
+# these files, older Brave versions in its own folder, so the file goes in both.
+if [[ -d "$HOME/Library/Application Support/BraveSoftware/Brave-Browser" ]]; then
+for hosts in "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts" \
+             "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"; do
+mkdir -p "$hosts"
+cat > "$hosts/local.island.ytmusic.json" <<HOST
+{
+  "name": "local.island.ytmusic",
+  "description": "Island for YouTube Music",
+  "path": "$DEST/island-brave-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://pkanaccebgnbikelfonphfdbabmnkfci/"]
+}
+HOST
+done
+fi
 rm -rf build
 
 cat > "$PLIST" <<EOF
