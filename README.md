@@ -2,6 +2,23 @@
 
 A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Island (MacBook Pro with M5 Pro/Max, October 2026): the home for Siri, music, clipboard history and live activities. Built only with Apple's frameworks (SwiftUI + AppKit + Core Animation). It doesn't repeat what's in the menu bar (NetSpeed, Mac Health).
 
+<p align="center">
+  <img src="docs/closed-music.png" width="312" alt="Closed island in the notch: song artwork with its progress ring and the live music bars"><br>
+  <em>Music in the notch: artwork with the song's progress ring, live bars on the right</em>
+</p>
+<p align="center">
+  <img src="docs/open.png" width="320" alt="Open island: Siri, Settings, AirPods battery, clipboard, and the music player with seek bar and controls"><br>
+  <em>Open: Siri, Settings, device battery, clipboard, and the player</em>
+</p>
+<p align="center">
+  <img src="docs/alert.png" width="412" alt="Alert in the notch: T7 drive plugged in, 412 GB free"><br>
+  <em>An alert: a drive plugged in</em>
+</p>
+<p align="center">
+  <img src="docs/drawn-notch.png" width="520" alt="On a Mac without a notch, Island draws its own black notch in the menu bar"><br>
+  <em>On a Mac without a notch, Island draws its own</em>
+</p>
+
 ## At a glance
 
 - **What it is:** a Dynamic Island for the Mac, like the iPhone's: a black island at the top centre of the screen that shows what's going on and opens into controls.
@@ -98,10 +115,10 @@ Right-click the **clipboard page** of the open island for **Clear History** (gre
 
 ### Turned it off? Turn it back on
 
-**Turn Off…** in the settings window keeps it off, even after restarting the Mac, until you turn it on again in **Terminal**:
+**Turn Off…** in the settings window keeps it off, even after restarting the Mac, until you turn it on again in **Terminal**, from the Island folder you downloaded:
 
 ```bash
-"$HOME/Claude Projects/Island/enable.sh"
+./enable.sh
 ```
 
 It appears straight away and starts at every login again. If the project folder is ever gone, these two commands do the same:
@@ -111,9 +128,8 @@ launchctl enable gui/$(id -u)/local.island.notch
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.island.notch.plist
 ```
 
-To turn it off from Terminal instead: `"$HOME/Claude Projects/Island/disable.sh"` (nothing is deleted).
+To turn it off from Terminal instead: `./disable.sh` in the same folder (nothing is deleted).
 
-Shorter: in any Terminal window, `island on` / `island off` / `island status` (see the Terminal shortcuts in `~/Claude Projects/README.md`).
 
 **Full-screen video:** when the app in front is full screen and playing sound (Stremio, a browser video…), the island keeps to the bare notch — no music or download wings, no hover peek. Alerts still show.
 
@@ -210,7 +226,15 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 Installed copy: `~/Library/Application Support/Island.noindex/Island.app` (`.noindex` keeps it out of Spotlight, like a system component)
 Service: `~/Library/LaunchAgents/local.island.notch.plist`
 
-## Final test (2026-12-03, v3.0 — final)
+## Signing
+
+`build.sh` signs the app with **Claude Projects Code Signing**, a self-signed certificate in the login keychain shared by Island, NetSpeed and MacHealth, so the app's identity stays the same across rebuilds and macOS keeps its permissions. If the Mac doesn't have it yet, `signing.sh` makes it on the first build: a 10-year code-signing certificate created with the Mac's own `openssl`, imported into the login keychain for `codesign` only; the temporary files are deleted at once, so the private key exists only in the keychain and never leaves the Mac. macOS then asks once for the login password to let `codesign` use it. If that's refused or anything fails, `build.sh` falls back to ad-hoc signing. To remove the certificate: Keychain Access → login → My Certificates → Claude Projects Code Signing → Delete.
+
+## Development test log
+
+How each part was checked while it was built, on a 14" MacBook Pro (M4). Not needed to install or use Island.
+
+### Final test (2026-12-03, v3.0)
 
 Rechecked 2026-12-03 on the same Mac: all 22 alert kinds played and checked one by one (Charging, Full In, Battery, low Battery, Charged, Low Power, Claude Done / Waiting, drive Free / Ejected / Not Ejected, Offline, Online, Hotspot, backup ring and Done, download ring, iPad Extended / Mirroring / Disconnected, headphones), the open player and clipboard, long names scrolling and ending on their start (start and end frames pixel-identical), factory vs renamed names, number-only names, warnings not cut short, no text overlap between alerts. ~0.3% CPU idle; 34 MB memory (physical footprint, what Activity Monitor shows; peak 35 MB), unchanged after 18 alerts with scrolling names, the open player and clipboard (`ps` RSS reads ~90 MB because it also counts macOS's shared system libraries). The AirPlay maker lookup listens to the network only while a TV connects (stops 3 s after).
 
@@ -249,7 +273,6 @@ First passed 2026-11-30 on a 14" MacBook Pro (M4), macOS 27.2, with Live Music B
 - **Download that arrives finished (2026-12-04):** the Claude app's browser saves a download somewhere else and moves it into Downloads only when done, so there was no in-progress file and no alert at all. Now a new file in Downloads whose download mark (quarantine) is under 2 minutes old says "Saved · name" (no ring: that browser shows its progress nowhere Island can read). Tested: ChatGPT.dmg (521 MB) from chatgpt.com → "Saved · ChatGPT.dmg"; installing it → "Installed · ChatGPT". A file copied into Downloads keeps its old mark, so it says nothing; a file still downloading under its in-progress name (Safari's .download) is left to the ring's own "Saved", never twice.
 - **New Wi-Fi network (2026-12-04):** "Online · name" when the Mac joins a different Wi-Fi network, nothing for the same one again; checked with `./test.sh joinwifi:<name>` (a real switch wasn't tried, since it drops the connection)
 
-## Signing
+## Licence
 
-`build.sh` signs the app with **Claude Projects Code Signing**, a self-signed certificate in the login keychain shared by Island, NetSpeed and MacHealth, so the app's identity stays the same across rebuilds and macOS keeps its permissions. If the Mac doesn't have it yet, `signing.sh` makes it on the first build: a 10-year code-signing certificate created with the Mac's own `openssl`, imported into the login keychain for `codesign` only; the temporary files are deleted at once, so the private key exists only in the keychain and never leaves the Mac. macOS then asks once for the login password to let `codesign` use it. If that's refused or anything fails, `build.sh` falls back to ad-hoc signing. To remove the certificate: Keychain Access → login → My Certificates → Claude Projects Code Signing → Delete.
-
+MIT: free to use, change and share, keeping the copyright notice. See [LICENSE](LICENSE).
