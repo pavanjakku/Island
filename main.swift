@@ -154,6 +154,9 @@ final class IslandModel: ObservableObject {
     @Published var notchHeight: CGFloat = 32
     /// No notch on this Mac (or the lid is closed): Island draws its own black notch at the top centre.
     @Published var drawnNotch = false
+    /// Closed-island artwork: 20 pt, with 4 pt to spare above and below (a real notch is 28.5 pt or
+    /// taller); only a drawn notch in a 24 pt menu bar gets smaller artwork (16 pt).
+    var compactArt: CGFloat { min(20, max(14, (notchHeight - 8).rounded(.down))) }
     /// The app in front fills the drawn notch's screen (full screen): a drawn notch would cover its
     /// top, so it keeps out of the way until there's news or you open it (⌥V, a click on an alert).
     @Published var frontFullScreen = false
@@ -1061,7 +1064,7 @@ struct IslandView: View {
 
     @ViewBuilder func compactLeft(_ a: Activity?) -> some View {
         switch a {
-        case .music: if let p = m.nowPlaying { compactArtwork(p) } else { artworkView(size: m.notchHeight < 30 ? 16 : 20, corner: 5) }
+        case .music: if let p = m.nowPlaying { compactArtwork(p) } else { artworkView(size: m.compactArt, corner: m.compactArt / 4) }
         case .download:
             ProgressRing(fraction: m.download?.fraction, symbol: "arrow.down", tint: downloadTint,
                          icon: m.download?.appIcon)
@@ -1256,8 +1259,7 @@ struct IslandView: View {
     /// open island's bar (artwork colour into white, glow, the sweep), drawn just outside the artwork
     /// so the artwork itself stays where it was.
     @ViewBuilder func compactArtwork(_ p: NowPlaying) -> some View {
-        // A drawn notch on a Mac without one is only as tall as its menu bar (24 pt): smaller artwork.
-        let art: CGFloat = m.notchHeight < 30 ? 16 : 20
+        let art = m.compactArt
         if !m.songRing { artworkView(size: art, corner: art / 4) } else {
         artworkView(size: art, corner: art / 4)
             .overlay(SongRing(fraction: p.duration > 0 ? p.livePosition(at: Date()) / p.duration : 0,
