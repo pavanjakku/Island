@@ -14,7 +14,13 @@ mkdir -p build/Island.app/Contents/MacOS
 cp Info.plist build/Island.app/Contents/Info.plist
 mkdir -p build/Island.app/Contents/Resources
 cp AppIcon.icns build/Island.app/Contents/Resources/AppIcon.icns
-swiftc -O -swift-version 5 main.swift -o build/Island.app/Contents/MacOS/Island
+# One app for every Mac: built for Apple chips and Intel, joined into a universal binary.
+# MIN must match LSMinimumSystemVersion in Info.plist.
+MIN=26.0
+swiftc -O -swift-version 5 -target arm64-apple-macos$MIN main.swift -o build/Island-arm64
+swiftc -O -swift-version 5 -target x86_64-apple-macos$MIN main.swift -o build/Island-x86_64
+lipo -create build/Island-arm64 build/Island-x86_64 -output build/Island.app/Contents/MacOS/Island
+rm -f build/Island-arm64 build/Island-x86_64
 # Sign with the fixed "Claude Projects Code Signing" certificate (in the login keychain) so the
 # identity stays the same across rebuilds and macOS keeps permissions. Falls back to ad-hoc.
 IDENTITY="Claude Projects Code Signing"

@@ -152,6 +152,13 @@ final class IslandModel: ObservableObject {
     // Notch geometry (points), set from the screen.
     @Published var notchWidth: CGFloat = 185
     @Published var notchHeight: CGFloat = 32
+    /// No notch on this Mac (or the lid is closed): Island draws its own black notch at the top centre.
+    @Published var drawnNotch = false
+    /// The app in front fills the drawn notch's screen (full screen): a drawn notch would cover its
+    /// top, so it keeps out of the way until there's news or you open it (⌥V, a click on an alert).
+    @Published var frontFullScreen = false
+    /// The drawn notch is out of the way: nothing to see, and the pointer passes through to the app.
+    var drawnHidden: Bool { drawnNotch && (frontFullScreen || videoFullScreen) && (state == .idle || state == .compact) }
 
     @Published var nowPlaying: NowPlaying?
     /// While the progress bar is dragged: the second under the pointer (the elapsed time shows it).
@@ -975,6 +982,8 @@ struct IslandView: View {
             }
 
         }
+        // A drawn notch would cover the top of a full-screen app: nothing shows until there's news.
+        .opacity(m.drawnHidden ? 0 : 1)
         .animation(springy, value: state)
         .animation(springy, value: m.notice)
         .animation(springy, value: m.noticeClosing)
@@ -1052,7 +1061,7 @@ struct IslandView: View {
 
     @ViewBuilder func compactLeft(_ a: Activity?) -> some View {
         switch a {
-        case .music: if let p = m.nowPlaying { compactArtwork(p) } else { artworkView(size: 20, corner: 5) }
+        case .music: if let p = m.nowPlaying { compactArtwork(p) } else { artworkView(size: m.notchHeight < 30 ? 16 : 20, corner: 5) }
         case .download:
             ProgressRing(fraction: m.download?.fraction, symbol: "arrow.down", tint: downloadTint,
                          icon: m.download?.appIcon)
@@ -1247,11 +1256,13 @@ struct IslandView: View {
     /// open island's bar (artwork colour into white, glow, the sweep), drawn just outside the artwork
     /// so the artwork itself stays where it was.
     @ViewBuilder func compactArtwork(_ p: NowPlaying) -> some View {
-        if !m.songRing { artworkView(size: 20, corner: 5) } else {
-        artworkView(size: 20, corner: 5)
+        // A drawn notch on a Mac without one is only as tall as its menu bar (24 pt): smaller artwork.
+        let art: CGFloat = m.notchHeight < 30 ? 16 : 20
+        if !m.songRing { artworkView(size: art, corner: art / 4) } else {
+        artworkView(size: art, corner: art / 4)
             .overlay(SongRing(fraction: p.duration > 0 ? p.livePosition(at: Date()) / p.duration : 0,
                               tint: m.artColor, playing: p.isPlaying, duration: p.duration)
-                .frame(width: 26, height: 26).allowsHitTesting(false))
+                .frame(width: art + 6, height: art + 6).allowsHitTesting(false))
         }
     }
 
@@ -2168,7 +2179,7 @@ final class SongRingView: NSView {
     /// A rounded square round the artwork, starting at 6 o'clock and going clockwise (layers count
     /// y upwards, so minY is the bottom).
     private func ringPath() -> CGPath {
-        let r = bounds.insetBy(dx: Self.line / 2, dy: Self.line / 2), c: CGFloat = 7
+        let r = bounds.insetBy(dx: Self.line / 2, dy: Self.line / 2), c = bounds.width * 7 / 26   // 7 pt at 26 pt
         let p = CGMutablePath()
         p.move(to: CGPoint(x: r.midX, y: r.minY))
         p.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY), tangent2End: CGPoint(x: r.minX, y: r.maxY), radius: c)
@@ -5343,18 +5354,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Placement
 
+    /// Test hook "drawnnotch:on": act as a Mac without a notch, drawn 300 pt left of the real one so
+    /// it can be seen. Off = follow the Mac.
+    private var testDrawnNotch = false
+
     @objc private func placeOnNotchScreen() {
-        guard let s = NSScreen.screens.first(where: { $0.auxiliaryTopLeftArea != nil }),
-              let left = s.auxiliaryTopLeftArea, let right = s.auxiliaryTopRightArea else {
+        if !testDrawnNotch, let s = NSScreen.screens.first(where: { $0.auxiliaryTopLeftArea != nil }),
+           let left = s.auxiliaryTopLeftArea, let right = s.auxiliaryTopRightArea {
+            screen = s
+            model.drawnNotch = false
+            model.notchWidth = right.minX - left.maxX
+            model.notchHeight = s.safeAreaInsets.top
+            notchCenterX = s.frame.minX + (left.maxX + right.minX) / 2
+        } else if let s = NSScreen.screens.first {
+            // No notch (an older MacBook, an iMac, a Mac mini or a MacBook with its lid closed): draw one
+            // on the screen with the menu bar, as tall as the menu bar and as wide as a MacBook's notch.
+            screen = s
+            model.drawnNotch = true
+            model.notchWidth = 185
+            model.notchHeight = testDrawnNotch ? 24      // a no-notch Mac's menu bar
+                : max(NSStatusBar.system.thickness, min(s.frame.maxY - s.visibleFrame.maxY, 40))
+            notchCenterX = s.frame.midX - (testDrawnNotch ? 300 : 0)
+        } else {
             screen = nil
-            panel.orderOut(nil)          // no notch on any connected screen
+            panel.orderOut(nil)          // no screen at all
             return
         }
-        screen = s
-        model.notchWidth = right.minX - left.maxX
-        model.notchHeight = s.safeAreaInsets.top
-        notchCenterX = s.frame.minX + (left.maxX + right.minX) / 2
-        panel.setFrame(NSRect(x: notchCenterX - canvas.width / 2, y: s.frame.maxY - canvas.height,
+        panel.setFrame(NSRect(x: notchCenterX - canvas.width / 2, y: (screen?.frame.maxY ?? 0) - canvas.height,
                               width: canvas.width, height: canvas.height), display: true)
         panel.orderFrontRegardless()
     }
@@ -5615,7 +5641,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let state = model.state
 
-        let inside = islandRect(state).insetBy(dx: -6, dy: -6).contains(p)
+        let inside = !model.drawnHidden && islandRect(state).insetBy(dx: -6, dy: -6).contains(p)
         if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
         followClipPointer(p, inside: inside && state == .clipboard)
         // While open, a click anywhere else closes it at once (only watched while it's open;
@@ -6375,6 +6401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func everySecond() {
         ticks += 1
         recheckAway()
+        updateFrontFullScreen()
         if ticks % 10 == 0 { forgetOldClips(); shotWatcher.refresh() }   // follows a changed screenshot folder
 
         let now = Date()
@@ -7426,7 +7453,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// resumes the music by itself; a video that keeps playing while you press play is left alone
     /// until it goes silent.
     private func checkOtherAudio(now: Date) {
-        guard pauseForOtherAudio, !screenAway else { stopLoudnessProbes(); return }
+        guard pauseForOtherAudio, !screenAway else {
+            stopLoudnessProbes()
+            // The bare notch over a full-screen video doesn't depend on pausing music for it.
+            if screenAway { updateFullScreenVideo([]) }
+            else if Int(now.timeIntervalSince1970 * 2) % 2 == 0 { updateFullScreenVideo(OtherAudio.playing()) }
+            return
+        }
         // Asking macOS which apps are making sound costs its sound service a little each time:
         // ask once a second (every other tick); loudness checks still run twice a second.
         otherAudioTick += 1
@@ -7573,6 +7606,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
     }
 
+    /// Does the app in front have a window filling this screen (full screen)? On a notch screen the
+    /// strip beside the notch doesn't count. Window sizes and owners need no permission.
+    private func fillsScreen(_ front: NSRunningApplication, _ scr: NSScreen) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                    kCGNullWindowID) as? [[String: Any]] else { return false }
+        let full = scr.frame.size
+        // The screen in window-list coordinates, so a full-screen app on another display doesn't count.
+        let displayID = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        let bounds = displayID.map { CGDisplayBounds($0) }
+        let below = model.drawnNotch ? 0 : model.notchHeight   // a drawn notch has no strip above
+        return list.contains { w in
+            guard (w[kCGWindowOwnerPID as String] as? Int32) == front.processIdentifier,
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+            if let nb = bounds,
+               !nb.contains(CGPoint(x: (b["X"] ?? 0) + (b["Width"] ?? 0) / 2, y: (b["Y"] ?? 0) + (b["Height"] ?? 0) / 2)) {
+                return false
+            }
+            return (b["Width"] ?? 0) >= full.width - 1 && (b["Height"] ?? 0) >= full.height - below - 1
+        }
+    }
+
+    /// Drawn notch only: is the app in front full screen? Checked once a second (a real notch hides
+    /// in the strip a full-screen app leaves, so it never needs this).
+    private func updateFrontFullScreen() {
+        var on = false
+        if model.drawnNotch, !screenAway, let scr = screen, let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            on = fillsScreen(front, scr)
+        }
+        if on != model.frontFullScreen {
+            model.frontFullScreen = on
+            if on { model.lifted = false; hoverSince = nil }
+        }
+    }
+
     /// Is the app in front full screen on the notch screen *and* playing sound (a video)? Window
     /// sizes and owners are readable without any permission. Only checked while another app plays.
     private func updateFullScreenVideo(_ sources: [OtherAudio.Source]) {
@@ -7584,25 +7653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let outer = p.range(of: ".app/").map { String(p[..<$0.lowerBound]) + ".app" } ?? p
                 return outer == frontPath || (src.bundle.hasPrefix("com.apple.WebKit") && front.bundleIdentifier == "com.apple.Safari")
             }
-            if playing, let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                               kCGNullWindowID) as? [[String: Any]] {
-                let full = scr.frame.size
-                // The notch screen in window-list coordinates, so a full-screen video on another
-                // display doesn't count.
-                let displayID = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-                let notchBounds = displayID.map { CGDisplayBounds($0) }
-                on = list.contains { w in
-                    guard (w[kCGWindowOwnerPID as String] as? Int32) == front.processIdentifier,
-                          (w[kCGWindowLayer as String] as? Int) == 0,
-                          let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
-                    if let nb = notchBounds,
-                       !nb.contains(CGPoint(x: (b["X"] ?? 0) + (b["Width"] ?? 0) / 2, y: (b["Y"] ?? 0) + (b["Height"] ?? 0) / 2)) {
-                        return false
-                    }
-                    // Full screen: as wide as the screen and as tall as it below the notch (or taller).
-                    return (b["Width"] ?? 0) >= full.width - 1 && (b["Height"] ?? 0) >= full.height - model.notchHeight - 1
-                }
-            }
+            if playing { on = fillsScreen(front, scr) }
         }
         if on != model.videoFullScreen {
             model.videoFullScreen = on
@@ -7740,6 +7791,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch what {
         case "expand": expand()
         case "settings": settingsWindow.show()
+        case "drawnnotch:on": testDrawnNotch = true; placeOnNotchScreen()
+        case "drawnnotch:off": testDrawnNotch = false; placeOnNotchScreen()
         case "reducemotion:on": Motion.override = true
         case "reducemotion:off": Motion.override = false
         case "reducemotion:real": Motion.override = nil

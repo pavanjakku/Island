@@ -2,6 +2,80 @@
 
 A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Island (MacBook Pro with M5 Pro/Max, October 2026): the home for Siri, music, clipboard history and live activities. Built only with Apple's frameworks (SwiftUI + AppKit + Core Animation). It doesn't repeat what's in the menu bar (NetSpeed, Mac Health).
 
+## At a glance
+
+- **What it is:** a Dynamic Island for the Mac, like the iPhone's: a black island at the top centre of the screen that shows what's going on and opens into controls.
+- **Works on every Mac:** sits in the notch on MacBooks that have one (sized to that model's notch); on Macs without one it draws its own notch at the top centre of the screen with the menu bar, steps aside over full-screen apps, and still shows alerts.
+- **Music:** Spotify / Apple Music artwork with the song's progress ring and live music bars beside the notch; open it for play/pause, skip, a seek bar and the output device.
+- **Clipboard history:** ⌥V anywhere (or 📋 in the open island): your last copies, click to paste again, drag out, pin; passwords from password managers are skipped; kept in memory only.
+- **Live activities:** downloads, file copies and backups, device batteries (AirPods and case, keyboards, controllers), your own activities from the `island` command, and Claude Code's "Done / Needs You".
+- **Alerts:** charging, low battery, headphones, screens and iPads, drives and SD cards (and "Not Ejected"), low storage, Wi-Fi/offline, the Mac running hot, new apps installed.
+- **Settings window:** five pages (Music, Activities, Alerts, Clipboard, General), every alert switchable with a preview button.
+- **Private by design:** hidden from screen sharing and screenshots, stores nothing on disk except your settings, follows Reduce Motion, light/dark and icon style.
+- **Light:** about 0.4% CPU idle and ~2.5% while music plays, ~30 MB of memory. Built only with Apple's frameworks (SwiftUI, AppKit, Core Animation, Core Audio), one source file.
+
+## Requirements
+
+- A Mac with **macOS 26 Tahoe or later**: Apple chip (M1 and newer) or Intel. One universal app runs on both.
+- Apple's free **Command Line Tools**, to build it (no full Xcode needed). Check with `xcode-select -p`; if that prints an error, install them with `xcode-select --install` and click Install.
+- Nothing else: no Homebrew, no third-party code. Everything is built from the source in this repository on your own Mac.
+
+## Install, step by step
+
+1. Open **Terminal** (Applications → Utilities → Terminal).
+2. Make sure the Command Line Tools are there (see Requirements):
+   ```bash
+   xcode-select -p || xcode-select --install
+   ```
+3. Download this project:
+   ```bash
+   git clone https://github.com/pavanjakku/Island.git
+   cd Island
+   ```
+   (No git? On this repository's GitHub page click **Code → Download ZIP**, double-click the zip, then `cd` into the unzipped folder.)
+4. Build and install it:
+   ```bash
+   ./build.sh
+   ```
+   This compiles `main.swift` for Apple chips and Intel, copies the app to `~/Library/Application Support/Island.noindex/`, and installs a background service (`~/Library/LaunchAgents/local.island.notch.plist`) that starts it now and at every login, and restarts it if it ever quits. It ends with `Installed and started local.island.notch`.
+5. Look at the top centre of your screen. On a MacBook with a notch, the island lives in the notch; on any other Mac (or a MacBook with its lid closed) it draws its own black notch there.
+6. Play a song in **Spotify** or **Music**. macOS asks, once each:
+   - **Automation** (to read the song and use the buttons) → **Allow**
+   - **System Audio Recording Only** (so the bars move with the music; nothing is recorded or saved) → **Allow**
+   - Later, when relevant: **Downloads folder** (download progress) and **Location** (only so macOS shows your Wi-Fi network's name).
+   Saying no is fine: those parts simply do less (for example, the bars loop an idle animation).
+7. Optional: the `island` command. Add it to your shell so `island show "Title" 45`, `island settings` and friends work in any Terminal window:
+   ```bash
+   echo 'alias island="$HOME/Library/Application Support/Island.noindex/island"' >> ~/.zshrc && source ~/.zshrc
+   ```
+
+That's it. There is no Dock icon and nothing in Applications or Launchpad: it runs like a built-in part of macOS.
+
+### Turn it off or on (nothing deleted)
+
+```bash
+./disable.sh   # off now and at login (or: Settings → General → Turn Off…)
+./enable.sh    # back on
+```
+
+### Update to a newer version
+
+```bash
+cd Island
+git pull
+./build.sh
+```
+
+### Remove it
+
+```bash
+./uninstall.sh
+```
+
+---
+
+**Everything below is the full detail: how each part behaves, why, and how it was tested.**
+
 ## How it behaves
 
 | State | When | What you see |
@@ -110,7 +184,8 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 - **AirPods automatic switching:** while the live bars listen, macOS treats the AirPods as busy, so they won't switch to the iPhone automatically during Mac music — tap **Move to iPhone** on the iPhone (or turn **Live music bars** off in the settings window). ScreenCaptureKit avoided this but was removed because it keeps a screen capture running.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
 - Downloads idle for 30 s (paused Safari downloads, a crashed browser's leftovers) are hidden.
-- Only on a screen with a notch; hides on displays without one, while the screen saver runs, when the Mac is locked or the display sleeps — and then stops all listening too, so the recording dot goes off (it checks every second that you're still away, in case macOS misses telling it).
+- **Works on every Mac** (Apple chip or Intel, macOS 26 Tahoe or later; one universal app). On a MacBook with a notch it sits in the notch, sized to that model's notch. On a Mac without one (an older MacBook, an iMac, a Mac mini, or a MacBook with its lid closed on an external display) it draws its own black notch at the top centre of the screen with the menu bar: as wide as a MacBook notch (185 pt) and as tall as that menu bar, with the song artwork a little smaller to fit a 24 pt menu bar. Over a full-screen app (a video, a game, Safari full screen) the drawn notch and its music wings step aside, and clicks there go to the app, since there's no black strip to hide in; alerts still show, and ⌥V still opens the clipboard. It can cover the middle of the menu bar, like a real notch. Test hook: `./test.sh drawnnotch:on` (drawn 300 pt left of your real notch, 24 pt tall) and `drawnnotch:off`.
+- Hides while the screen saver runs, when the Mac is locked or the display sleeps — and then stops all listening too, so the recording dot goes off (it checks every second that you're still away, in case macOS misses telling it).
 - Drawn at the highest window level because macOS 27 tints anything lower. The window is click-through except where the island is.
 - With a very full menu bar, macOS may place status icons right beside the notch; the compact wings (~54 pt) can cover part of one while an activity shows. macOS doesn't reveal status-icon positions without Accessibility permission.
 - **What Island keeps on disk (checked 2026-12-06):** only your settings (the settings window's choices, and the keyboard light level so it can come back after macOS dims it), your own activity from `island show` for up to 10 minutes, and, while the Mac is on its charger, when you plugged it in and which charging alerts were already shown (so a restart doesn't repeat them; all removed the moment you unplug). Island.noindex holds only the app and its two commands (`island`, `claude-hook`). No logs: the AirPods case log and the watchdog's restart note are written only when testing (`defaults write local.island.notch debugLogs -bool true`), and the test hooks' files (`status.txt`, `glide.txt`, `levels.txt`, `raw.txt`) are removed each time Island starts. The clipboard history lives in memory only and is gone when Island quits (a dragged picture sits in a private temp folder for 2 minutes, and any left over is removed at the next start). Spotify artwork is downloaded without any disk cache or cookies, so nothing records what you've played. Island's launcher writes no output files.
