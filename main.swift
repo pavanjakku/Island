@@ -325,13 +325,16 @@ func storageLimits(_ total: Int64) -> (low: Int64, veryLow: Int64) {
 enum Motion {
     static let changed = Notification.Name("IslandMotionChanged")
     /// Test hook reducemotion:on|off|real — overrides macOS's setting until "real".
-    static var override: Bool? { didSet { NotificationCenter.default.post(name: changed, object: nil) } }
-    static var reduced: Bool { override ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    static var override: Bool? { didSet { update() } }
+    /// Kept, not asked each time: the song ring's bass glow checks it ~30 times a second.
+    private(set) static var reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    private static func update() {
+        reduced = override ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
     static func follow() {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-                                                          object: nil, queue: .main) { _ in
-            NotificationCenter.default.post(name: changed, object: nil)
-        }
+                                                          object: nil, queue: .main) { _ in update() }
     }
 }
 
@@ -1910,6 +1913,8 @@ final class ElapsedLabelView: NSView {
 }
 
 final class SongProgressView: NSView {
+    private var motionWatch: NSObjectProtocol?      // Reduce Motion changes; let go with the view
+    deinit { if let motionWatch { NotificationCenter.default.removeObserver(motionWatch) } }
     private let track = CALayer(), glow = CALayer(), fill = CALayer(), gradient = CAGradientLayer()
     private let sweep = CAGradientLayer(), knob = CALayer()
     private var fraction = 0.0, playing = false, tint = NSColor.white, shown = false
@@ -1965,7 +1970,7 @@ final class SongProgressView: NSView {
         knob.shadowOpacity = 0.9; knob.shadowOffset = .zero
         for l in [fill, glow, gradient] as [CALayer] { l.anchorPoint = CGPoint(x: 0, y: 0.5) }   // grow rightwards
         fill.addSublayer(gradient); fill.addSublayer(sweep)
-        NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in self?.updateMotion() }
+        motionWatch = NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in self?.updateMotion() }
         [track, glow, fill, knob].forEach { layer?.addSublayer($0) }
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -2111,6 +2116,8 @@ struct SongRing: NSViewRepresentable {
 }
 
 final class SongRingView: NSView {
+    private var motionWatch: NSObjectProtocol?      // Reduce Motion changes; let go with the view
+    deinit { if let motionWatch { NotificationCenter.default.removeObserver(motionWatch) } }
     private let track = CAShapeLayer(), glow = CAShapeLayer(), shape = CAShapeLayer()
     private let filled = CALayer(), gradient = CAGradientLayer(), sweep = CAShapeLayer()
     private var fraction = 0.0, playing = false, tint = NSColor.white, shown = false, glowLevel: CGFloat = -1
@@ -2133,7 +2140,7 @@ final class SongRingView: NSView {
         gradient.startPoint = CGPoint(x: 0.5, y: 0.5); gradient.endPoint = CGPoint(x: 0.57, y: 0.005)
         for l in [track, glow, shape, sweep] { l.lineWidth = Self.line; l.lineCap = .round }
         for l in [glow, shape] { l.strokeEnd = 0 }
-        NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in self?.updateMotion() }
+        motionWatch = NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in self?.updateMotion() }
         filled.mask = shape                                    // gradient and sweep show only over the filled part
         filled.addSublayer(gradient); filled.addSublayer(sweep)
         [track, glow, filled].forEach { layer?.addSublayer($0) }
