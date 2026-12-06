@@ -2413,8 +2413,10 @@ final class SongRingView: NSView, CAAnimationDelegate {
         // Each pass brightens as it sets off and dims as it arrives, at one steady speed: a soft start
         // (easing the movement instead made it creep out of 6 o'clock as a dot).
         let glow = CAKeyframeAnimation(keyPath: "strokeColor")
-        let white = { (a: CGFloat) in NSColor(white: 1, alpha: a).cgColor }
-        glow.values = [white(0), white(0.7), white(0.7), white(0)]; glow.keyTimes = [0, 0.3, 0.75, 1]
+        // In the artwork's colour (lifted like the bass glow), not white, and softer (was white at 0.7).
+        let c = Self.glowTint(tint)
+        let shade = { (a: CGFloat) in c.withAlphaComponent(a).cgColor }
+        glow.values = [shade(0), shade(0.5), shade(0.5), shade(0)]; glow.keyTimes = [0, 0.3, 0.75, 1]
         let g = CAAnimationGroup(); g.animations = [tail, head, glow]
         g.duration = 3.0 * (f + len) / (1 + len)               // one speed (a full lap in 3 s): only the distance changes
         g.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 20, preferred: 20)   // slow: 20 fps is smooth
