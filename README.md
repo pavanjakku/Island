@@ -37,6 +37,8 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
    ```bash
    ./build.sh
    ```
+   **The first time** you build any of Island, NetSpeed or MacHealth on a Mac, it makes a signing certificate for your Mac ("Claude Projects Code Signing", in your login keychain; the three share it). macOS then shows a box saying *codesign wants to sign using key "Claude Projects Code Signing"*: **type your Mac's login password and click Always Allow.** You won't be asked again, and with it macOS keeps the permissions you give the app across updates. (Clicking Deny is fine too: the app is then signed without it and works the same, but macOS may ask for its permissions again after each update.)
+
    This compiles `main.swift` for Apple chips and Intel, copies the app to `~/Library/Application Support/Island.noindex/`, and installs a background service (`~/Library/LaunchAgents/local.island.notch.plist`) that starts it now and at every login, and restarts it if it ever quits. It ends with `Installed and started local.island.notch`.
 5. Look at the top centre of your screen. On a MacBook with a notch, the island lives in the notch; on any other Mac (or a MacBook with its lid closed) it draws its own black notch there.
 6. Play a song in **Spotify** or **Music**. macOS asks, once each:
@@ -249,4 +251,5 @@ First passed 2026-11-30 on a 14" MacBook Pro (M4), macOS 27.2, with Live Music B
 
 ## Signing
 
-Built with the self-signed **Claude Projects Code Signing** certificate (login keychain), so the app's identity stays the same across rebuilds and macOS keeps its permissions. Without the certificate, `build.sh` falls back to ad-hoc signing.
+`build.sh` signs the app with **Claude Projects Code Signing**, a self-signed certificate in the login keychain shared by Island, NetSpeed and MacHealth, so the app's identity stays the same across rebuilds and macOS keeps its permissions. If the Mac doesn't have it yet, `signing.sh` makes it on the first build: a 10-year code-signing certificate created with the Mac's own `openssl`, imported into the login keychain for `codesign` only; the temporary files are deleted at once, so the private key exists only in the keychain and never leaves the Mac. macOS then asks once for the login password to let `codesign` use it. If that's refused or anything fails, `build.sh` falls back to ad-hoc signing. To remove the certificate: Keychain Access → login → My Certificates → Claude Projects Code Signing → Delete.
+
