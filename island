@@ -7,14 +7,15 @@
 #   island clear                                # remove it
 #   island alert "Claude" "Done" "" com.anthropic.claudefordesktop   # short alert with that app's icon; click opens it
 #   island alert "Claude" "Done" asterisk com.apple.Terminal com.anthropic.claudefordesktop   # click opens Terminal, Claude's icon
+#   island settings                             # open Island's settings window
 #
 # Arguments: action, title, progress (0-100 or empty), SF Symbol name (optional), detail (optional).
 # For alert: action, title, detail, SF Symbol (optional), app bundle id (optional), icon app bundle id (optional).
 case $1 in
   show) [[ -n $2 ]] || { echo 'usage: island show "Title" [progress 0-100] [SF Symbol] [detail]'; exit 1; } ;;
-  done|clear) ;;
+  done|clear|settings) ;;
   alert) [[ -n $2 ]] || { echo 'usage: island alert "Title" "Detail" [SF Symbol] [app bundle id] [icon app bundle id]'; exit 1; } ;;
-  *) sed -n '4,9p' "$0" | sed 's/^# *//'; exit 1 ;;     # no or unknown action: print the usage
+  *) sed -n '4,10p' "$0" | sed 's/^# *//'; exit 1 ;;     # no or unknown action: print the usage
 esac
 osascript -l JavaScript - "$@" <<'JS' >/dev/null
 function run(argv) {

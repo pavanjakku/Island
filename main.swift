@@ -178,6 +178,7 @@ final class IslandModel: ObservableObject {
 
     @Published var expanded = false {
         didSet {
+            isOpen = expanded
             guard !expanded else { return }
             if showingClipboard { showingClipboard = false }   // opens on the player next time
             if hoverClip != nil { hoverClip = nil }            // no row left lit for next time
@@ -185,8 +186,11 @@ final class IslandModel: ObservableObject {
         }
     }
     @Published var lifted = false {        // pointer resting on the island
-        didSet { if lifted != oldValue { debugHoverLog(lifted ? "lift" : "drop") } }
+        didSet { isLifted = lifted; if lifted != oldValue { debugHoverLog(lifted ? "lift" : "drop") } }
     }
+    /// Plain copies of `expanded` and `lifted` for the pointer check ~17 times a second: reading a
+    /// @Published value goes through Combine (a type check each time), which was most of that check's cost.
+    private(set) var isOpen = false, isLifted = false
     @Published var noticeShown = false     // drives the notice's slide-in
     /// The notice is going: the island closes to what comes next while its text fades with it.
     @Published var noticeClosing = false
@@ -199,7 +203,8 @@ final class IslandModel: ObservableObject {
     @Published var clips: [ClipItem] = [] {
         didSet { relightClip() }     // pin / remove / a new copy moves rows under a still pointer
     }
-    let clipLimit = 8
+    /// Settings: Clipboard → Keep (4, 6, 8 or 10; 8 unless changed).
+    var clipLimit: Int { min(10, max(1, (UserDefaults.standard.object(forKey: "clipLimit") as? NSNumber)?.intValue ?? 8)) }
     let pinLimit = 5
 
     /// Pinned on top (in the order they were pinned), then the others, trimmed to the limits.
@@ -236,6 +241,12 @@ final class IslandModel: ObservableObject {
 
     // Settings (the settings window), remembered between launches.
     @Published var showMusic = UserDefaults.standard.object(forKey: "showMusic") as? Bool ?? true
+    /// The song's progress as a ring round the closed island's artwork (settings window: Song ring).
+    @Published var songRing = UserDefaults.standard.object(forKey: "songRing") as? Bool ?? true
+    /// The Bluetooth battery ring in the open island (settings window: Device batteries).
+    @Published var showDevices = UserDefaults.standard.object(forKey: "showDevices") as? Bool ?? true
+    /// macOS's Reduce Motion, kept current (see Motion).
+    @Published var reduceMotion = Motion.reduced
 
     let wing: CGFloat = 54     // narrow enough to clear the menu bar items beside the notch
     let musicWing: CGFloat = 36   // music needs less: just the artwork and the slim bars
@@ -299,6 +310,31 @@ final class IslandModel: ObservableObject {
     }
 }
 
+/// When Storage warns (orange, red): Settings → Alerts → Storage (under 10 GB unless changed), and
+/// for a drive under 100 GB a share of it instead (10% / 3%), so a small stick isn't always "full".
+func storageLimits(_ total: Int64) -> (low: Int64, veryLow: Int64) {
+    let gb = UserDefaults.standard.object(forKey: "storageLimit") as? Double ?? 10
+    let red: Double = [5: 1, 10: 3, 20: 5, 50: 10][Int(gb)] ?? 3
+    return (min(Int64(gb * 1e9), total / 10), min(Int64(red * 1e9), total * 3 / 100))
+}
+
+/// macOS's Reduce Motion (Accessibility → Display), followed at once when it changes: the purely
+/// decorative loops (the progress bar's sweep and breathing handle, the song ring's sweep and bass
+/// glow) stop and alerts fade in place instead of sliding. What carries information keeps moving:
+/// progress, the live bars, spinners, a long name scrolling so it can be read.
+enum Motion {
+    static let changed = Notification.Name("IslandMotionChanged")
+    /// Test hook reducemotion:on|off|real — overrides macOS's setting until "real".
+    static var override: Bool? { didSet { NotificationCenter.default.post(name: changed, object: nil) } }
+    static var reduced: Bool { override ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    static func follow() {
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                                                          object: nil, queue: .main) { _ in
+            NotificationCenter.default.post(name: changed, object: nil)
+        }
+    }
+}
+
 // MARK: - Settings window
 
 /// Island's own settings window (the ⚙︎ button beside Siri in the open island) — the one
@@ -310,26 +346,79 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let turnOff: () -> Void
     private let clipCount: () -> Int
     private var window: NSWindow?
+    private var tabs: NSTabViewController?
 
     private let showMusic = NSSwitch()
     private let liveBars = NSSwitch()
-    private let peek = NSPopUpButton()
-    private let forget = NSPopUpButton()
+    private let songRing = NSSwitch()
     private let clear = NSButton(title: "Clear History", target: nil, action: nil)
     private let keyboardKeys = NSSwitch()
     private let hideSharing = NSSwitch()
+    private let reset = NSButton(title: "Reset…", target: nil, action: nil)
     private let off = NSButton(title: "Turn Off…", target: nil, action: nil)
 
-    private let peekChoices: [(String, String)] = [("0.5 seconds", "0.5"), ("1 second", "1"), ("1.5 seconds", "1.5"), ("2 seconds", "2")]
-    private let forgetChoices: [(String, String)] = [("15 minutes", "900"), ("1 hour", "3600"), ("8 hours", "28800")]
+    /// On/off switches that are simply saved under their key (on unless turned off), read where each
+    /// feature runs. AppDelegate.applySetting takes exactly these keys.
+    static let flagRows: [(key: String, title: String, detail: String)] = [
+        ("pauseOnDisconnect", "Pause when headphones go", "When Bluetooth headphones disconnect, e.g. AirPods moving to your iPhone."),
+        ("pauseForOtherAudio", "Pause for other sound", "When a video or call starts playing sound; Resume is offered after."),
+        ("showDevices", "Device batteries", "The battery ring beside Siri: AirPods, their case, mouse, keyboard."),
+        ("showDownloads", "Downloads", "Browser downloads as a ring beside the notch, then Saved."),
+        ("showCopies", "Copies and backups", "Finder copies and Time Machine backups as a ring, then Done."),
+        ("alertsAll", "All alerts", "Off: none of the alerts below show. Each keeps its own switch."),
+        ("alertPower", "Charging", "Charger in or out, Charged, Full In, Paused, Low Power Mode."),
+        ("alertLowBattery", "Low battery", "A red warning at these levels."),
+        ("alertHeadphones", "Headphones", "Other headphones connecting (AirPods use macOS's own popup)."),
+        ("alertScreens", "Screens", "Another screen or iPad connected, switched or gone."),
+        ("alertDrives", "Drives", "Plugged in with its free space, Ejected, Not Ejected."),
+        ("alertStorage", "Storage", "Your Mac or a drive filling up."),
+        ("alertNetwork", "Network", "Offline, Online, a different Wi-Fi, your iPhone's hotspot."),
+        ("alertHot", "Mac running hot", "Throttling or Hot, with the app working it hardest."),
+        ("alertApps", "New apps", "Installed, when an app arrives in Applications."),
+        ("alertClaude", "Claude Code", "Done or Waiting, and alerts from the island command."),
+    ]
+    static var flagKeys: Set<String> { Set(flagRows.map(\.key)) }
+    private var flagSwitches: [String: NSSwitch] = [:]
+    private var flagRowViews: [String: NSView] = [:]
+
+    /// Pop-up choices: key → (title, saved value), in the order shown. `defaultChoice` is what Island
+    /// uses when nothing is saved (else the first).
+    /// AppDelegate.applySetting takes exactly these values.
+    static let choices: [String: [(String, String)]] = [
+        "hoverDelay": [("0.5 seconds", "0.5"), ("1 second", "1"), ("1.5 seconds", "1.5"), ("2 seconds", "2")],
+        // -1: never by itself, only a click outside it. "Custom…" (a typed time) is added after these.
+        "closeDelay": [("0.5 seconds", "0.5"), ("1 second", "1"), ("2 seconds", "2"), ("3 seconds", "3"),
+                       ("Only on a click outside", "-1")],
+        "clipForget": [("15 minutes", "900"), ("1 hour", "3600"), ("8 hours", "28800")],
+        "clipLimit": [("4 copies", "4"), ("6 copies", "6"), ("8 copies", "8"), ("10 copies", "10")],
+        "clipShortcut": [("⌥V", "optV"), ("⌃⌥V", "ctrlOptV"), ("⌥⌘V", "optCmdV"), ("⌃⌘V", "ctrlCmdV"), ("Off", "off")],
+        "alertExtra": [("Normal", "0"), ("2 s longer", "2"), ("4 s longer", "4")],
+        "lowBatteryLevels": [("20, 10, 5%", "20,10,5"), ("30, 15, 5%", "30,15,5"), ("15, 5%", "15,5"), ("10, 5%", "10,5")],
+        "storageLimit": [("Under 10 GB", "10"), ("Under 20 GB", "20"), ("Under 50 GB", "50"), ("Under 5 GB", "5")],
+    ]
+    static let defaultChoice: [String: String] = ["hoverDelay": "1", "clipForget": "28800", "clipLimit": "8", "closeDelay": "0.5"]
+    /// Pop-ups that also offer "Custom…" (a time you type), with the range it takes, in seconds.
+    static let customRange: [String: ClosedRange<Double>] = ["closeDelay": 0.2...3]
+    /// Saved as numbers (Island reads them as Double); the rest are saved as text.
+    static let numberChoices: Set<String> = ["hoverDelay", "clipForget", "clipLimit", "alertExtra", "storageLimit", "closeDelay"]
+    private var popups: [String: NSPopUpButton] = [:]
 
     init(apply: @escaping (String) -> Void, turnOff: @escaping () -> Void, clipCount: @escaping () -> Int) {
         self.apply = apply; self.turnOff = turnOff; self.clipCount = clipCount
+        super.init()
+        // Changed some other way (Terminal, a test hook, Reset): the open window follows.
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.window?.isVisible == true, !self.refreshQueued else { return }
+            self.refreshQueued = true
+            DispatchQueue.main.async { self.refreshQueued = false; self.refresh() }
+        }
     }
+    private var refreshQueued = false
 
-    func show() {
+    func show(page: Int? = nil) {
         let w = window ?? makeWindow()
         window = w
+        if let page, let tabs, page < tabs.tabViewItems.count { tabs.selectedTabViewItemIndex = page }
         refresh()
         if !w.isVisible { w.center() }
         // Island has no Dock icon and never becomes the front app, so this is a panel that shows as
@@ -342,70 +431,190 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         override var canBecomeKey: Bool { true }
     }
 
-    private func makeWindow() -> NSWindow {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+    // MARK: Pages
 
-        func section(_ title: String, _ rows: [NSView]) {
-            if let last = stack.arrangedSubviews.last { stack.setCustomSpacing(18, after: last) }
+    private static let width: CGFloat = 560
+
+    /// One page: sections of grouped rows, sized to fit (scrolls only if taller than the screen).
+    private final class Page: NSViewController {
+        let stack = NSStackView()
+        init(title: String, symbol: String) {
+            super.init(nibName: nil, bundle: nil)
+            self.title = title
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 6
+            stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 20, right: 20)
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        }
+        var image: NSImage?
+        required init?(coder: NSCoder) { fatalError() }
+        override func loadView() {
+            let doc = Flipped()
+            doc.translatesAutoresizingMaskIntoConstraints = false
+            doc.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+                stack.topAnchor.constraint(equalTo: doc.topAnchor),
+                stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+                stack.widthAnchor.constraint(equalToConstant: SettingsWindow.width),
+            ])
+            for v in stack.arrangedSubviews where v is NSBox {
+                v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
+            }
+            doc.layoutSubtreeIfNeeded(); doc.layoutSubtreeIfNeeded()   // wrapped text knows its height after a pass
+            let h = ceil(stack.fittingSize.height)
+            let room = (NSScreen.main?.visibleFrame.height ?? 800) - 140   // title bar and page buttons
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = h > room
+            scroll.autohidesScrollers = true
+            scroll.drawsBackground = false
+            scroll.automaticallyAdjustsContentInsets = false        // stays below the title bar
+            scroll.documentView = doc
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
+            let holder = NSView()                                   // a plain view first: nothing slides under the title bar
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            holder.addSubview(scroll)
+            NSLayoutConstraint.activate([
+                scroll.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+                scroll.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+                scroll.topAnchor.constraint(equalTo: holder.topAnchor),
+                scroll.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+            ])
+            view = holder
+            preferredContentSize = NSSize(width: SettingsWindow.width, height: min(h, room))
+        }
+        func scrollTo(_ part: CGFloat) {
+            guard let scroll = view.subviews.first as? NSScrollView, let doc = scroll.documentView else { return }
+            doc.scroll(NSPoint(x: 0, y: max(0, doc.bounds.height - scroll.contentView.bounds.height) * part))
+        }
+    }
+    private final class Flipped: NSView { override var isFlipped: Bool { true } }
+
+    private func section(_ page: Page, _ title: String?, _ rows: [NSView]) {
+        if let last = page.stack.arrangedSubviews.last { page.stack.setCustomSpacing(18, after: last) }
+        if let title {
             let t = NSTextField(labelWithString: title)
             t.font = .systemFont(ofSize: 13, weight: .semibold)
-            stack.addArrangedSubview(indent(t, by: 2))
-            stack.addArrangedSubview(group(rows))
+            page.stack.addArrangedSubview(indent(t, by: 2))
         }
-        section("Music", [
-            row("Show music", "Spotify or Music in the island: artwork, bars and the player.", showMusic),
-            row("Live music bars", "The bars follow the song. Off: they bounce on their own and nothing listens.", liveBars),
-            row("Peek after", "How long the pointer rests on the island before it widens to show the song.", peek),
+        page.stack.addArrangedSubview(group(rows))
+    }
+
+    private func makeWindow() -> NSWindow {
+        let music = Page(title: "Music", symbol: "music.note")
+        section(music, nil, [
+            row("Show music", "Spotify or Music in the island: artwork, bars and the player.", [showMusic]),
+            row("Live music bars", "The bars follow the song. Off: they bounce on their own.", [liveBars]),
+            row("Song ring", "The song's progress round the artwork, glowing with the bass.", [songRing]),
+            choiceRow("hoverDelay", "Peek after", "How long the pointer rests before the song's name shows."),
         ])
-        section("Clipboard", [
-            row("Forget copies after", "Pinned copies are always kept. History is never saved to disk.", forget),
-            row("Clipboard history", "Removes every copy from the list, pinned ones too.", clear),
+        section(music, "Pause the music", [flagRow("pauseOnDisconnect"), flagRow("pauseForOtherAudio")])
+
+        let activities = Page(title: "Activities", symbol: "circle.dashed")
+        section(activities, nil, ["showDownloads", "showCopies", "showDevices"].map { flagRow($0) })
+
+        let alerts = Page(title: "Alerts", symbol: "bell.badge")
+        section(alerts, nil, [
+            flagRow("alertsAll"),
+            choiceRow("alertExtra", "Alert time", "How long alerts stay; warnings stay longer anyway."),
         ])
-        section("More", [
-            row("Keyboard light keys", "⌥ + ☀ brightness keys set the keyboard backlight. Off: they open Displays settings again.", keyboardKeys),
-            row("Hide from screen sharing", "Others in a call, and your screenshots, see the plain notch. This window too.", hideSharing),
+        section(alerts, nil, ["alertPower", "alertLowBattery", "alertHeadphones", "alertScreens", "alertDrives",
+                                 "alertStorage", "alertNetwork", "alertHot", "alertApps", "alertClaude"].map { k -> NSView in
+            let extra: NSControl? = k == "alertLowBattery" ? choicePopup("lowBatteryLevels")
+                : k == "alertStorage" ? choicePopup("storageLimit") : nil
+            return flagRow(k, preview: true, extra: extra)
+        })
+
+        let clipboard = Page(title: "Clipboard", symbol: "doc.on.clipboard")
+        section(clipboard, nil, [
+            choiceRow("clipLimit", "Keep", "How many copies the list holds. Pinned ones are extra."),
+            choiceRow("clipShortcut", "Shortcut", "Opens the list from any app."),
+            choiceRow("clipForget", "Forget copies after", "Pinned copies are always kept. Never saved to disk."),
+            row("Clipboard history", "Removes every copy from the list, pinned ones too.", [clear]),
         ])
-        section("Island", [
-            row("Turn off Island", "Stops it now and at every login; nothing is deleted. To turn it on again, run enable.sh in the Island project.", off),
+
+        let general = Page(title: "General", symbol: "gearshape")
+        section(general, nil, [
+            choiceRow("closeDelay", "Close the open island", "After the pointer leaves. A click outside always closes it."),
         ])
-        for c in [showMusic, liveBars, peek, forget, keyboardKeys, hideSharing] as [NSControl] {
+        section(general, nil, [
+            row("Keyboard light keys", "⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings.", [keyboardKeys]),
+            row("Hide from screen sharing", "Others in a call, and your screenshots, see the plain notch.", [hideSharing]),
+        ])
+        section(general, nil, [
+            row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
+            row("Turn off Island", "Stops it now and at every login. To turn it on, type island on in Terminal.", [off]),
+        ])
+
+        for c in [showMusic, liveBars, songRing, keyboardKeys, hideSharing] as [NSControl] {
             c.target = self; c.action = #selector(changed(_:))
         }
         clear.target = self; clear.action = #selector(clearHistory)
+        reset.target = self; reset.action = #selector(askReset)
         off.target = self; off.action = #selector(askTurnOff)
 
-        let width: CGFloat = 500
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        let content = NSView()
-        content.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: content.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            stack.widthAnchor.constraint(equalToConstant: width),
-        ])
-        for v in stack.arrangedSubviews where v is NSBox {
-            v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
+        let tabs = NSTabViewController()
+        tabs.tabStyle = .toolbar                     // page buttons in the toolbar, like System Settings' old panes
+        tabs.transitionOptions = [.allowUserInteraction]   // the window resizes to each page, no slide
+        for p in [music, activities, alerts, clipboard, general] {
+            let item = NSTabViewItem(viewController: p)
+            item.label = p.title ?? ""
+            item.image = p.image
+            tabs.addTabViewItem(item)
         }
-        let w = Window(contentRect: NSRect(x: 0, y: 0, width: width, height: 600),
+        self.tabs = tabs
+        let w = Window(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 400),
                        styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
         w.hidesOnDeactivate = false                   // panels hide when their app isn't in front; this one stays
         w.becomesKeyOnlyIfNeeded = false
-        w.title = "Island Settings"
         w.isReleasedWhenClosed = false
         // Opens where you are, over a full-screen app too (the island shows there, so Settings… can be chosen there).
         w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         w.delegate = self
-        w.contentView = content
-        content.layoutSubtreeIfNeeded()
-        content.layoutSubtreeIfNeeded()                // wrapped text knows its height after a pass
-        w.setContentSize(NSSize(width: width, height: ceil(stack.fittingSize.height)))
+        w.contentViewController = tabs
+        w.title = "Island Settings"
         return w
+    }
+
+    /// Test hooks settings:end / settings:mid: the page scrolled down, if it scrolls.
+    func scrollTo(_ part: CGFloat) {
+        (tabs?.tabViewItems[tabs?.selectedTabViewItemIndex ?? 0].viewController as? Page)?.scrollTo(part)
+    }
+
+    private func flagRow(_ key: String, preview: Bool = false, extra: NSControl? = nil) -> NSView {
+        let r = Self.flagRows.first { $0.key == key }!
+        let sw = NSSwitch()
+        sw.target = self; sw.action = #selector(changed(_:))
+        flagSwitches[key] = sw
+        var controls: [NSControl] = []
+        if let extra { controls.append(extra) }
+        if preview {
+            let b = NSButton(image: NSImage(systemSymbolName: "play.circle", accessibilityDescription: "Preview")!,
+                             target: self, action: #selector(previewAlert(_:)))
+            b.isBordered = false
+            b.identifier = NSUserInterfaceItemIdentifier(key)
+            b.toolTip = "Show this alert on the island now"
+            b.contentTintColor = .secondaryLabelColor
+            controls.append(b)
+        }
+        controls.append(sw)
+        let v = row(r.title, r.detail, controls)
+        flagRowViews[key] = v
+        return v
+    }
+
+    private func choicePopup(_ key: String) -> NSPopUpButton {
+        let p = NSPopUpButton()
+        p.target = self; p.action = #selector(changed(_:))
+        p.controlSize = .regular
+        popups[key] = p
+        return p
+    }
+    private func choiceRow(_ key: String, _ title: String, _ detail: String) -> NSView {
+        row(title, detail, [choicePopup(key)])
     }
 
     private func indent(_ v: NSView, by x: CGFloat) -> NSView {
@@ -457,26 +666,30 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         return box
     }
 
-    /// Title and a line of detail on the left, the control on the right.
-    private func row(_ title: String, _ detail: String, _ control: NSControl) -> NSView {
+    /// Title and a line of detail on the left, the controls on the right.
+    private func row(_ title: String, _ detail: String, _ controls: [NSControl]) -> NSView {
         let r = NSView()
         let t = NSTextField(labelWithString: title)
         t.font = .systemFont(ofSize: 13)
         let d = NSTextField(wrappingLabelWithString: detail)
         d.font = .systemFont(ofSize: 11)
         d.textColor = .secondaryLabelColor
-        for v in [t, d, control] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; r.addSubview(v) }
-        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let right = NSStackView(views: controls)
+        right.orientation = .horizontal
+        right.spacing = 10
+        for v in [t, d, right] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; r.addSubview(v) }
+        for c in controls { c.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        right.setContentCompressionResistancePriority(.required, for: .horizontal)
         NSLayoutConstraint.activate([
             t.leadingAnchor.constraint(equalTo: r.leadingAnchor, constant: 12),
-            t.topAnchor.constraint(equalTo: r.topAnchor, constant: 9),
-            t.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -16),
+            t.topAnchor.constraint(equalTo: r.topAnchor, constant: 7),
+            t.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -16),
             d.leadingAnchor.constraint(equalTo: t.leadingAnchor),
             d.topAnchor.constraint(equalTo: t.bottomAnchor, constant: 2),
-            d.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -16),
-            d.bottomAnchor.constraint(equalTo: r.bottomAnchor, constant: -9),
-            control.trailingAnchor.constraint(equalTo: r.trailingAnchor, constant: -12),
-            control.centerYAnchor.constraint(equalTo: r.centerYAnchor),
+            d.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -16),
+            d.bottomAnchor.constraint(equalTo: r.bottomAnchor, constant: -7),
+            right.trailingAnchor.constraint(equalTo: r.trailingAnchor, constant: -12),
+            right.centerYAnchor.constraint(equalTo: r.centerYAnchor),
         ])
         return r
     }
@@ -489,33 +702,53 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         func bool(_ k: String) -> Bool { d.object(forKey: k) as? Bool ?? true }
         showMusic.state = bool("showMusic") ? .on : .off
         liveBars.state = bool("liveBars") ? .on : .off
+        songRing.state = bool("songRing") ? .on : .off
         keyboardKeys.state = bool("keyboardLightKeys") ? .on : .off
         hideSharing.state = bool("hideFromSharing") ? .on : .off
-        // A delay set another way (an older Terminal command, e.g. 1.2 s) shows as itself, not as "1 second".
-        let delay = d.object(forKey: "hoverDelay") as? Double ?? 1
-        peek.removeAllItems()
-        for (title, _) in peekChoices { peek.addItem(withTitle: title) }
-        if let i = peekChoices.firstIndex(where: { Double($0.1) == delay }) {
-            peek.selectItem(at: i)
-        } else {
-            peek.addItem(withTitle: String(format: "%g seconds", delay))
-            peek.selectItem(at: peekChoices.count)
+        for (k, sw) in flagSwitches {
+            sw.state = bool(k) ? .on : .off
+            // All alerts off: the single alerts fade (their own choice is kept, shown as it is).
+            if k.hasPrefix("alert"), k != "alertsAll" {
+                sw.isEnabled = bool("alertsAll")
+                flagRowViews[k]?.alphaValue = bool("alertsAll") ? 1 : 0.4
+            }
         }
-        // Same for a forget time set another way (e.g. 2 hours). Not set, 0 or 86400: Island uses 8 hours.
-        var f = d.object(forKey: "clipForget") as? Double ?? 28800
-        if f == 0 || f == 86400 { f = 28800 }
-        forget.removeAllItems()
-        for (title, _) in forgetChoices { forget.addItem(withTitle: title) }
-        if let i = forgetChoices.firstIndex(where: { Double($0.1) == f }) {
-            forget.selectItem(at: i)
-        } else {
-            let fmt = DateComponentsFormatter()
-            fmt.unitsStyle = .full
-            fmt.allowedUnits = [.hour, .minute, .second]
-            forget.addItem(withTitle: fmt.string(from: f) ?? "\(Int(f)) seconds")
-            forget.selectItem(at: forgetChoices.count)
+        for (k, p) in popups {
+            let list = Self.choices[k] ?? []
+            // What's saved, as text ("1", "28800", "20,10,5"); a value set another way (e.g. 1.2 s from
+            // an older Terminal command) shows as itself instead of being changed.
+            var saved = Self.savedText(k) ?? Self.defaultChoice[k] ?? list.first?.1 ?? ""
+            if k == "clipForget", saved == "0" || saved == "86400" { saved = "28800" }   // what Island uses for those
+            // Rebuilt only when its items change (a value set another way comes or goes): rebuilding a
+            // menu that's open would close it under the pointer.
+            let i = list.firstIndex(where: { Self.same($0.1, saved) })
+            // The choice Island uses when nothing is set says so: "1 second (Default)".
+            let standard = Self.defaultChoice[k] ?? list.first?.1
+            let titles = list.map { $0.1 == standard ? "\($0.0) (Default)" : $0.0 } + (i == nil ? [Self.describe(k, saved)] : [])
+                + (Self.customRange[k] != nil ? [Self.customTitle] : [])
+            if p.itemTitles != titles { p.removeAllItems(); p.addItems(withTitles: titles) }
+            p.selectItem(at: i ?? list.count)
         }
         clear.isEnabled = clipCount() > 0
+    }
+    static func savedText(_ k: String) -> String? {
+        let v = UserDefaults.standard.object(forKey: k)
+        if let n = v as? NSNumber { return String(format: "%g", n.doubleValue) }
+        return v as? String
+    }
+    private static func same(_ a: String, _ b: String) -> Bool {
+        if let x = Double(a), let y = Double(b) { return x == y }
+        return a == b
+    }
+    private static func describe(_ k: String, _ v: String) -> String {
+        let n = Double(v) ?? 0
+        switch k {
+        case "hoverDelay", "closeDelay": return n == 1 ? "1 second" : String(format: "%g seconds", n)
+        case "clipForget":
+            let fmt = DateComponentsFormatter(); fmt.unitsStyle = .full; fmt.allowedUnits = [.hour, .minute, .second]
+            return fmt.string(from: n) ?? "\(Int(n)) seconds"
+        default: return v
+        }
     }
 
     @objc private func changed(_ sender: NSControl) {
@@ -523,17 +756,51 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         switch sender {
         case showMusic: apply("showMusic=\(flag(showMusic))")
         case liveBars: apply("liveBars=\(flag(liveBars))")
+        case songRing: apply("songRing=\(flag(songRing))")
         case keyboardKeys: apply("keyboardLightKeys=\(flag(keyboardKeys))")
         case hideSharing: apply("hideFromSharing=\(flag(hideSharing))")
-        case peek:
-            let i = peek.indexOfSelectedItem
-            if i >= 0, i < peekChoices.count { apply("hoverDelay=\(peekChoices[i].1)") }   // the custom one: as it is
-        case forget:
-            let i = forget.indexOfSelectedItem
-            if i >= 0, i < forgetChoices.count { apply("clipForget=\(forgetChoices[i].1)") }   // the custom one: as it is
-        default: break
+        default:
+            if let k = flagSwitches.first(where: { $0.value === sender })?.key, let sw = sender as? NSSwitch {
+                apply("\(k)=\(flag(sw))")
+            } else if let k = popups.first(where: { $0.value === sender })?.key, let p = sender as? NSPopUpButton {
+                let list = Self.choices[k] ?? []
+                let i = p.indexOfSelectedItem
+                if p.titleOfSelectedItem == Self.customTitle { askCustom(k); return }
+                if i >= 0, i < list.count { apply("\(k)=\(list[i].1)") }   // the custom one: as it is
+            }
         }
         refresh()
+    }
+
+    static let customTitle = "Custom…"
+
+    /// "Custom…": type a time in seconds (within the setting's range); Cancel leaves it as it was.
+    private func askCustom(_ key: String) {
+        guard let w = window, let range = Self.customRange[key] else { return }
+        let ask = NSAlert()
+        ask.messageText = "Close the open island after"
+        ask.informativeText = String(format: "Seconds after the pointer leaves it, from %g to %g.", range.lowerBound, range.upperBound)
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        field.placeholderString = "e.g. 1.5"
+        if let v = Self.savedText(key).flatMap(Double.init), v > 0 { field.stringValue = String(format: "%g", v) }
+        ask.accessoryView = field
+        ask.addButton(withTitle: "Set")
+        ask.addButton(withTitle: "Cancel")
+        ask.window.initialFirstResponder = field
+        ask.beginSheetModal(for: w) { [weak self] r in
+            guard let self else { return }
+            let typed = field.stringValue.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)
+            if r == .alertFirstButtonReturn, let v = Double(typed) {
+                let clamped = min(max(v, range.lowerBound), range.upperBound)
+                self.apply("\(key)=\(String(format: "%g", (clamped * 10).rounded() / 10))")   // tenths of a second
+            }
+            self.refresh()                                       // Cancel or nothing usable: back as it was
+        }
+    }
+
+    @objc private func previewAlert(_ sender: NSButton) {
+        guard let k = sender.identifier?.rawValue else { return }
+        apply("preview=\(k)")
     }
 
     @objc private func clearHistory() {
@@ -550,11 +817,25 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    @objc private func askReset() {
+        guard let w = window else { return }
+        let ask = NSAlert()
+        ask.messageText = "Reset Island's settings?"
+        ask.informativeText = "Every setting goes back to how Island started: everything on, the usual times and limits. Your clipboard copies are kept."
+        ask.addButton(withTitle: "Reset")
+        ask.addButton(withTitle: "Cancel")
+        ask.beginSheetModal(for: w) { [weak self] r in
+            guard r == .alertFirstButtonReturn else { return }
+            self?.apply("reset=1")
+            self?.refresh()
+        }
+    }
+
     @objc private func askTurnOff() {
         guard let w = window else { return }
         let ask = NSAlert()
         ask.messageText = "Turn off Island?"
-        ask.informativeText = "It stops now and stays off at every login until you run enable.sh in the Island project. Nothing is deleted."
+        ask.informativeText = "It stops now and stays off at every login until you turn it on again: island on in Terminal, or enable.sh in the Island project. Nothing is deleted."
         ask.addButton(withTitle: "Turn Off")
         ask.addButton(withTitle: "Cancel")
         ask.beginSheetModal(for: w) { [weak self] r in
@@ -588,9 +869,12 @@ enum Watchdog {
         if let sent = pingSent {
             guard now - sent > limit else { return }
             let line = "\(Date()) main thread held up for \((now - sent) / 1_000_000_000) s: restarting\n"
+            // Only for testing: Island leaves no records behind otherwise (launchd restarts it either way).
+            if UserDefaults.standard.bool(forKey: "debugLogs") {
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/watchdog.log")
             if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile() }
             else { try? line.write(to: url, atomically: true, encoding: .utf8) }
+            }
             _exit(3)        // at once: a normal exit runs clean-up that could wait on the frozen thread
         }
         pingSent = now
@@ -721,7 +1005,7 @@ struct IslandView: View {
     func songPeek(_ p: NowPlaying) -> some View {
         HStack(spacing: 0) {
             HStack(spacing: 4) {
-                artworkView(size: 20, corner: 5)
+                compactArtwork(p)
                 Marquee(text: p.title, font: wingNSFont, color: NSColor(white: islandWhiteLevel, alpha: 1),
                         width: m.hoverWing - 10 - 20 - 4)
             }
@@ -765,7 +1049,7 @@ struct IslandView: View {
 
     @ViewBuilder func compactLeft(_ a: Activity?) -> some View {
         switch a {
-        case .music: artworkView(size: 20, corner: 5)
+        case .music: if let p = m.nowPlaying { compactArtwork(p) } else { artworkView(size: 20, corner: 5) }
         case .download:
             ProgressRing(fraction: m.download?.fraction, symbol: "arrow.down", tint: downloadTint,
                          icon: m.download?.appIcon)
@@ -909,7 +1193,7 @@ struct IslandView: View {
             }
             .frame(width: m.noticeWing - 9, alignment: .leading)
             .padding(.leading, 9)                // + the box's 3 pt = the same 12 pt edge as the right side
-            .offset(x: m.noticeShown || m.noticeClosing ? 0 : -14)   // closing: fades where it is
+            .offset(x: m.noticeShown || m.noticeClosing || m.reduceMotion ? 0 : -14)   // closing (or Reduce Motion): fades where it is
             .opacity(m.noticeShown && !m.noticeClosing ? 1 : 0)
             Spacer(minLength: m.notchWidth)
             // Mirrors the left side: text, then the app icon at the outer edge (like the symbol on the
@@ -934,7 +1218,7 @@ struct IslandView: View {
             }
             .frame(width: m.noticeWing - 12, alignment: .trailing)
             .padding(.trailing, 12)
-            .offset(x: m.noticeShown || m.noticeClosing ? 0 : 14)   // closing: fades where it is
+            .offset(x: m.noticeShown || m.noticeClosing || m.reduceMotion ? 0 : 14)   // closing (or Reduce Motion): fades where it is
             .opacity(m.noticeShown && !m.noticeClosing ? 1 : 0)
         }
         .frame(height: m.notchHeight)
@@ -954,6 +1238,18 @@ struct IslandView: View {
         }
         .padding(.horizontal, 16)
         .padding(.bottom, (m.showMusic && m.nowPlaying != nil) || m.download != nil || m.custom != nil || m.task != nil || m.liveNotice != nil ? 8 : 0)
+    }
+
+    /// Closed island: the artwork with the song's progress running round it, in the same style as the
+    /// open island's bar (artwork colour into white, glow, the sweep), drawn just outside the artwork
+    /// so the artwork itself stays where it was.
+    @ViewBuilder func compactArtwork(_ p: NowPlaying) -> some View {
+        if !m.songRing { artworkView(size: 20, corner: 5) } else {
+        artworkView(size: 20, corner: 5)
+            .overlay(SongRing(fraction: p.duration > 0 ? p.livePosition(at: Date()) / p.duration : 0,
+                              tint: m.artColor, playing: p.isPlaying, duration: p.duration)
+                .frame(width: 26, height: 26).allowsHitTesting(false))
+        }
     }
 
     @ViewBuilder func artworkView(size: CGFloat, corner: CGFloat) -> some View {
@@ -1060,7 +1356,7 @@ struct IslandView: View {
             .padding(.leading, -5)               // the tiles 14 pt from the edge, as 📋 is on the right
             Spacer()
             HStack(spacing: 2) {
-                if let d = m.devices.first { DeviceRing(device: d, all: m.devices, showCase: m.showingCase) }   // the lowest battery
+                if m.showDevices, let d = m.devices.first { DeviceRing(device: d, all: m.devices, showCase: m.showingCase) }   // the lowest battery
                 IconButton(symbol: m.showingClipboard ? "doc.on.clipboard.fill" : "doc.on.clipboard", size: 15) {
                     actions.toggleClipboard()
                 }
@@ -1669,6 +1965,7 @@ final class SongProgressView: NSView {
         knob.shadowOpacity = 0.9; knob.shadowOffset = .zero
         for l in [fill, glow, gradient] as [CALayer] { l.anchorPoint = CGPoint(x: 0, y: 0.5) }   // grow rightwards
         fill.addSublayer(gradient); fill.addSublayer(sweep)
+        NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in self?.updateMotion() }
         [track, glow, fill, knob].forEach { layer?.addSublayer($0) }
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -1697,7 +1994,7 @@ final class SongProgressView: NSView {
         } else {
             stopRunning()
             CATransaction.begin()
-            if shown && abs(incoming - fraction) * max(duration, 1) < 3 {
+            if shown, duration > 1, abs(incoming - fraction) * duration < 3 {   // a small settle; no length known: jump
                 CATransaction.setAnimationDuration(0.25)           // small settle when paused
             } else { CATransaction.setDisableActions(true) }      // big change (seek, new song): jump
             fraction = incoming; layoutBar()
@@ -1713,8 +2010,9 @@ final class SongProgressView: NSView {
         stopRunning()
         fraction = f
         CATransaction.begin(); CATransaction.setDisableActions(true); layoutBar(); CATransaction.commit()
-        guard playing, songLength > 1, bounds.width > 0 else { return }
+        guard playing, songLength > 1 else { return }
         anchorFraction = f; anchorDate = Date(); running = true
+        guard bounds.width > 0 else { return }          // not laid out yet: layout() starts it
         let remaining = max(0.1, (1 - f) * songLength)
         let wNow = max(bounds.width * f, 4), wEnd = bounds.width
         func grow(_ key: String, _ from: CGFloat, _ to: CGFloat) -> CABasicAnimation {
@@ -1779,7 +2077,8 @@ final class SongProgressView: NSView {
         knob.removeAnimation(forKey: "breathe"); knob.removeAnimation(forKey: "halo")
         sweep.opacity = playing ? 1 : 0
         knob.shadowRadius = 2
-        guard playing, bounds.width > 0 else { return }
+        if Motion.reduced { sweep.opacity = 0 }             // Reduce Motion: a still bar and handle
+        guard playing, bounds.width > 0, !Motion.reduced else { return }
         let move = CABasicAnimation(keyPath: "position.x")
         move.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
         move.fromValue = -18; move.toValue = bounds.width + 18
@@ -1797,6 +2096,170 @@ final class SongProgressView: NSView {
         halo.duration = 0.98; halo.autoreverses = true; halo.repeatCount = .infinity
         halo.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         knob.add(halo, forKey: "halo")
+    }
+}
+
+/// Song progress as a ring round the closed island's artwork. Moves like the open island's bar:
+/// one Core Animation run from where the song is to its end at the song's own speed (no per-second
+/// steps), re-aimed only when the player says it's more than ¾ s off; the sweep runs while playing.
+struct SongRing: NSViewRepresentable {
+    let fraction: Double, tint: NSColor, playing: Bool, duration: Double
+    func makeNSView(context: Context) -> SongRingView { SongRingView() }
+    func updateNSView(_ v: SongRingView, context: Context) {
+        v.set(fraction: fraction, tint: tint, playing: playing, duration: duration)
+    }
+}
+
+final class SongRingView: NSView {
+    private let track = CAShapeLayer(), glow = CAShapeLayer(), shape = CAShapeLayer()
+    private let filled = CALayer(), gradient = CAGradientLayer(), sweep = CAShapeLayer()
+    private var fraction = 0.0, playing = false, tint = NSColor.white, shown = false, glowLevel: CGFloat = -1
+    /// Rings on screen, so the bars' readings can make their glow beat with the bass.
+    private static let rings = NSHashTable<SongRingView>.weakObjects()
+    private var anchorFraction = 0.0, anchorDate = Date.distantPast, songLength = 0.0, running = false
+    static let line: CGFloat = 2
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        track.fillColor = nil; track.strokeColor = NSColor(white: 1, alpha: 0.13).cgColor
+        glow.fillColor = nil; glow.shadowOpacity = 0.95; glow.shadowRadius = 4; glow.shadowOffset = .zero; glow.opacity = 0.5
+        shape.fillColor = nil; shape.strokeColor = NSColor.black.cgColor        // the mask: only its stroke counts
+        sweep.fillColor = nil; sweep.strokeColor = NSColor(white: 1, alpha: 0.7).cgColor
+        gradient.type = .conic
+        // The colours' seam sits ~8° before 6 o'clock, so the start's round cap (reaching ~4° back) stays
+        // in the artwork's colour instead of showing a white tick.
+        gradient.startPoint = CGPoint(x: 0.5, y: 0.5); gradient.endPoint = CGPoint(x: 0.57, y: 0.005)
+        for l in [track, glow, shape, sweep] { l.lineWidth = Self.line; l.lineCap = .round }
+        for l in [glow, shape] { l.strokeEnd = 0 }
+        NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in self?.updateMotion() }
+        filled.mask = shape                                    // gradient and sweep show only over the filled part
+        filled.addSublayer(gradient); filled.addSublayer(sweep)
+        [track, glow, filled].forEach { layer?.addSublayer($0) }
+        Self.rings.add(self)
+    }
+
+    /// The bass bar's level (0…1), ~30 times a second while the bars are live: the glow under the
+    /// filled part swells and brightens with each beat.
+    static func beat(_ bass: Float) {
+        guard !Motion.reduced else { return }
+        for ring in rings.allObjects where ring.window != nil && ring.playing { ring.pulse(CGFloat(min(max(bass, 0), 1))) }
+    }
+    private func pulse(_ level: CGFloat) {
+        guard abs(level - glowLevel) > 0.08 else { return }       // too small to see: no redraw
+        glowLevel = level
+        // Only the glow's opacity changes, set straight (no glide): 30 readings a second already look
+        // smooth, and changing the shadow itself each reading cost Island ~0.4–0.6% CPU.
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        glow.opacity = Float(0.25 + 0.75 * level)
+        CATransaction.commit()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// A rounded square round the artwork, starting at 6 o'clock and going clockwise (layers count
+    /// y upwards, so minY is the bottom).
+    private func ringPath() -> CGPath {
+        let r = bounds.insetBy(dx: Self.line / 2, dy: Self.line / 2), c: CGFloat = 7
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: r.midX, y: r.minY))
+        p.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY), tangent2End: CGPoint(x: r.minX, y: r.maxY), radius: c)
+        p.addArc(tangent1End: CGPoint(x: r.minX, y: r.maxY), tangent2End: CGPoint(x: r.maxX, y: r.maxY), radius: c)
+        p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.maxY), tangent2End: CGPoint(x: r.maxX, y: r.minY), radius: c)
+        p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.minY), tangent2End: CGPoint(x: r.midX, y: r.minY), radius: c)
+        p.closeSubpath()
+        return p
+    }
+
+    func set(fraction incoming: Double, tint t: NSColor, playing p: Bool, duration: Double) {
+        let playingChanged = p != playing || !shown
+        if t != tint { tint = t; CATransaction.begin(); CATransaction.setDisableActions(true); recolour(); CATransaction.commit() }
+        playing = p; songLength = duration
+        if p && duration > 1 {
+            let expected = anchorFraction + Date().timeIntervalSince(anchorDate) / duration
+            if !running || playingChanged || abs(incoming - expected) * duration > 0.75 { run(from: incoming) }
+        } else {
+            stopRunning()
+            CATransaction.begin()
+            if shown, duration > 1, abs(incoming - fraction) * duration < 3 { CATransaction.setAnimationDuration(0.25) }   // no length known: jump
+            else { CATransaction.setDisableActions(true) }
+            fraction = incoming; glow.strokeEnd = CGFloat(fraction); shape.strokeEnd = CGFloat(fraction)
+            CATransaction.commit()
+        }
+        if playingChanged { updateMotion() }
+        shown = true
+    }
+
+    private func run(from f: Double) {
+        stopRunning()
+        fraction = f
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        glow.strokeEnd = CGFloat(f); shape.strokeEnd = CGFloat(f)
+        CATransaction.commit()
+        guard playing, songLength > 1 else { return }
+        anchorFraction = f; anchorDate = Date(); running = true
+        // Not laid out yet (just appeared): layout() starts it from where the song is by then. Without
+        // this the ring stood still until the player's next update (up to ~20 s), then leapt ahead.
+        guard bounds.width > 0 else { return }
+        let a = CABasicAnimation(keyPath: "strokeEnd")
+        a.fromValue = f; a.toValue = 1; a.duration = max(0.1, (1 - f) * songLength)
+        a.fillMode = .forwards; a.isRemovedOnCompletion = false
+        // Round the artwork the end moves well under a point a second: a few frames a second is smooth.
+        a.preferredFrameRateRange = CAFrameRateRange(minimum: 2, maximum: 10, preferred: 5)
+        glow.add(a, forKey: "progress"); shape.add(a, forKey: "progress")
+    }
+
+    private func stopRunning() {
+        if running, let pf = shape.presentation()?.strokeEnd { fraction = min(max(Double(pf), 0), 1) }
+        running = false
+        glow.removeAnimation(forKey: "progress"); shape.removeAnimation(forKey: "progress")
+    }
+
+    private func recolour() {
+        glow.strokeColor = tint.cgColor; glow.shadowColor = tint.cgColor
+        // The conic gradient runs anticlockwise here (layers count y upwards): white first, so going
+        // clockwise from 6 o'clock it's the artwork's colour flowing into white by the song's end.
+        gradient.colors = [NSColor(white: 1, alpha: 0.95).cgColor, tint.withAlphaComponent(0.85).cgColor]
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        let path = ringPath()
+        for l in [track, glow, shape, sweep] { l.frame = bounds; l.path = path }
+        filled.frame = bounds; gradient.frame = bounds
+        recolour()
+        CATransaction.commit()
+        if running {
+            let now = anchorFraction + Date().timeIntervalSince(anchorDate) / max(songLength, 1)
+            run(from: min(max(now, 0), 1))
+        }
+        updateMotion()
+    }
+
+    /// The sweep: a short bright stretch going round every 2.4 s, seen only over the filled part.
+    private func updateMotion() {
+        sweep.removeAllAnimations()
+        sweep.opacity = playing ? 1 : 0
+        if !playing {
+            glowLevel = -1
+            CATransaction.begin(); CATransaction.setAnimationDuration(0.3)
+            glow.opacity = 0.5
+            CATransaction.commit()
+        }
+        if Motion.reduced {                                  // Reduce Motion: no sweep, a steady glow
+            sweep.opacity = 0; glowLevel = -1
+            CATransaction.begin(); CATransaction.setDisableActions(true); glow.opacity = 0.5; CATransaction.commit()
+        }
+        guard playing, bounds.width > 0, !Motion.reduced else { return }
+        let len: CGFloat = 0.18
+        let head = CABasicAnimation(keyPath: "strokeEnd"); head.fromValue = 0; head.toValue = 1 + len
+        let tail = CABasicAnimation(keyPath: "strokeStart"); tail.fromValue = -len; tail.toValue = 1
+        let g = CAAnimationGroup(); g.animations = [head, tail]
+        g.duration = 2.4; g.repeatCount = .infinity
+        g.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        sweep.add(g, forKey: "sweep")
     }
 }
 
@@ -1999,7 +2462,7 @@ final class WaveformDriver {
     }
 
     func attach(_ view: NSView) {
-        silent = outputIsSilent()                 // bars just appeared (play pressed): check now
+        silent = OutputSilence.shared.isSilent    // bars just appeared (play pressed): as it is now
         views.removeAll { $0.view == nil || $0.view === view }
         views.append(Weak(view))
         apply(view.layer?.sublayers ?? [])
@@ -2025,6 +2488,37 @@ final class WaveformDriver {
     /// The Mac is muted or at volume 0: nothing can be heard, so the bars rest as still dots —
     /// also in the moment between pressing play and the listener starting (no idle bounce).
     private(set) var silent = false
+    /// Each bar's last glide (start height, end height, when it began), to know where it is on screen.
+    private var glides: [ObjectIdentifier: (from: CGFloat, to: CGFloat, start: CFTimeInterval)] = [:]
+
+    /// The bar's height on screen now: along its 70 ms ease-out glide, or where it was set if something
+    /// else moved it since (resting, the idle loop).
+    private func onScreenScale(_ bar: CALayer, at now: CFTimeInterval) -> CGFloat {
+        let model = bar.transform.m22
+        guard let g = glides[ObjectIdentifier(bar)], abs(g.to - model) < 0.0001,
+              bar.animation(forKey: "glide") != nil else { return model }
+        let t = min(max((now - g.start) / 0.07, 0), 1)
+        let eased = 1 - (1 - t) * (1 - t)                // close to Core Animation's ease-out
+        return g.from + (g.to - g.from) * CGFloat(eased)
+    }
+
+    /// Test hook "glidecheck": how far the worked-out heights are from what Core Animation draws, and
+    /// how many bars are mid-glide (a glide that does nothing would show 0 moving).
+    func glideCheck() -> String {
+        let now = CACurrentMediaTime()
+        var diffs: [CGFloat] = [], moving = 0
+        for bars in visibleBars {
+            for bar in bars {
+                guard let shown = bar.presentation()?.transform.m22 else { continue }
+                diffs.append(abs(onScreenScale(bar, at: now) - shown))
+                if abs(shown - bar.transform.m22) > 0.01 { moving += 1 }
+            }
+        }
+        guard !diffs.isEmpty else { return "no bars" }
+        return String(format: "bars %d · mid-glide %d · worked-out vs drawn: avg %.3f, max %.3f", diffs.count, moving,
+                      diffs.reduce(0, +) / CGFloat(diffs.count), diffs.max() ?? 0)
+    }
+
     func setSilent(_ on: Bool) {
         guard on != silent else { return }
         silent = on
@@ -2050,22 +2544,32 @@ final class WaveformDriver {
     /// Levels 0…1 for each bar, ~30 times a second.
     func show(_ levels: [Float]) {
         guard live else { return }
+        if let bass = levels.first { SongRingView.beat(bass) }
         let sets = visibleBars
         guard !sets.isEmpty else { return }
         // Glide smoothly from where each bar is now to the new reading, at up to 60 fps. (A plain
         // implicit glide ran at the display's full 120 Hz on ProMotion — costly; no glide looked jerky.)
+        let now = CACurrentMediaTime()
+        // Bars come and go (open, closed, a new song): forget the glides of ones no longer shown.
+        if glides.count > 40 {
+            let shown = Set(sets.flatMap { $0 }.map(ObjectIdentifier.init))
+            glides = glides.filter { shown.contains($0.key) }
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for bars in sets {
             for (i, bar) in bars.enumerated() where i < levels.count {
                 let scale = CGFloat(0.2 + 0.72 * min(max(levels[i], 0), 1))    // like Apple: ~20–92% of full height
-                let from = bar.presentation()?.transform ?? bar.transform
-                // Under half a pixel of change (12 pt bar): not worth a redraw.
-                if abs(from.m22 - scale) < 0.025 { continue }
+                // Where the bar is on screen right now, worked out from the glide Island last gave it
+                // (asking Core Animation, presentation(), for 5 bars 30 times a second was most of the
+                // bars' cost). Under half a pixel of change (12 pt bar): not worth a redraw.
+                let from = onScreenScale(bar, at: now)
+                if abs(from - scale) < 0.025 { continue }
                 let to = CATransform3DMakeScale(1, scale, 1)
                 bar.transform = to
+                glides[ObjectIdentifier(bar)] = (from, scale, now)
                 let glide = CABasicAnimation(keyPath: "transform")
-                glide.fromValue = NSValue(caTransform3D: from)
+                glide.fromValue = NSValue(caTransform3D: CATransform3DMakeScale(1, from, 1))
                 glide.toValue = NSValue(caTransform3D: to)
                 glide.duration = 0.07                                         // a little longer than one reading
                 glide.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -2292,6 +2796,11 @@ final class AudioLevelTap {
         }
     }
 
+    /// Test hook "recordraw": 12 s of each band's raw loudness (dB, before any smoothing), so different
+    /// bar settings can be tried on the same music. Written to Island.noindex/raw.txt.
+    private var raw: [String]?
+    func recordRaw() { queue.async { self.raw = [] } }
+
     private func analyze(_ block: [Float]) {
         guard let fft else { return }
         analyses += 1
@@ -2323,12 +2832,24 @@ final class AudioLevelTap {
         let edges: [Double] = [40, 160, 500, 1_500, 4_500, 12_000]   // 5 bands: bass → treble
         let binHz = sampleRate / Double(n)
         var levels = [Float](repeating: 0, count: 5)
+        var dbs = [Float](repeating: 0, count: 5)
+        defer {
+            if raw != nil {
+                raw!.append((silent ? "1," : "0,") + dbs.map { String(format: "%.2f", $0) }.joined(separator: ","))
+                if raw!.count >= 1080 {                    // ~12 s at ~90 analyses a second
+                    try? raw!.joined(separator: "\n").write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/raw.txt"),
+                                                         atomically: true, encoding: .utf8)
+                    raw = nil
+                }
+            }
+        }
         for b in 0..<5 {
             let lo = max(1, Int(edges[b] / binHz)), hi = min(n / 2 - 1, max(lo + 1, Int(edges[b + 1] / binHz)))
             var sum: Float = 0
             vDSP_sve(Array(mags[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
             let energy = sqrt(sum / Float(hi - lo))
             let db = 20 * log10(energy + 1e-9)
+            dbs[b] = db
             var level: Float = 0
             if !silent {
                 // Loudness on a decibel scale inside a moving 28 dB window under the band's recent
@@ -2345,7 +2866,9 @@ final class AudioLevelTap {
             // Snappy rise, quick but visible fall. The treble bar (cymbals, hi-hats: very short, very
             // frequent sounds) moved twice as much per reading as the others and looked flickery, so it
             // rises and falls more gently.
-            let rise: Float = b == 4 ? 0.45 : 0.75, fall: Float = b == 4 ? 0.16 : 0.25
+            // The bass bar (long, sustained notes) fell slowly between kicks and moved least of all
+            // (2.8 vs ~4 a second), so it falls faster and bounces with the beat.
+            let rise: Float = b == 4 ? 0.55 : 0.8, fall: Float = b == 4 ? 0.24 : (b == 0 ? 0.5 : 0.38)
             smoothed[b] = level > smoothed[b] ? smoothed[b] + (level - smoothed[b]) * rise
                                               : smoothed[b] + (level - smoothed[b]) * fall
             levels[b] = smoothed[b]
@@ -4168,6 +4691,72 @@ func outputIsSilent() -> Bool {
     return false
 }
 
+/// Whether the current output is muted or at volume 0 (and when its delay or format changes), kept up to date by macOS's own change signals
+/// (mute, volume, another output chosen) instead of asking the device a few times a second: on AirPods
+/// each ask took ~1.7 ms, a sixth of Island's work while music played. Read `isSilent` freely.
+final class OutputSilence {
+    static let shared = OutputSilence()
+    private(set) var isSilent = false
+    var onChange: ((Bool) -> Void)?
+    /// The output's delay or format changed (AirPods switching to call mode and back).
+    var onFormat: (() -> Void)?
+    private var device = AudioObjectID(0)
+    private var listened: [AudioObjectPropertyAddress] = []
+    private var formatListened: [AudioObjectPropertyAddress] = []
+    private let listener: AudioObjectPropertyListenerBlock
+    private let formatListener: AudioObjectPropertyListenerBlock
+
+    private init() {
+        var me: OutputSilence?
+        listener = { _, _ in DispatchQueue.main.async { me?.recheck() } }
+        formatListener = { _, _ in DispatchQueue.main.async { me?.onFormat?() } }
+        me = self
+        var def = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &def, .main) { [weak self] _, _ in
+            self?.follow()
+        }
+        follow()
+    }
+
+    /// Listens to the current output's mute and volume (again after another output is chosen).
+    private func follow() {
+        for var a in listened { AudioObjectRemovePropertyListenerBlock(device, &a, nil, listener) }
+        for var a in formatListened { AudioObjectRemovePropertyListenerBlock(device, &a, nil, formatListener) }
+        listened = []; formatListened = []
+        device = defaultOutputID()
+        if device != 0 {
+            let out = kAudioDevicePropertyScopeOutput
+            for (sel, el) in [(kAudioDevicePropertyMute, kAudioObjectPropertyElementMain),
+                              (kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyElementMain),
+                              (kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyElementMain),
+                              (kAudioDevicePropertyVolumeScalar, AudioObjectPropertyElement(1))] {
+                var a = AudioObjectPropertyAddress(mSelector: sel, mScope: out, mElement: el)
+                if AudioObjectHasProperty(device, &a), AudioObjectAddPropertyListenerBlock(device, &a, nil, listener) == noErr {
+                    listened.append(a)
+                }
+            }
+            for (sel, scope) in [(kAudioDevicePropertyLatency, out), (kAudioDevicePropertySafetyOffset, out),
+                                 (kAudioDevicePropertyStreams, out), (kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal),
+                                 (kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal)] {
+                var a = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+                if AudioObjectHasProperty(device, &a), AudioObjectAddPropertyListenerBlock(device, &a, nil, formatListener) == noErr {
+                    formatListened.append(a)
+                }
+            }
+        }
+        recheck()
+    }
+
+    /// Reads it again (a change signal, another output, or the slow safety check every few seconds).
+    func recheck() {
+        let now = outputIsSilent()
+        guard now != isSilent else { return }
+        isSilent = now
+        onChange?(now)
+    }
+}
+
 func defaultOutputID() -> AudioObjectID {
     var id = AudioObjectID(0)
     _ = audioProperty(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, &id)
@@ -4508,6 +5097,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastOutputID = AudioObjectID(0)
     private var userPickedOutputAt = Date.distantPast
     /// Pause music when headphones disconnect, like iPhone (a setting in the settings window).
+    /// Settings: the ▶ beside an alert shows what it looks like (sample values; your own where Island
+    /// knows them). Shown even when that alert is switched off, so you can decide.
+    private func previewAlert(_ key: String) {
+        let pct = model.battery?.percent ?? 62
+        let n: Notice
+        switch key {
+        case "alertPower": n = Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "", trailing: "\(pct)%", trailingTint: .green)
+        case "alertLowBattery":
+            n = Notice(symbol: "battery.25percent", tint: .red, title: "Battery", subtitle: "",
+                       trailing: "\(lowBatteryLevels.first ?? 20)%", trailingTint: .red)
+        case "alertHeadphones": n = Notice(symbol: "headphones", tint: islandWhite, title: "Connected", subtitle: "Headphones", trailing: "80%", trailingTint: .green)
+        case "alertScreens": n = Notice(symbol: "ipad.landscape", tint: islandWhite, title: "iPad", subtitle: "", trailing: "Extended")
+        case "alertDrives": n = Notice(symbol: "externaldrive.fill", tint: islandWhite, title: "T7", subtitle: "", trailing: "412 GB Free", trailingTint: .gray)
+        case "alertStorage":
+            let gb = UserDefaults.standard.object(forKey: "storageLimit") as? Double ?? 10
+            n = Notice(symbol: "internaldrive.fill", tint: .orange, title: "Storage", subtitle: "",
+                       trailing: "\(String(format: "%g", gb * 0.84)) GB Free", trailingTint: .orange)
+        case "alertNetwork":
+            n = Notice(symbol: "wifi", tint: .green, title: "Online", subtitle: "",
+                       trailing: shortName(Self.wifiName() ?? "Wi-Fi", room: wingValueRoom, medium: true), trailingTint: islandWhite)
+        case "alertHot": n = Notice(symbol: "thermometer.high", tint: .orange, title: "Throttling", subtitle: "", trailing: "Overheating", trailingTint: .orange)
+        case "alertApps":
+            let icon = appIcon(atPath: "/Applications/Safari.app")
+            n = Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Installed", subtitle: "", trailing: "Safari",
+                       trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon)
+        case "alertClaude":
+            let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop").map { appIcon(atPath: $0.path) }
+            n = Notice(symbol: "asterisk", tint: islandWhite, title: "Claude", subtitle: "", trailing: "Done", leadingIcon: icon, isAppAlert: true)
+        default: return
+        }
+        show(n, for: 3)
+    }
+
+    /// Settings: Reset… — every setting back to how Island started. Clipboard copies are kept.
+    private func resetSettings() {
+        let d = UserDefaults.standard
+        let keys = ["showMusic", "liveBars", "songRing", "keyboardLightKeys", "hideFromSharing"]
+            + Array(SettingsWindow.flagKeys) + Array(SettingsWindow.choices.keys)
+        keys.forEach { d.removeObject(forKey: $0) }
+        model.showMusic = true; model.songRing = true; model.showDevices = true
+        refreshMusic(); updateAudioTap(); hideWindowsFromCapture(); updateClipboardKey(); showTasks()
+        forgetOldClips(); refreshDevices(force: true)
+    }
+
+    /// Settings: Alerts → Low battery levels ("20,10,5" unless changed).
+    private var lowBatteryLevels: [Int] {
+        let l = (UserDefaults.standard.string(forKey: "lowBatteryLevels") ?? "20,10,5").split(separator: ",").compactMap { Int($0) }
+        return l.isEmpty ? [20, 10, 5] : l
+    }
+    /// A switch in the settings window (all on unless turned off there): see SettingsWindow.flagRows.
+    private func allows(_ key: String) -> Bool {
+        func on(_ k: String) -> Bool { UserDefaults.standard.object(forKey: k) as? Bool ?? true }
+        return on(key) && (!key.hasPrefix("alert") || on("alertsAll"))      // All alerts off: every alert
+    }
     private var pauseOnDisconnect: Bool { UserDefaults.standard.object(forKey: "pauseOnDisconnect") as? Bool ?? true }
     private var pauseForOtherAudio: Bool { UserDefaults.standard.object(forKey: "pauseForOtherAudio") as? Bool ?? true }
     /// When each other app's sound started, and which starts were already handled.
@@ -4541,6 +5184,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Motion.follow()
+        NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.model.reduceMotion != Motion.reduced else { return }
+            self.model.reduceMotion = Motion.reduced
+        }
+        // Nothing left behind: test and debug outputs from a previous run go (only the app and its two
+        // commands live in Island.noindex). Test hooks write them again when asked.
+        if !UserDefaults.standard.bool(forKey: "debugLogs") {
+            let dir = NSHomeDirectory() + "/Library/Application Support/Island.noindex/"
+            for f in ["status.txt", "glide.txt", "levels.txt", "raw.txt", "case.log", "watchdog.log", "hover.log", "ring.log", "beatlog.txt"] {
+                try? FileManager.default.removeItem(atPath: dir + f)
+            }
+        }
         Watchdog.start()
         try? FileManager.default.removeItem(at: Self.dragFolder)     // a dragged picture left from last time
         let actions = IslandActions(
@@ -4630,6 +5286,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startSystemWatch()
         startHeadphoneWatch()
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
+        // Muted or at 0 (or back): the bars rest or wake at once, told by macOS rather than asked.
+        OutputSilence.shared.onChange = { [weak self] silent in
+            self?.macSilent = silent
+            WaveformDriver.shared.setSilent(silent)
+        }
+        OutputSilence.shared.onFormat = { [weak self] in
+            if self?.audioTap.isRunning == true { self?.audioTap.updateDelay() }
+        }
         updateOutputInfo()
         startMusicWatch()
         registerClipboardKey()
@@ -4780,11 +5444,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func announceScreenGone(_ l: ScreenLink) {
+        guard allows("alertScreens") else { return }
         showWhenFree(Notice(symbol: l.symbol, tint: islandWhite, title: Self.screenLabel(l), subtitle: "",
                     trailing: "Disconnected", trailingTint: .gray, scrollsLong: true), for: 3)
     }
 
     private func announceScreen(_ l: ScreenLink) {
+        guard allows("alertScreens") else { return }
         showWhenFree(Notice(symbol: l.symbol, tint: islandWhite, title: Self.screenLabel(l), subtitle: "",
                             trailing: l.mode, scrollsLong: true), for: 3)
         lastScreenAlert = "\(l.name) \(l.mode) at \(Date())"
@@ -4929,8 +5595,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func trackPointer() {
-        guard screen != nil else { return }
+        guard let screen else { return }
         let p = NSEvent.mouseLocation
+        // Far below the closed island with nothing pending (no hover, not lifted, not open): nothing can
+        // change, so skip working out the island's state and size (~17 times a second, most of the time).
+        // 150 pt: the closed island is never taller than the menu bar plus a little.
+        if p.y < screen.frame.maxY - 150, hoverSince == nil, leftSince == nil, !model.isOpen, !model.isLifted,
+           panel.ignoresMouseEvents, !hoverNeedsLeave {
+            if keyOpenUntil != .distantPast { keyOpenUntil = .distantPast }
+            if let m = outsideClickMonitor { NSEvent.removeMonitor(m); outsideClickMonitor = nil }
+            return
+        }
         let state = model.state
 
         let inside = islandRect(state).insetBy(dx: -6, dy: -6).contains(p)
@@ -4954,16 +5629,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             else if leftSince == nil { leftSince = Date() }
             else if !outputMenuOpen, !SongProgressView.dragging, Date() > holdOpenUntil, Date() > keyOpenUntil,
                     NSEvent.pressedMouseButtons & 1 == 0,       // dragging a row out: stays until it's dropped
-                    Date().timeIntervalSince(leftSince!) > 0.5 {
+                    closeDelay >= 0, Date().timeIntervalSince(leftSince!) > closeDelay {
                 model.expanded = false; leftSince = nil
             }
         case .idle, .compact:
             // React only after the pointer has rested here a moment; leaving reacts at once.
-            if inside {
+            if inside, hoverNeedsLeave {
+                // just closed by a click inside it: wait for the pointer to leave first
+            } else if inside {
                 if hoverSince == nil { hoverSince = Date(); debugHoverLog("enter") }
                 if !model.lifted, !model.videoFullScreen,
                    Date().timeIntervalSince(hoverSince!) >= hoverDelay { model.lifted = true }
             } else {
+                hoverNeedsLeave = false
                 if hoverSince != nil { debugHoverLog("leave") }
                 hoverSince = nil
                 if model.lifted { model.lifted = false }
@@ -4975,6 +5653,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var outsideClickMonitor: Any?
+    /// A click inside the island closed it (Settings, Siri, a clipboard row…): the pointer is still
+    /// resting on it, which would widen it again a second later. Resting counts again once it has left.
+    private var hoverNeedsLeave = false
+    /// Settings → General → Close the open island: seconds after the pointer leaves it (0.5 unless
+    /// changed); -1: only a click outside closes it.
+    private var closeDelay: Double { UserDefaults.standard.object(forKey: "closeDelay") as? Double ?? 0.5 }
+    private func closeAfterClick() {
+        model.expanded = false; leftSince = nil
+        hoverNeedsLeave = true; hoverSince = nil
+    }
 
     private func clickedOutside() {
         guard [.expanded, .clipboard].contains(model.state), !outputMenuOpen, !SongProgressView.dragging, Date() > holdOpenUntil,
@@ -5009,6 +5697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     /// A line in Island.noindex/case.log (the last 50): when a case went on its charger and what the ring did.
     private func caseLog(_ line: String) {
+        guard UserDefaults.standard.bool(forKey: "debugLogs") else { return }   // only for testing: nothing kept otherwise
         let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/case.log")
         let old = (try? String(contentsOf: url, encoding: .utf8))?.split(separator: "\n").suffix(49).joined(separator: "\n") ?? ""
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
@@ -5085,7 +5774,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private var fakeDevicesUntil = Date.distantPast    // ./test.sh devices:… holds off the real ones for 30 s
     private func refreshDevices(force: Bool = false) {
-        guard Date() > fakeDevicesUntil else { return }
+        guard Date() > fakeDevicesUntil, model.showDevices else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
         guard force || uptime - devicesReadAt > 5 else { return }   // opened again just now: keep it
         devicesReadAt = uptime
@@ -5336,8 +6025,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { me.toggleClipboardFromKey() }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
+        updateClipboardKey()
+    }
+
+    /// Settings: Clipboard → Shortcut (⌥V unless changed; Off: none). Called again when it changes.
+    func updateClipboardKey() {
+        if let k = hotKey { UnregisterEventHotKey(k); hotKey = nil }
+        let mods: Int
+        switch UserDefaults.standard.string(forKey: "clipShortcut") ?? "optV" {
+        case "off": hotKeyStatus = 0; return
+        case "ctrlOptV": mods = controlKey | optionKey
+        case "optCmdV": mods = optionKey | cmdKey
+        case "ctrlCmdV": mods = controlKey | cmdKey
+        default: mods = optionKey
+        }
         let id = EventHotKeyID(signature: OSType(0x49534C44), id: 2)   // 'ISLD'
-        hotKeyStatus = RegisterEventHotKey(UInt32(kVK_ANSI_V), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+        hotKeyStatus = RegisterEventHotKey(UInt32(kVK_ANSI_V), UInt32(mods), id, GetApplicationEventTarget(), 0, &hotKey)
     }
 
     /// ⌥V: opens the list (it stays a few seconds without the pointer on it), or closes it.
@@ -5379,7 +6082,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.activateFileViewerSelecting([f])     // a screenshot: its file in Finder
         default: return
         }
-        model.expanded = false; leftSince = nil
+        closeAfterClick()
     }
 
     /// "Forget copies after" (settings window): 15 min, 1 h or 8 h (default). Pinned items are kept.
@@ -5428,7 +6131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             list.insert(top, at: list.filter(\.pinned).count)
             model.clips = model.arrange(list)
         }
-        model.expanded = false; leftSince = nil
+        closeAfterClick()
         let quiet = model.liveNotice.map { !$0.opensClipboard } ?? false   // an alert is showing: leave it be
         // Island never takes focus, so the app you were typing in is still in front: press ⌘V there.
         // That needs Accessibility permission; without it, it's just copied ("⌘V to Paste").
@@ -5472,7 +6175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clipCount: { [weak self] in self?.model.clips.count ?? 0 })
 
     @objc private func openSettings() {
-        model.expanded = false; leftSince = nil
+        closeAfterClick()
         settingsWindow.show()
     }
 
@@ -5490,6 +6193,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshMusic(); updateAudioTap()
         case ("liveBars", "1"), ("liveBars", "0"):
             d.set(value == "1", forKey: "liveBars"); updateAudioTap()
+        case ("songRing", "1"), ("songRing", "0"):
+            d.set(value == "1", forKey: "songRing"); model.songRing = value == "1"
+        case (let k, let v) where ["clipLimit", "clipShortcut", "alertExtra", "lowBatteryLevels", "storageLimit"].contains(k)
+                                   && SettingsWindow.choices[k]?.contains(where: { $0.1 == v }) == true:
+            if SettingsWindow.numberChoices.contains(k) { d.set(Double(v) ?? 0, forKey: k) } else { d.set(v, forKey: k) }
+            switch k {
+            case "clipShortcut": updateClipboardKey()
+            case "clipLimit": model.clips = model.arrange(model.clips)      // fewer: the oldest go now
+            default: break
+            }
+        case ("closeDelay", let v) where Double(v).map { $0 == -1 || SettingsWindow.customRange["closeDelay"]!.contains($0) } == true:
+            d.set(Double(v)!, forKey: "closeDelay")
+        case ("preview", let k):
+            previewAlert(k)
+        case ("reset", "1"):
+            resetSettings()
+        case (let k, "1"), (let k, "0") where SettingsWindow.flagKeys.contains(k):
+            d.set(value == "1", forKey: k)
+            switch k {
+            case "showDevices":
+                model.showDevices = value == "1"
+                if value == "1" { refreshDevices(force: true) } else { model.devices = [] }
+            case "showDownloads": if value == "0" { model.download = nil }    // back with the next change
+            case "showCopies": showTasks()
+            case "pauseForOtherAudio": if value == "0" { stopLoudnessProbes() }
+            default: break
+            }
         case ("clipForget", "900"), ("clipForget", "3600"), ("clipForget", "28800"):
             d.set(Double(value) ?? 28800, forKey: "clipForget"); forgetOldClips()
         case ("hoverDelay", "0.5"), ("hoverDelay", "1"), ("hoverDelay", "1.5"), ("hoverDelay", "2"):
@@ -5626,7 +6356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Siri
 
     private func openSiri() {
-        model.expanded = false
+        closeAfterClick()
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Siri.app"),
                                            configuration: .init())
     }
@@ -5654,10 +6384,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // an AirPod going into its case or out. macOS sends no signal for these, so only looking catches
         // them (under 1 ms a look; the full read runs only when something changed). Four times a second
         // was tried: no quicker to see, since macOS itself is late to know.
-        checkAirPodParts()
+        // Only while they can matter: Bluetooth headphones are the sound output, a case was seen at the
+        // last look, or the island is open. Otherwise a look every 10 s (a case lid opened nearby).
+        if lastOutputBluetooth || !caseWasCharging.isEmpty || model.expanded || ticks % 10 == 0 { checkAirPodParts() }
         // Listener couldn't start (player not making sound yet): retry every 3 s while music plays.
-        // AirPods in call mode (an app using their microphone): same output, different delay.
-        if audioTap.isRunning { audioTap.updateDelay() }
+        // AirPods in call mode (an app using their microphone): same output, different delay. macOS
+        // signals a change of the output's delay or format (OutputSilence.onFormat); this look every
+        // 5 s is the safety net if it doesn't.
+        if audioTap.isRunning, ticks % 5 == 0 { audioTap.updateDelay() }
+        // Mute/volume: macOS signals every change; a look every 5 s while the bars listen is only a
+        // safety net for a device that doesn't (~1.7 ms on AirPods, vs ~4 looks a second before).
+        if audioTap.isRunning, ticks % 5 == 0 { OutputSilence.shared.recheck() }
         if !audioTap.isRunning, ticks % 3 == 0, liveBars, model.nowPlaying?.isPlaying == true { updateAudioTap() }
 
         // A tap that gets no audio at all never calls levelsArrived; watch for that here.
@@ -5725,9 +6462,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let bundle = np.app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
         if !audioTap.isRunning {                     // fresh start: give it time
             lastLevelsAt = Date(); silentSince = nil; heardMusic = false
-            levelCount = 0; macSilent = outputIsSilent()   // first readings already know the Mac is at 0
+            levelCount = 0; macSilent = OutputSilence.shared.isSilent   // first readings already know the Mac is at 0
         }
-        WaveformDriver.shared.setSilent(outputIsSilent())
+        WaveformDriver.shared.setSilent(OutputSilence.shared.isSilent)
         if !audioTap.start(bundleID: bundle) { WaveformDriver.shared.setLive(false) }
     }
 
@@ -5756,9 +6493,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastLevels = levels
         lastLevelsAt = Date()
         // The listener hears Spotify before the Mac's volume is applied: if the Mac is muted or at
-        // 0 you hear nothing, so the bars rest too (checked a few times a second, not every reading).
+        // 0 you hear nothing, so the bars rest too (OutputSilence follows mute and volume as they change).
         levelCount += 1
-        if levelCount % 8 == 0 { macSilent = outputIsSilent(); WaveformDriver.shared.setSilent(macSilent) }
+        macSilent = OutputSilence.shared.isSilent
         if macSilent { WaveformDriver.shared.setLive(true); WaveformDriver.shared.show([0, 0, 0, 0, 0]); return }
         if levels.contains(where: { $0 > 0.02 }) {
             silentSince = nil
@@ -5858,6 +6595,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func show(_ n: Notice, for seconds: Double) {
         var seconds = seconds
+        // Settings: Alert time (+2 or +4 s) for alerts, not the quick 1.5 s clipboard notes.
+        if seconds >= 3 { seconds += UserDefaults.standard.object(forKey: "alertExtra") as? Double ?? 0 }
         if n.scrollsLong {        // a long name: up until it has scrolled round once, then 1.5 s more
             seconds = max(seconds, ScrollingName.neededTime(n.title, room: model.noticeWing - 9 - 22 - 6, medium: false),
                           ScrollingName.neededTime(n.trailing, room: model.noticeWing - 12, medium: true))
@@ -5905,12 +6644,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startDownloadWatch() {
         downloads.onChange = { [weak self] d in
             guard let self else { return }
+            let d = self.allows("showDownloads") ? d : nil      // settings: Downloads off
             if self.downloadFinishing { self.pendingDownload = .some(d); return }   // let the ring close first
             if d == nil, let last = self.model.download { self.lastDownload = last; self.lastDownloadGone = Date() }
             if self.model.download != d { self.model.download = d }
         }
         downloads.onFinished = { [weak self] name in
-            guard let self else { return }
+            guard let self, self.allows("showDownloads") else { return }
             // Close the ring: fill it to 100% for a moment, then show "Downloaded ✓".
             // Safari removes its download a moment before the finished file appears: use what was showing.
             let recent = Date().timeIntervalSince(self.lastDownloadGone) < 3 ? self.lastDownload : nil
@@ -5984,6 +6724,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let symbolName = (d["symbol"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "bolt.fill"
             let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) != nil ? symbolName : "bolt.fill"
             switch action {
+            case "settings":                                  // island settings (Terminal)
+                self.settingsWindow.show()
+                return
             case "alert":
                 self.appAlert(title: title, detail: d["detail"] as? String ?? "", symbol: symbol,
                               app: (d["app"] as? String).flatMap { $0.isEmpty ? nil : $0 },
@@ -6015,6 +6758,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func lowPowerChanged() {
+        guard allows("alertPower") else { return }
         let on = ProcessInfo.processInfo.isLowPowerModeEnabled
         show(Notice(symbol: on ? "battery.25percent" : "battery.100percent", tint: on ? .yellow : islandWhite,
                     title: "Low Power", subtitle: "", trailing: on ? "On" : "Off",
@@ -6051,6 +6795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Orange: "Throttling · Brave" (macOS is slowing the Mac; the app working it hardest).
                 // Red: "Hot · Brave". With no app using the CPU the right side says "Overheating".
                 // The app's name is in the app's colour, like Paused and Resume.
+                guard self.allows("alertHot") else { return }
                 self.show(Notice(symbol: "thermometer.high", tint: tint, title: critical ? "Hot" : "Throttling", subtitle: "",
                                  trailing: top.map { shortName($0.0, room: wingValueRoom, medium: true) } ?? "Overheating",
                                  trailingTint: icon.map { Color(nsColor: appColor(for: $0)) } ?? (top == nil ? tint : islandWhite),
@@ -6165,6 +6910,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func announceInstalled(_ path: String) {
+        guard allows("alertApps") else { return }
         let info = Self.appInfo(path)
         let name = (info["CFBundleDisplayName"] as? String)
             ?? FileManager.default.displayName(atPath: path).replacingOccurrences(of: ".app", with: "")
@@ -6208,7 +6954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let total = Int64(st.f_blocks) * block
         var free = Int64(st.f_bavail) * block
         let readOnly = st.f_flags & UInt32(MNT_RDONLY) != 0
-        if finder || !readOnly && free < min(15_000_000_000, total * 15 / 100),   // near a limit (the re-arm level)
+        if finder || !readOnly && free < storageLimits(total).low * 3 / 2,   // near a limit (the re-arm level)
            let important = (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
                .volumeAvailableCapacityForImportantUsage, important > 0 {   // 0: the disk doesn't report it (exFAT…)
             free = important
@@ -6219,7 +6965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 0 fine, 1 almost full (orange), 2 very nearly full (red). Limits shrink for drives under 100 GB.
     static func fullness(_ s: (free: Int64, total: Int64, readOnly: Bool)) -> Int {
         if s.readOnly { return 0 }
-        let low = min(10_000_000_000, s.total / 10), veryLow = min(3_000_000_000, s.total * 3 / 100)
+        let (low, veryLow) = storageLimits(s.total)
         return s.free < veryLow ? 2 : s.free < low ? 1 : 0
     }
 
@@ -6254,7 +7000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func diskChecked(_ d: (path: String, label: String, symbol: String), _ s: (free: Int64, total: Int64, readOnly: Bool)) {
         var told = diskTold[d.path] ?? 0
-        let low = min(10_000_000_000, s.total / 10), veryLow = min(3_000_000_000, s.total * 3 / 100)
+        let (low, veryLow) = storageLimits(s.total)
         if s.free >= low * 3 / 2 { told = 0 } else if s.free >= veryLow * 3 / 2 { told = min(told, 1) }   // room again
         let level = Self.fullness(s)
         defer { diskTold[d.path] = max(told, level) }
@@ -6264,6 +7010,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let n = Notice(symbol: d.symbol, tint: tint, title: d.label, subtitle: "",
                        trailing: "\(Self.bytes(max(s.free, 0))) Free", trailingTint: tint,
                        opensApp: Self.storageSettings, urgent: veryFull, scrollsLong: d.path != Self.macDisk)
+        guard allows("alertStorage") else { return }
         if veryFull { show(n, for: 6) } else { showWhenFree(n, for: 4) }
     }
 
@@ -6283,7 +7030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toldFullIn = d.bool(forKey: "toldFullIn")
             toldCharged = d.bool(forKey: "toldCharged"); toldPaused = d.bool(forKey: "toldPaused")
         } else {
-            pluggedAt = .distantPast
+            forgetCharging()
         }
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         powerSource = IOPSNotificationCreateRunLoopSource({ ctx in
@@ -6307,20 +7054,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if b.onAC && !old.onAC {
             pluggedAt = Date(); toldFullIn = false; toldPaused = false; toldCharged = false; notChargingSince = nil
             // Right after plugging in macOS often still says "not charging", so don't guess.
-            show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
-                        trailing: "\(b.percent)%", trailingTint: .green), for: 3)
+            if allows("alertPower") { show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
+                        trailing: "\(b.percent)%", trailingTint: .green), for: 3) }
         } else if !b.onAC && old.onAC {
-            show(Notice(symbol: batterySymbol(b), tint: islandWhite, title: "On Battery", subtitle: "",
-                        trailing: "\(b.percent)%"), for: 3)
-        } else if !b.onAC, [20, 10, 5].contains(where: { old.percent > $0 && b.percent <= $0 }) {
-            show(Notice(symbol: "battery.25percent", tint: .red, title: "Battery",
-                        subtitle: "", trailing: "\(b.percent)%", trailingTint: .red, urgent: true), for: 6)
+            forgetCharging()
+            if allows("alertPower") { show(Notice(symbol: batterySymbol(b), tint: islandWhite, title: "On Battery", subtitle: "",
+                        trailing: "\(b.percent)%"), for: 3) }
+        } else if !b.onAC, lowBatteryLevels.contains(where: { old.percent > $0 && b.percent <= $0 }) {
+            if allows("alertLowBattery") { show(Notice(symbol: "battery.25percent", tint: .red, title: "Battery",
+                        subtitle: "", trailing: "\(b.percent)%", trailingTint: .red, urgent: true), for: 6) }
         } else if b.onAC, b.percent >= 100, old.percent < 100, !toldCharged {
             // Once per plug-in: left on the charger, macOS lets the battery slip to 99% and tops it up
             // again and again, which would announce "Charged" each time.
             toldCharged = true
-            show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Charged", subtitle: "",
-                        trailing: "100%", trailingTint: .green), for: 3)
+            if allows("alertPower") { show(Notice(symbol: "battery.100percent.bolt", tint: .green, title: "Charged", subtitle: "",
+                        trailing: "100%", trailingTint: .green), for: 3) }
         }
     }
 
@@ -6340,6 +7088,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `iconApp`: whose icon to show when it isn't the app a click opens (Claude's icon on an alert
     /// from Claude Code running in Terminal). Without the app's icon, the SF Symbol shows instead.
     private func appAlert(title: String, detail: String, symbol: String, app: String?, iconApp: String? = nil) {
+        guard allows("alertClaude") else { return }
         if let app, NSWorkspace.shared.frontmostApplication?.bundleIdentifier == app { return }
         let icon = (iconApp ?? app).flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.map { appIcon(atPath: $0.path) }
         // "Waiting" (Claude Code asking your permission; was "Needs You", still understood): orange,
@@ -6363,8 +7112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let backups = BackupWatcher()
     private let netMonitor = NWPathMonitor()
     private let locator = CLLocationManager()
-    private var copyTask: SystemTask? { didSet { model.task = copyTask ?? backupTask } }
-    private var backupTask: SystemTask? { didSet { model.task = copyTask ?? backupTask } }
+    private var copyTask: SystemTask? { didSet { showTasks() } }
+    private var backupTask: SystemTask? { didSet { showTasks() } }
+    /// Settings: Copies and backups off → no ring and no "Copied" / "Backup · Done".
+    private func showTasks() { model.task = allows("showCopies") ? copyTask ?? backupTask : nil }
 
     private func startSystemWatch() {
         AppIcons.shared.start()
@@ -6379,6 +7130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if locator.authorizationStatus == .notDetermined { locator.requestWhenInUseAuthorization() }
         copies.onChange = { [weak self] t in self?.copyTask = t }
         copies.onFinished = { [weak self] dest in
+            guard self?.allows("showCopies") == true else { return }
             self?.showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Copied", subtitle: "",
                               trailing: shortName(dest, room: wingValueRoom, medium: true), trailingTint: islandWhite,
                               scrollsLong: true), for: 3)
@@ -6387,6 +7139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         drives.onMount = { [weak self] label, free, symbol, path in
             guard let self else { return }
             let announce = { (free: Int64?, level: Int) in
+                guard self.allows("alertDrives") else { return }
                 self.showWhenFree(Notice(symbol: symbol, tint: islandWhite, title: label, subtitle: "",
                                   trailing: free.map { "\(Self.bytes($0)) Free" } ?? "Connected",
                                   trailingTint: level == 2 ? .red : level == 1 ? .orange : .gray,
@@ -6414,11 +7167,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                            tint: ejected ? islandWhite : .orange, title: name,
                            subtitle: "", trailing: ejected ? "Ejected" : "Not Ejected",
                            trailingTint: ejected ? .green : .orange, urgent: !ejected, scrollsLong: true)
+            guard self?.allows("alertDrives") == true else { return }
             if ejected { self?.showWhenFree(n, for: 3) } else { self?.show(n, for: 4) }
         }
         drives.start()
         backups.onChange = { [weak self] t in self?.backupTask = t }
         backups.onFinished = { [weak self] in
+            guard self?.allows("showCopies") == true else { return }
             self?.showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Backup", subtitle: "",
                               trailing: "Done", trailingTint: islandWhite), for: 3)
         }
@@ -6482,7 +7237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let was = self.lastWifi
             self.lastWifi = name
             guard let was, was != name, !self.netHotspot,
-                  Date().timeIntervalSince(self.toldOnlineAt) > 3 else { return }
+                  Date().timeIntervalSince(self.toldOnlineAt) > 3, self.allows("alertNetwork") else { return }
             self.showWhenFree(Notice(symbol: "wifi", tint: .green, title: "Online", subtitle: "",
                                      trailing: shortName(name, room: wingValueRoom, medium: true),
                                      trailingTint: islandWhite, scrollsLong: true), for: 3)
@@ -6499,6 +7254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.netOnline == false, Date().timeIntervalSince(self.wokeAt) > 20 else { return }
                 self.toldOffline = true
+                guard self.allows("alertNetwork") else { return }
                 self.showWhenFree(Notice(symbol: "wifi.slash", tint: .red, title: "Offline", subtitle: "",
                                  trailing: "No Internet", trailingTint: .gray), for: 4)
             }
@@ -6511,13 +7267,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 toldOnlineAt = Date()
                 // "Online · Home Wi-Fi": the network's name goes on the right, where a typical name fits
                 // the normal wing. Without Location access macOS hides the name: "Online · Wi-Fi".
-                showWhenFree(Notice(symbol: hotspot ? "personalhotspot" : "wifi", tint: .green, title: "Online",
+                if allows("alertNetwork") { showWhenFree(Notice(symbol: hotspot ? "personalhotspot" : "wifi", tint: .green, title: "Online",
                             subtitle: "", trailing: shortName(Self.wifiName() ?? kind, room: wingValueRoom, medium: true),
-                            trailingTint: islandWhite, scrollsLong: true), for: 3)
+                            trailingTint: islandWhite, scrollsLong: true), for: 3) }
                 return
             }
         }
-        if online, hotspot, !netHotspot {
+        if online, hotspot, !netHotspot, allows("alertNetwork") {
             let name = Self.wifiName()           // the iPhone's hotspot name ("Pavan's iPhone")
             showWhenFree(Notice(symbol: "personalhotspot", tint: .green, title: "Hotspot", subtitle: "",
                         trailing: shortName(name ?? "Connected", room: wingValueRoom, medium: true),
@@ -6548,14 +7304,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         didSet { UserDefaults.standard.set(toldPaused, forKey: "toldPaused") }
     }
     private var notChargingSince: Date?
+    /// Off the charger: what Island kept about this plug-in (for a restart while plugged in) is gone.
+    private func forgetCharging() {
+        ["pluggedAt", "toldFullIn", "toldCharged", "toldPaused"].forEach { UserDefaults.standard.removeObject(forKey: $0) }
+    }
 
     private func chargeFollowUp(_ b: BatteryInfo) {
         guard b.onAC else { notChargingSince = nil; return }
         let calm = model.liveNotice == nil || model.liveNotice?.opensClipboard == true
         if !toldFullIn, b.charging, let m = b.minutesToFull, Date().timeIntervalSince(pluggedAt) < 300, calm {
             toldFullIn = true
-            show(Notice(symbol: "bolt.fill", tint: .green, title: "Full In", subtitle: "",
-                        trailing: Self.duration(m), trailingTint: .green), for: 3)
+            if allows("alertPower") { show(Notice(symbol: "bolt.fill", tint: .green, title: "Full In", subtitle: "",
+                        trailing: Self.duration(m), trailingTint: .green), for: 3) }
         }
         if b.charging || b.percent >= 100 { notChargingSince = nil; return }
         let since = notChargingSince ?? Date()
@@ -6565,8 +7325,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            Date().timeIntervalSince(pluggedAt) >= 60, calm {
             toldPaused = true
             // "Charging · Paused 80%" fits the normal wings ("Charge Paused" would widen the island).
-            show(Notice(symbol: "pause.circle.fill", tint: .yellow, title: "Charging", subtitle: "",
-                        trailing: "Paused \(b.percent)%", trailingTint: .yellow), for: 4)
+            if allows("alertPower") { show(Notice(symbol: "pause.circle.fill", tint: .yellow, title: "Charging", subtitle: "",
+                        trailing: "Paused \(b.percent)%", trailingTint: .yellow), for: 4) }
         }
     }
 
@@ -6626,7 +7386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     n.trailing = "\(battery.lowest)%"
                     n.trailingTint = battery.lowest <= 20 ? .red : .green
                 }
-                self.show(n, for: 4)
+                if self.allows("alertHeadphones") { self.show(n, for: 4) }
             }
         }
     }
@@ -6882,7 +7642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let app = model.nowPlaying?.app else { return }
         let id = app == "Spotify" ? "com.spotify.client" : "com.apple.Music"
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
-        model.expanded = false
+        closeAfterClick()
         NSWorkspace.shared.openApplication(at: url, configuration: .init())
     }
 
@@ -6973,6 +7733,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch what {
         case "expand": expand()
         case "settings": settingsWindow.show()
+        case "reducemotion:on": Motion.override = true
+        case "reducemotion:off": Motion.override = false
+        case "reducemotion:real": Motion.override = nil
+        case "settings:end": settingsWindow.show(); settingsWindow.scrollTo(1)
+        case "settings:mid": settingsWindow.show(); settingsWindow.scrollTo(0.6)
+        case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 4 General
+        case _ where what.hasPrefix("setting:"): applySetting(String(what.dropFirst(8)))   // setting:<key>=<value>, as the settings window sends it
         case "freeze": Thread.sleep(forTimeInterval: 25)    // tests the watchdog: Island restarts itself
         case "capture:on": capturable = true; hideWindowsFromCapture()   // for test screenshots, until a restart
         case "capture:off": capturable = false; hideWindowsFromCapture()
@@ -7019,6 +7786,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "claudedone": appAlert(title: "Claude", detail: "Done", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "claudeneeds": appAlert(title: "Claude", detail: "Waiting", symbol: "asterisk", app: "com.anthropic.claudefordesktop.test", iconApp: "com.anthropic.claudefordesktop")
         case "drivemount": drives.onMount?("T7", 412_000_000_000, "externaldrive.fill", nil)
+        case "recordraw": audioTap.recordRaw()
+        case "glidecheck":   // appends to Island.noindex/glide.txt: worked-out bar heights vs drawn
+            let line = WaveformDriver.shared.glideCheck() + "\n"
+            let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/glide.txt")
+            if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
+            else { try? line.write(to: url, atomically: true, encoding: .utf8) }
         case _ where what.hasPrefix("casecharging"):   // casecharging[:<pct>]: the first device's case put on its charger (open island)
             let pct = Int(what.dropFirst(13)) ?? 45
             if let name = model.devices.first?.name { caseChargingAlert(name: name, percent: pct) }
