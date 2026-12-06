@@ -32,6 +32,8 @@ function send(msg) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender) => {
+  // The bars' readings: only from the tab Island follows.
+  if (msg.type === 'levels') { if (sender.tab && sender.tab.id === tab) send(msg); return; }
   if (msg.type !== 'state' || !sender.tab) return;
   const id = sender.tab.id;
   // Follow the playing tab; a paused tab only counts if it's the one already followed (or none is).

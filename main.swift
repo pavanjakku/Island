@@ -289,7 +289,9 @@ final class IslandModel: ObservableObject {
 
     var state: IslandState {
         if expanded { return showingClipboard ? .clipboard : .expanded }
-        if notice != nil { return .notice }
+        // A closing notice is already what comes next (the song, an activity): that fades in while the
+        // notice's text fades out, instead of waiting for the notice to be gone (~1 s with no song).
+        if notice != nil, !noticeClosing { return .notice }
         if primary != nil { return .compact }
         return .idle
     }
@@ -302,7 +304,6 @@ final class IslandModel: ObservableObject {
             if showsSongPeek { return CGSize(width: notchWidth + hoverWing * 2, height: notchHeight + lift.1) }
             return CGSize(width: notchWidth + activeWing * 2 + lift.0, height: notchHeight + lift.1)
         case .notice:
-            if noticeClosing { return size(for: primary != nil ? .compact : .idle) }   // closing to that
             return CGSize(width: notchWidth + noticeWing * 2, height: notchHeight)
         case .expanded:
             // No music app running (or stopped): no music card, just the clipboard button and Siri.
@@ -1323,7 +1324,9 @@ struct IslandView: View {
                     }
                     .buttonStyle(PressFade())
                     .help("Open \(p.app)")
-                    .padding(.leading, -7.5)          // the icon's own transparent margin, too
+                    // Its tile starts level with the artwork and the elapsed time above (an icon's own
+                    // transparent margin taken off); 2 pt further left showed with a bright tile (Tunes).
+                    .padding(.leading, -5.5)
                     .frame(width: 38, alignment: .leading)
                     Spacer()
                     // Ambient: the same colour as the progress bar (the artwork's, mixed with white so
@@ -1925,7 +1928,16 @@ final class ElapsedLabelView: NSView {
     }
 }
 
-final class SongProgressView: NSView {
+/// Passes "a glint pass ended" on without keeping the view alive: an animation holds its delegate
+/// strongly, so a view thrown away while its glint ran (the island opened or closed) stayed alive and
+/// kept starting new passes out of sight.
+final class GlintPassEnd: NSObject, CAAnimationDelegate {
+    private weak var target: CAAnimationDelegate?
+    init(_ target: CAAnimationDelegate) { self.target = target }
+    func animationDidStop(_ anim: CAAnimation, finished: Bool) { target?.animationDidStop?(anim, finished: finished) }
+}
+
+final class SongProgressView: NSView, CAAnimationDelegate {
     private var motionWatch: NSObjectProtocol?      // Reduce Motion changes; let go with the view
     deinit { if let motionWatch { NotificationCenter.default.removeObserver(motionWatch) } }
     private let track = CALayer(), glow = CALayer(), fill = CALayer(), gradient = CAGradientLayer()
@@ -2088,32 +2100,112 @@ final class SongProgressView: NSView {
         knob.shadowColor = tint.cgColor
     }
 
-    /// The sweep (every 2.4 s across the bar, visible only over the filled part) and the breathing
-    /// handle run only while the song plays.
-    private func updateMotion() {
-        sweep.removeAllAnimations()
-        knob.removeAnimation(forKey: "breathe"); knob.removeAnimation(forKey: "halo")
-        sweep.opacity = playing ? 1 : 0
-        knob.shadowRadius = 2
-        if Motion.reduced { sweep.opacity = 0 }             // Reduce Motion: a still bar and handle
-        guard playing, bounds.width > 0, !Motion.reduced else { return }
+    /// The glint runs along the played part of the bar only (to just past the handle), then again;
+    /// none while the played part is shorter than the glint. With the breathing handle it runs only
+    /// while the song plays, eases in when the music starts (the glint fades in, the handle starts
+    /// breathing from its resting size) and eases out on pause; a layout leaves a running lap alone.
+    private var lapWait: DispatchWorkItem?
+    private func addLap() {
+        lapWait?.cancel(); lapWait = nil
+        let filled = fill.presentation()?.bounds.width ?? fill.bounds.width
+        guard filled >= 36 else {                             // shorter than the glint: look again in a second
+            let w = DispatchWorkItem { [weak self] in
+                guard let self, self.playing, self.window != nil, self.bounds.width > 0, !Motion.reduced,
+                      self.sweep.animation(forKey: "sweep") == nil else { return }
+                self.addLap()
+            }
+            lapWait = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: w)
+            return
+        }
         let move = CABasicAnimation(keyPath: "position.x")
         move.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-        move.fromValue = -18; move.toValue = bounds.width + 18
-        move.duration = 2.4; move.repeatCount = .infinity
-        sweep.add(move, forKey: "sweep")
-        let breathe = CABasicAnimation(keyPath: "transform.scale")
-        breathe.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-        breathe.fromValue = 0.88; breathe.toValue = 1.12
-        breathe.duration = 0.98; breathe.autoreverses = true; breathe.repeatCount = .infinity
-        breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        knob.add(breathe, forKey: "breathe")
-        let halo = CABasicAnimation(keyPath: "shadowRadius")
-        halo.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-        halo.fromValue = 1.5; halo.toValue = 4.5
-        halo.duration = 0.98; halo.autoreverses = true; halo.repeatCount = .infinity
-        halo.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        knob.add(halo, forKey: "halo")
+        move.fromValue = -18; move.toValue = filled + 18
+        // Each pass brightens as it sets off and dims as it arrives, at one steady speed (a soft start).
+        let shade = { (a: CGFloat) in [NSColor.clear.cgColor, NSColor(white: 1, alpha: a).cgColor, NSColor.clear.cgColor] }
+        let glow = CAKeyframeAnimation(keyPath: "colors")
+        glow.values = [shade(0), shade(0.7), shade(0.7), shade(0)]; glow.keyTimes = [0, 0.3, 0.75, 1]
+        let g = CAAnimationGroup(); g.animations = [move, glow]
+        g.duration = 3.0 * Double(filled + 36) / Double(max(bounds.width, 1) + 36)   // one speed (full width in 3 s): only the distance changes
+        g.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 20, preferred: 20)   // slow: 20 fps is smooth
+        g.delegate = GlintPassEnd(self)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        sweep.add(g, forKey: "sweep")
+        CATransaction.commit()
+    }
+    func animationDidStop(_ anim: CAAnimation, finished: Bool) {
+        guard finished, playing, window != nil, bounds.width > 0, !Motion.reduced, sweep.animation(forKey: "sweep") == nil else { return }
+        addLap()
+    }
+    /// Off screen (the island changed shape): no glint; back on screen: as the song is.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { lapWait?.cancel(); lapWait = nil; sweep.removeAnimation(forKey: "sweep") }
+        else { updateMotion() }
+    }
+    private var glintRunning: Bool { sweep.animation(forKey: "sweep") != nil || lapWait != nil }
+
+    private func updateMotion() {
+        let want = playing && bounds.width > 0 && !Motion.reduced
+        if Motion.reduced {                                 // Reduce Motion: a still bar and handle
+            lapWait?.cancel(); lapWait = nil
+            sweep.removeAllAnimations(); sweep.opacity = 0; knob.removeAllAnimations()
+            knob.shadowRadius = 2
+            return
+        }
+        if !want {
+            lapWait?.cancel(); lapWait = nil
+            guard sweep.animation(forKey: "sweep") != nil || knob.animation(forKey: "breathe") != nil else { sweep.opacity = 0; return }
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                guard let self, !self.playing else { return }
+                self.sweep.removeAnimation(forKey: "sweep")
+            }
+            CATransaction.setDisableActions(true)
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = sweep.presentation()?.opacity ?? 1; fade.toValue = 0; fade.duration = 0.35
+            sweep.opacity = 0; sweep.add(fade, forKey: "fade")
+            // The handle settles back to its resting size and halo instead of snapping there.
+            let scale = (knob.presentation()?.value(forKeyPath: "transform.scale") as? CGFloat) ?? 1
+            let radius = knob.presentation()?.shadowRadius ?? 2
+            knob.removeAnimation(forKey: "breathe"); knob.removeAnimation(forKey: "halo")
+            knob.shadowRadius = 2
+            let s1 = CABasicAnimation(keyPath: "transform.scale"); s1.fromValue = scale; s1.toValue = 1; s1.duration = 0.3
+            let h1 = CABasicAnimation(keyPath: "shadowRadius"); h1.fromValue = radius; h1.toValue = 2; h1.duration = 0.3
+            knob.add(s1, forKey: "settle"); knob.add(h1, forKey: "settleHalo")
+            CATransaction.commit()
+            return
+        }
+        let had = glintRunning
+        if !had { addLap() }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if !had || sweep.opacity != 1 {
+            let fadeIn = CABasicAnimation(keyPath: "opacity")
+            fadeIn.fromValue = had ? (sweep.presentation()?.opacity ?? 0) : 0; fadeIn.toValue = 1
+            fadeIn.duration = had ? 0.35 : 1.2
+            fadeIn.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            sweep.opacity = 1; sweep.add(fadeIn, forKey: "fade")
+        }
+        if knob.animation(forKey: "breathe") == nil {
+            knob.shadowRadius = 2
+            // Both start half way through their swing, where they match the resting handle (scale 1,
+            // halo ~3 pt), and grow from there: no jump on play.
+            let breathe = CABasicAnimation(keyPath: "transform.scale")
+            breathe.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+            breathe.fromValue = 0.88; breathe.toValue = 1.12
+            breathe.duration = 0.98; breathe.autoreverses = true; breathe.repeatCount = .infinity
+            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            breathe.timeOffset = 0.49
+            knob.add(breathe, forKey: "breathe")
+            let halo = CABasicAnimation(keyPath: "shadowRadius")
+            halo.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+            halo.fromValue = 1.5; halo.toValue = 4.5
+            halo.duration = 0.98; halo.autoreverses = true; halo.repeatCount = .infinity
+            halo.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            halo.timeOffset = 0.49
+            knob.add(halo, forKey: "halo")
+        }
+        CATransaction.commit()
     }
 }
 
@@ -2128,14 +2220,19 @@ struct SongRing: NSViewRepresentable {
     }
 }
 
-final class SongRingView: NSView {
+final class SongRingView: NSView, CAAnimationDelegate {
     private var motionWatch: NSObjectProtocol?      // Reduce Motion changes; let go with the view
     deinit { if let motionWatch { NotificationCenter.default.removeObserver(motionWatch) } }
     private let track = CAShapeLayer(), glow = CAShapeLayer(), shape = CAShapeLayer()
     private let filled = CALayer(), gradient = CAGradientLayer(), sweep = CAShapeLayer()
+    /// The played part flashing whiter with each bass hit, so the beat shows with any artwork colour
+    /// (a coloured halo alone was hard to see unless the colour was white).
+    private let beatFlash = CAShapeLayer()
     private var fraction = 0.0, playing = false, tint = NSColor.white, shown = false, glowLevel: CGFloat = -1
     /// Rings on screen, so the bars' readings can make their glow beat with the bass.
     private static let rings = NSHashTable<SongRingView>.weakObjects()
+    /// Rings still alive (for `./test.sh status`): ones thrown away must not linger.
+    static var alive: Int { rings.allObjects.count }
     private var anchorFraction = 0.0, anchorDate = Date.distantPast, songLength = 0.0, running = false
     static let line: CGFloat = 2
 
@@ -2153,9 +2250,12 @@ final class SongRingView: NSView {
         gradient.startPoint = CGPoint(x: 0.5, y: 0.5); gradient.endPoint = CGPoint(x: 0.57, y: 0.005)
         for l in [track, glow, shape, sweep] { l.lineWidth = Self.line; l.lineCap = .round }
         for l in [glow, shape] { l.strokeEnd = 0 }
+        sweep.strokeEnd = 0                                    // between laps: nothing (laps are animations)
         motionWatch = NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in self?.updateMotion() }
         filled.mask = shape                                    // gradient and sweep show only over the filled part
-        filled.addSublayer(gradient); filled.addSublayer(sweep)
+        beatFlash.fillColor = nil; beatFlash.strokeColor = NSColor.white.cgColor
+        beatFlash.lineWidth = Self.line; beatFlash.lineCap = .round; beatFlash.opacity = 0
+        filled.addSublayer(gradient); filled.addSublayer(beatFlash); filled.addSublayer(sweep)
         [track, glow, filled].forEach { layer?.addSublayer($0) }
         Self.rings.add(self)
     }
@@ -2173,6 +2273,8 @@ final class SongRingView: NSView {
         // smooth, and changing the shadow itself each reading cost Island ~0.4–0.6% CPU.
         CATransaction.begin(); CATransaction.setDisableActions(true)
         glow.opacity = Float(0.25 + 0.75 * level)
+        // Only the strong part of a hit flashes: quiet bass leaves the ring its colour.
+        beatFlash.opacity = Float(max(0, level - 0.35) / 0.65 * 0.5)
         CATransaction.commit()
     }
 
@@ -2236,8 +2338,27 @@ final class SongRingView: NSView {
         glow.removeAnimation(forKey: "progress"); shape.removeAnimation(forKey: "progress")
     }
 
+    /// The bass glow's colour: the artwork's colour, lifted towards white (in linear light) until it's
+    /// clearly bright to the eye, keeping its hue. Pure reds and blues look dark on black, so their
+    /// glow barely showed its beat while a white one was plain to see.
+    static func glowTint(_ c: NSColor) -> NSColor {
+        guard let t = c.usingColorSpace(.sRGB) else { return c }
+        func lin(_ v: CGFloat) -> CGFloat { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        let lum = 0.2126 * lin(t.redComponent) + 0.7152 * lin(t.greenComponent) + 0.0722 * lin(t.blueComponent)
+        let target: CGFloat = 0.42
+        guard lum < target else { return t }
+        // Mixing with white in linear light: this much white brings it to the target.
+        let mix = (target - lum) / (1 - lum)
+        func up(_ v: CGFloat) -> CGFloat {
+            let l = lin(v) + mix * (1 - lin(v))
+            return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - 0.055
+        }
+        return NSColor(srgbRed: up(t.redComponent), green: up(t.greenComponent), blue: up(t.blueComponent), alpha: 1)
+    }
+
     private func recolour() {
-        glow.strokeColor = tint.cgColor; glow.shadowColor = tint.cgColor
+        let g = Self.glowTint(tint)
+        glow.strokeColor = g.cgColor; glow.shadowColor = g.cgColor
         // The conic gradient runs anticlockwise here (layers count y upwards): white first, so going
         // clockwise from 6 o'clock it's the artwork's colour flowing into white by the song's end.
         gradient.colors = [NSColor(white: 1, alpha: 0.95).cgColor, tint.withAlphaComponent(0.85).cgColor]
@@ -2247,7 +2368,11 @@ final class SongRingView: NSView {
         super.layout()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         let path = ringPath()
-        for l in [track, glow, shape, sweep] { l.frame = bounds; l.path = path }
+        for l in [track, glow, shape, sweep, beatFlash] { l.frame = bounds; l.path = path }
+        // The sweep goes round the ring twice in one path, so its bright stretch can cross 6 o'clock
+        // (where a lap starts and ends) at full length instead of shrinking to a dot and waiting there.
+        let twice = CGMutablePath(); twice.addPath(path); twice.addPath(path)
+        sweep.path = twice
         filled.frame = bounds; gradient.frame = bounds
         recolour()
         CATransaction.commit()
@@ -2258,28 +2383,99 @@ final class SongRingView: NSView {
         updateMotion()
     }
 
-    /// The sweep: a short bright stretch going round every 2.4 s, seen only over the filled part.
+    /// The glint: a short bright stretch running along the played part of the ring only, from just
+    /// before 6 o'clock to just past where the song is, then again. Nothing runs over the unplayed part,
+    /// and while the played part is shorter than the glint there's none (it would only be a dot).
+    /// It fades in when the music starts and out on pause; a resize leaves a running lap alone.
+    private static let glintLength = 0.18                       // share of the ring
+    private var lapWait: DispatchWorkItem?
+
+    private func addLap() {
+        lapWait?.cancel(); lapWait = nil
+        let len = Self.glintLength
+        let f = Double(shape.presentation()?.strokeEnd ?? CGFloat(fraction))
+        guard f >= len else {
+            // Too short yet: look again in a second.
+            let w = DispatchWorkItem { [weak self] in
+                guard let self, self.playing, self.window != nil, self.bounds.width > 0, !Motion.reduced,
+                      self.sweep.animation(forKey: "sweep") == nil else { return }
+                self.addLap()
+            }
+            lapWait = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: w)
+            return
+        }
+        // The sweep's path goes round twice; ring position x (−1…1) is 0.5 + x/2 along it, so the glint
+        // can start just before 6 o'clock (hidden) and slide in.
+        func at(_ x: Double) -> Double { 0.5 + x / 2 }
+        let tail = CABasicAnimation(keyPath: "strokeStart"); tail.fromValue = at(-len); tail.toValue = at(f)
+        let head = CABasicAnimation(keyPath: "strokeEnd"); head.fromValue = at(0); head.toValue = at(f + len)
+        // Each pass brightens as it sets off and dims as it arrives, at one steady speed: a soft start
+        // (easing the movement instead made it creep out of 6 o'clock as a dot).
+        let glow = CAKeyframeAnimation(keyPath: "strokeColor")
+        let white = { (a: CGFloat) in NSColor(white: 1, alpha: a).cgColor }
+        glow.values = [white(0), white(0.7), white(0.7), white(0)]; glow.keyTimes = [0, 0.3, 0.75, 1]
+        let g = CAAnimationGroup(); g.animations = [tail, head, glow]
+        g.duration = 3.0 * (f + len) / (1 + len)               // one speed (a full lap in 3 s): only the distance changes
+        g.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 20, preferred: 20)   // slow: 20 fps is smooth
+        g.delegate = GlintPassEnd(self)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        sweep.add(g, forKey: "sweep")
+        CATransaction.commit()
+    }
+    func animationDidStop(_ anim: CAAnimation, finished: Bool) {
+        guard finished, playing, window != nil, bounds.width > 0, !Motion.reduced, sweep.animation(forKey: "sweep") == nil else { return }
+        addLap()
+    }
+    /// Off screen (the island changed shape): no glint; back on screen: as the song is.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { lapWait?.cancel(); lapWait = nil; sweep.removeAnimation(forKey: "sweep") }
+        else { updateMotion() }
+    }
+    private var glintRunning: Bool { sweep.animation(forKey: "sweep") != nil || lapWait != nil }
+
     private func updateMotion() {
-        sweep.removeAllAnimations()
-        sweep.opacity = playing ? 1 : 0
+        let wantSweep = playing && bounds.width > 0 && !Motion.reduced
         if !playing {
             glowLevel = -1
             CATransaction.begin(); CATransaction.setAnimationDuration(0.3)
-            glow.opacity = 0.5
+            glow.opacity = 0.5; beatFlash.opacity = 0
             CATransaction.commit()
         }
-        if Motion.reduced {                                  // Reduce Motion: no sweep, a steady glow
-            sweep.opacity = 0; glowLevel = -1
-            CATransaction.begin(); CATransaction.setDisableActions(true); glow.opacity = 0.5; CATransaction.commit()
+        if Motion.reduced {                                  // Reduce Motion: no glint, a steady glow
+            lapWait?.cancel(); lapWait = nil
+            sweep.removeAllAnimations(); sweep.opacity = 0; glowLevel = -1
+            CATransaction.begin(); CATransaction.setDisableActions(true); glow.opacity = 0.5; beatFlash.opacity = 0; CATransaction.commit()
+            return
         }
-        guard playing, bounds.width > 0, !Motion.reduced else { return }
-        let len: CGFloat = 0.18
-        let head = CABasicAnimation(keyPath: "strokeEnd"); head.fromValue = 0; head.toValue = 1 + len
-        let tail = CABasicAnimation(keyPath: "strokeStart"); tail.fromValue = -len; tail.toValue = 1
-        let g = CAAnimationGroup(); g.animations = [head, tail]
-        g.duration = 2.4; g.repeatCount = .infinity
-        g.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-        sweep.add(g, forKey: "sweep")
+        if !wantSweep {
+            lapWait?.cancel(); lapWait = nil
+            guard sweep.animation(forKey: "sweep") != nil, sweep.opacity != 0 else { sweep.opacity = 0; return }
+            // Fade out where it is, then stop the lap (unless the music started again meanwhile).
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                guard let self, !self.playing else { return }
+                self.sweep.removeAnimation(forKey: "sweep")
+            }
+            CATransaction.setDisableActions(true)
+            let out = CABasicAnimation(keyPath: "opacity")
+            out.fromValue = sweep.presentation()?.opacity ?? 1; out.toValue = 0; out.duration = 0.35
+            out.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            sweep.opacity = 0; sweep.add(out, forKey: "fade")
+            CATransaction.commit()
+            return
+        }
+        if glintRunning, sweep.opacity == 1 { return }       // already running: leave it
+        let had = glintRunning
+        if !had { addLap() }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        let fadeIn = CABasicAnimation(keyPath: "opacity")
+        fadeIn.fromValue = had ? (sweep.presentation()?.opacity ?? 0) : 0; fadeIn.toValue = 1
+        fadeIn.duration = had ? 0.35 : 1.2                   // a new start: brightens over its first pass
+        fadeIn.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        sweep.opacity = 1; sweep.add(fadeIn, forKey: "fade")
+        CATransaction.commit()
     }
 }
 
@@ -2351,7 +2547,8 @@ struct MusicBars: NSViewRepresentable {
         // Each move eases in and out, like a bar bouncing to the beat (not a slow drift).
         a.calculationMode = .linear                                  // recorded readings, played as they came
         a.timeOffset = 0                              // keep the bars in step, as recorded
-        a.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        // 20 frames a second (recorded at ~23): each frame of the island costs WindowServer a lot.
+        a.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 20, preferred: 20)
         a.isRemovedOnCompletion = false
         return a
     }
@@ -2508,16 +2705,18 @@ final class WaveformDriver {
     /// The Mac is muted or at volume 0: nothing can be heard, so the bars rest as still dots —
     /// also in the moment between pressing play and the listener starting (no idle bounce).
     private(set) var silent = false
+    /// How long a bar glides to a new reading: a little longer than the 33 ms between readings.
+    static let glideTime = 0.07
     /// Each bar's last glide (start height, end height, when it began), to know where it is on screen.
     private var glides: [ObjectIdentifier: (from: CGFloat, to: CGFloat, start: CFTimeInterval)] = [:]
 
-    /// The bar's height on screen now: along its 70 ms ease-out glide, or where it was set if something
+    /// The bar's height on screen now: along its ease-out glide, or where it was set if something
     /// else moved it since (resting, the idle loop).
     private func onScreenScale(_ bar: CALayer, at now: CFTimeInterval) -> CGFloat {
         let model = bar.transform.m22
         guard let g = glides[ObjectIdentifier(bar)], abs(g.to - model) < 0.0001,
               bar.animation(forKey: "glide") != nil else { return model }
-        let t = min(max((now - g.start) / 0.07, 0), 1)
+        let t = min(max((now - g.start) / Self.glideTime, 0), 1)
         let eased = 1 - (1 - t) * (1 - t)                // close to Core Animation's ease-out
         return g.from + (g.to - g.from) * CGFloat(eased)
     }
@@ -2567,8 +2766,9 @@ final class WaveformDriver {
         if let bass = levels.first { SongRingView.beat(bass) }
         let sets = visibleBars
         guard !sets.isEmpty else { return }
-        // Glide smoothly from where each bar is now to the new reading, at up to 60 fps. (A plain
-        // implicit glide ran at the display's full 120 Hz on ProMotion — costly; no glide looked jerky.)
+        // Glide smoothly from where each bar is now to the new reading, at up to 60 fps. (Without it,
+        // or capped at 30 fps or 20 readings a second, the bars looked jerky; a plain implicit glide ran
+        // at the display's full 120 Hz on ProMotion — costly.)
         let now = CACurrentMediaTime()
         // Bars come and go (open, closed, a new song): forget the glides of ones no longer shown.
         if glides.count > 40 {
@@ -2581,7 +2781,7 @@ final class WaveformDriver {
             for (i, bar) in bars.enumerated() where i < levels.count {
                 let scale = CGFloat(0.2 + 0.72 * min(max(levels[i], 0), 1))    // like Apple: ~20–92% of full height
                 // Where the bar is on screen right now, worked out from the glide Island last gave it
-                // (asking Core Animation, presentation(), for 5 bars 30 times a second was most of the
+                // (asking Core Animation, presentation(), for 5 bars each reading was most of the
                 // bars' cost). Under half a pixel of change (12 pt bar): not worth a redraw.
                 let from = onScreenScale(bar, at: now)
                 if abs(from - scale) < 0.025 { continue }
@@ -2591,7 +2791,7 @@ final class WaveformDriver {
                 let glide = CABasicAnimation(keyPath: "transform")
                 glide.fromValue = NSValue(caTransform3D: CATransform3DMakeScale(1, from, 1))
                 glide.toValue = NSValue(caTransform3D: to)
-                glide.duration = 0.07                                         // a little longer than one reading
+                glide.duration = Self.glideTime
                 glide.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 glide.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
                 bar.add(glide, forKey: "glide")
@@ -2666,7 +2866,17 @@ final class AudioLevelTap {
     /// switch to another device automatically (you chose live bars over that; use the
     /// "Move to iPhone" banner). ScreenCaptureKit avoided it but was removed: it keeps a screen
     /// capture running.
-    var isRunning: Bool { procID != nil }
+    var isRunning: Bool { procID != nil || fromTab }
+    /// YouTube Music in Brave: the bars come from the extension measuring that tab alone (other Brave
+    /// tabs don't move them). If its readings stop for a second, back to listening to all of Brave.
+    private(set) var fromTab = false
+    /// The tab's readings sit on another loudness scale than the tap's: on a switch, the bars' memory
+    /// of the recent loudest and the running average start again from the first reading (on `queue`).
+    private var scaleIsTab: Bool?
+    private var rescale = false
+    private func noteScale(tab: Bool) {
+        queue.sync { if self.scaleIsTab != tab { self.scaleIsTab = tab; self.rescale = true } }
+    }
     // Diagnostics for `./test.sh status`
     private(set) var callbacks = 0
     private(set) var lastShape = ""
@@ -2674,9 +2884,12 @@ final class AudioLevelTap {
 
     @discardableResult
     func start(bundleID: String) -> Bool {
-        if isRunning && self.bundleID == bundleID { return true }
+        let tab = bundleID == MusicPlayers.brave && BraveLink.shared.levelsFresh
+        if isRunning && self.bundleID == bundleID && fromTab == tab { return true }
         stop()
         self.bundleID = bundleID
+        if tab { return startFromTab() }
+        noteScale(tab: false)
 
         // Tap only the music app's own processes (e.g. Spotify + its helpers), so system
         // sounds don't move the bars. Fall back to all audio if they can't be found.
@@ -2756,6 +2969,7 @@ final class AudioLevelTap {
         aggregateID = AudioObjectID(kAudioObjectUnknown)
         if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
         tapID = AudioObjectID(kAudioObjectUnknown)
+        if fromTab { fromTab = false; BraveLink.shared.levelSink = nil }
         bundleID = nil
         queue.async {
             self.samples.removeAll()
@@ -2798,6 +3012,8 @@ final class AudioLevelTap {
     }
 
     /// The chunk's newest reading, if one is due (30 a second; a chunk early by under half its length counts).
+    /// Tried 20 to save WindowServer work (each frame of the island over the menu bar costs it a fixed,
+    /// large amount), but the bars looked jerky even with a glide: 30 it stays.
     private func sendIfDue() {
         let now = ProcessInfo.processInfo.systemUptime
         guard let display = pendingDisplay, now >= nextSend - 0.011 else { return }
@@ -2851,7 +3067,6 @@ final class AudioLevelTap {
         // Six bands, low → high, spaced like hearing (bass, low-mid, mid, upper-mid, presence, air).
         let edges: [Double] = [40, 160, 500, 1_500, 4_500, 12_000]   // 5 bands: bass → treble
         let binHz = sampleRate / Double(n)
-        var levels = [Float](repeating: 0, count: 5)
         var dbs = [Float](repeating: 0, count: 5)
         defer {
             if raw != nil {
@@ -2868,8 +3083,17 @@ final class AudioLevelTap {
             var sum: Float = 0
             vDSP_sve(Array(mags[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
             let energy = sqrt(sum / Float(hi - lo))
-            let db = 20 * log10(energy + 1e-9)
-            dbs[b] = db
+            dbs[b] = 20 * log10(energy + 1e-9)
+        }
+        process(dbs, silent: silent)
+    }
+
+    /// One reading's band loudness (dB) → the bars: the same for the tap and for the Brave tab's readings.
+    private func process(_ dbs: [Float], silent: Bool) {
+        if rescale, !silent { rescale = false; ceilingDB = dbs; averageDB = dbs }
+        var levels = [Float](repeating: 0, count: 5)
+        for b in 0..<5 {
+            let db = dbs[b]
             var level: Float = 0
             if !silent {
                 // Loudness on a decibel scale inside a moving 28 dB window under the band's recent
@@ -2897,6 +3121,35 @@ final class AudioLevelTap {
         // Bar order on screen.
         let order = [0, 1, 2, 3, 4]           // like Apple's: bass on the left, treble on the right
         pendingDisplay = order.map { levels[$0] }      // the newest; sent by sendIfDue() at ~30 a second
+    }
+
+    /// Bars from the Brave tab's own readings (BraveLink), no tap: nothing else Brave plays counts.
+    private func startFromTab() -> Bool {
+        noteScale(tab: true)
+        fromTab = true
+        startLog = "tab"
+        generation += 1
+        let gen = generation
+        queue.sync { self.queueGeneration = gen; self.lastDue = .now() }
+        updateDelay(force: true)
+        BraveLink.shared.levelSink = { [weak self] readings in
+            self?.queue.async {
+                guard let self, self.queueGeneration == gen else { return }
+                for r in readings where r.count == 6 {
+                    self.analyses += 1
+                    self.process(Array(r[1...]), silent: r[0] != 0)
+                }
+                self.sendIfDue()
+            }
+        }
+        return true
+    }
+
+    /// Tab readings started or stopped: switch between the tab and listening to all of Brave.
+    func checkSource() {
+        guard isRunning, let b = bundleID, b == MusicPlayers.brave,
+              BraveLink.shared.levelsFresh != fromTab else { return }
+        start(bundleID: b)
     }
 
     // MARK: Helpers
@@ -3062,7 +3315,7 @@ final class AppIcons: NSObject {
 }
 
 /// The music players Island shows. Spotify, Apple Music and Tunes (the web music app in
-/// ~/Claude Projects/Tunes: YouTube Music, Spotify web, SoundCloud…) are asked with AppleScript;
+/// ~/Claude Projects/Tunes: YouTube Music and Spotify on the web) are asked with AppleScript;
 /// YouTube Music playing in Brave is reported by the "Island for YouTube Music" extension (BraveLink).
 enum MusicPlayers {
     static let scripted: [(app: String, bundle: String)] = [("Spotify", "com.spotify.client"),
@@ -3109,6 +3362,19 @@ final class BraveLink {
 
     private var goneClear: DispatchWorkItem?
 
+    /// The tab's sound, measured by the extension: readings of [silent 0/1, 5 band dB], ~90 a second
+    /// in batches. Goes to the bars while they use the tab (main queue).
+    var levelSink: (([[Float]]) -> Void)?
+    private var levelsAt = Date.distantPast
+    /// Readings came in the last second (the tab plays and the extension can measure it).
+    var levelsFresh: Bool { Date().timeIntervalSince(levelsAt) < 1 }
+
+    private func levels(_ d: [String: Any]) {
+        guard let rows = d["r"] as? [[NSNumber]] else { return }
+        levelsAt = Date()
+        levelSink?(rows.map { $0.map(\.floatValue) })
+    }
+
     private init() {
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("local.island.ytmusic.state"), object: nil, queue: .main) { [weak self] n in
@@ -3126,6 +3392,7 @@ final class BraveLink {
     }
 
     private func update(_ d: [String: Any]) {
+        if d["type"] as? String == "levels" { levels(d); return }
         goneClear?.cancel(); goneClear = nil
         // The link closed: Brave puts the extension to sleep while a paused tab sits in the background,
         // and wakes it with the tab's next report (at least once a minute). Keep the song meanwhile;
@@ -3144,6 +3411,7 @@ final class BraveLink {
                   artwork: d["artwork"] as? String ?? "",
                   position: (d["position"] as? NSNumber)?.doubleValue ?? 0,
                   duration: (d["duration"] as? NSNumber)?.doubleValue ?? 0, at: now)
+        if new?.playing != true { levelsAt = .distantPast }     // not playing: no more readings come
         lock.lock(); let old = current; current = new; lock.unlock()
         var changed = (old == nil) != (new == nil)
         if let o = old, let n = new {
@@ -3711,6 +3979,10 @@ final class MediaWatcher {
     private var lastArtKey = ""
     /// Spotify artwork arrives separately (downloaded in the background), on the main queue.
     var onArtwork: ((NSImage?) -> Void)?
+    /// You started one player while another was playing: (the one you started, the others still playing).
+    /// Called on the main queue; Island pauses the others, like iPhone, and names the one it paused.
+    var onSwitched: ((String, [String]) -> Void)?
+    private var polledOnce = false
 
     private func run(_ source: String) -> NSAppleEventDescriptor? {
         let script = scripts[source] ?? NSAppleScript(source: source)
@@ -3763,6 +4035,12 @@ final class MediaWatcher {
                 ?? playing.first(where: { $0.app == self.lastActive }) ?? playing.first
                 ?? found.first(where: { $0.app == self.lastActive }) ?? found.first
             if let c = current, c.isPlaying { self.lastActive = c.app }
+            // A player that just started while others play (not at Island's own start: nothing "just" started then).
+            if self.polledOnce, let c = current, c.isPlaying, !self.wasPlaying.contains(c.app) {
+                let others = playing.map(\.app).filter { $0 != c.app }
+                if !others.isEmpty { DispatchQueue.main.async { self.onSwitched?(c.app, others) } }
+            }
+            self.polledOnce = true
             self.wasPlaying = Set(playing.map(\.app))
 
             // Artwork only when the track changes. nil = unchanged, .some(nil) = clear.
@@ -6584,6 +6862,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // signals a change of the output's delay or format (OutputSilence.onFormat); this look every
         // 5 s is the safety net if it doesn't.
         if audioTap.isRunning, ticks % 5 == 0 { audioTap.updateDelay() }
+        audioTap.checkSource()                   // YouTube Music in Brave: the tab's readings, or all of Brave
         // Mute/volume: macOS signals every change; a look every 5 s while the bars listen is only a
         // safety net for a device that doesn't (~1.7 ms on AirPods, vs ~4 looks a second before).
         if audioTap.isRunning, ticks % 5 == 0 { OutputSilence.shared.recheck() }
@@ -6620,6 +6899,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshMusic() {
         musicRefreshes += 1
         guard model.showMusic else { model.nowPlaying = nil; return }
+        if media.onSwitched == nil {
+            media.onSwitched = { [weak self] started, others in
+                guard let self, self.pauseForOtherAudio else { return }
+                for app in others { self.media.command("pause", app: app) }
+                // Names the player that was paused (the one you started is the one you hear now).
+                self.show(self.pausedNotice(others[0]), for: 3)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.refreshMusic() }
+            }
+        }
         if media.onArtwork == nil {
             media.onArtwork = { [weak self] art in
                 guard let self else { return }
@@ -7599,12 +7887,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return alive != 0
     }
 
-    /// Pauses Spotify/Apple Music when headphones disconnect, like iPhone.
+    /// "Paused · Spotify": every pause Island makes names the music player it paused, with its icon,
+    /// in that player's colour (YouTube Music in Brave as "YT Music" with Brave's icon, to fit).
+    private func pausedNotice(_ app: String, undoable: Bool = false) -> Notice {
+        let icon = playerIcon(app)
+        return Notice(symbol: "pause.circle.fill", tint: islandWhite, title: "Paused", subtitle: "",
+                      trailing: app == MusicPlayers.youTubeMusic ? "YT Music" : app,
+                      trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon, undoable: undoable)
+    }
+
+    /// Pauses the music when headphones disconnect, like iPhone.
     private func pauseForDisconnect(previous: String) {
         guard pauseOnDisconnect, let np = model.nowPlaying, np.isPlaying else { return }
         media.command("pause", app: np.app)
-        show(Notice(symbol: "pause.circle.fill", tint: islandWhite, title: "Paused", subtitle: previous,
-                    trailing: "Disconnected", trailingTint: .gray), for: 3)
+        show(pausedNotice(np.app), for: 3)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
     }
 
@@ -7743,9 +8039,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             media.command("pause", app: np.app)
             np.isPlaying = false
             model.nowPlaying = np               // paused now, not 0.4 s later: no second pause / notice
-            show(Notice(symbol: "pause.circle.fill", tint: islandWhite, title: "Paused", subtitle: "",
-                        trailing: OtherAudio.name(of: src), trailingTint: Color(nsColor: OtherAudio.color(of: src)),
-                        trailingIcon: OtherAudio.icon(of: src), undoable: true), for: 4)
+            show(pausedNotice(np.app, undoable: true), for: 4)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMusic() }
         }
     }
@@ -7914,7 +8208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Away (screen saver / locked / display asleep)
 
-    private var awayReasons: Set<Int> = []        // 0 screen saver, 1 locked, 2 display asleep
+    private var awayReasons: Set<Int> = []        // 0 screen saver, 1 locked, 2 display asleep, 9 test hook
     private var screenAway: Bool { !awayReasons.isEmpty }
 
     /// macOS doesn't always announce the end (a screen saver that quits or crashes, a missed
@@ -7936,7 +8230,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let was = screenAway
         if on { awayReasons.insert(reason) } else { awayReasons.remove(reason) }
         guard was != screenAway else { return }
-        panel.animator().alphaValue = screenAway ? 0 : 1
+        if screenAway {
+            // Fade out, then stop every animation in the island (bars, glint, ring): nobody sees them,
+            // but each frame would still cost WindowServer as much as a visible one.
+            NSAnimationContext.runAnimationGroup({ _ in panel.animator().alphaValue = 0 },
+                                                 completionHandler: { [weak self] in
+                guard let self, self.screenAway else { return }
+                self.freezeAnimations(true)
+            })
+        } else {
+            freezeAnimations(false)
+            panel.animator().alphaValue = 1
+        }
         if screenAway {
             audioTap.stop()                          // music bars stop listening
             stopLoudnessProbes()                     // video check stops listening
@@ -7945,6 +8250,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastLevelsAt = Date(); silentSince = nil
             updateAudioTap()                         // back: bars listen again if music plays
             refreshMusic()
+        }
+    }
+
+    /// Stops (or restarts) the clock of every animation in the island at once.
+    private var frozen = false
+    private func freezeAnimations(_ on: Bool) {
+        guard on != frozen, let layer = host.layer else { return }
+        frozen = on
+        if on {
+            let t = layer.convertTime(CACurrentMediaTime(), from: nil)
+            layer.speed = 0
+            layer.timeOffset = t
+        } else {
+            // Back on the real clock (not shifted by the time away): SwiftUI starts its animations at
+            // the real time, and on a shifted clock they waited that long before moving. The looping
+            // ones just carry on from a different point, which nobody can tell.
+            layer.speed = 1
+            layer.timeOffset = 0
         }
     }
 
@@ -8140,17 +8463,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let np = model.nowPlaying
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
             let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) "   // counts only, never contents
-            let text = clipCount + dl + posText + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = clipCount + dl + posText + "rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
         case _ where what.hasPrefix("pausedby:"):
-            // Preview: ./test.sh pausedby:/Applications/Stremio.app
-            let path = String(what.dropFirst(9))
-            let name = shortAppName(FileManager.default.displayName(atPath: path).replacingOccurrences(of: ".app", with: ""))
-            let icon = appIcon(atPath: path)
-            show(Notice(symbol: "pause.circle.fill", tint: islandWhite, title: "Paused", subtitle: "", trailing: name,
-                        trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon), for: 4)
+            // Preview: ./test.sh pausedby:Spotify (or Music, Tunes, YouTube Music); nothing is really paused
+            show(pausedNotice(String(what.dropFirst(9))), for: 4)
         case _ where what.hasPrefix("downloadfrom:"):
             // Preview: ./test.sh "downloadfrom:/Applications/Brave Browser.app"
             let icon = appIcon(atPath: String(what.dropFirst(13)))
@@ -8210,13 +8529,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? text.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt"),
                             atomically: true, encoding: .utf8)
         case "away": setAway(0, true)           // simulate the screen saver starting
+        case "away:on": setAway(9, true)        // away until "away:off" (not rechecked like the screen saver)
+        case "away:off": setAway(9, false)
         case "back": setAway(0, false)          // …and stopping
         case "nomusic": model.nowPlaying = nil           // preview: as if no music app is running
         case "hold": holdOpenUntil = Date().addingTimeInterval(4); expand()
-        case "samplemusic":                              // preview the player with a sample song (no app needed)
+        case "samplemusic", "samplemusic:playing":       // preview the player with a sample song (no app needed)
+            let playing = what.hasSuffix(":playing")      // shown as playing (ring, glint), nothing really plays
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 self.model.nowPlaying = NowPlaying(app: "Spotify", title: "Sample Song", artist: "Sample Artist",
-                                                   isPlaying: false, position: 72, duration: 200, fetchedAt: Date(),
+                                                   isPlaying: playing, position: 120, duration: 200, fetchedAt: Date(),
                                                    artworkURL: "")
             }
         case "recordlevels": recording = []
