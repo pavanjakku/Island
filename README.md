@@ -91,6 +91,35 @@ git pull
 ./uninstall.sh
 ```
 
+## Limitations
+
+Know these before you install.
+
+**Music apps**
+- **Only Spotify and Apple Music** show on the island (artwork, progress ring, live bars, controls). Since macOS 15.4, Apple no longer lets apps like Island read the Mac's shared "Now Playing" information, so Island asks each player directly, and only these two answer.
+- **Other players aren't shown:** YouTube or YouTube Music in a browser, Apollo Stream, VLC, IINA, TIDAL, Deezer, Podcasts and the rest. While Spotify or Apple Music plays, Island treats them as "other sound" and pauses your music ("Paused · VLC"). If you don't want that, turn off **Pause for other sound** in Settings → Music.
+- **The live bars need "System Audio Recording Only" permission.** While they listen, macOS shows its purple recording dot, and AirPods won't switch to your iPhone automatically during Mac music. Nothing is recorded or saved. Turn **Live music bars** off in Settings → Music to avoid both; the bars then loop an idle animation.
+
+**Things macOS keeps to Apple's own apps**
+- No answering phone calls or accepting AirDrop in the island, no other apps' Live Activities, and Siri opens as usual instead of inside the island.
+- No "pause alerts during Focus / Do Not Disturb": macOS doesn't let apps without an Apple-granted permission see whether a Focus is on.
+
+**Macs without a notch**
+- The drawn notch covers the middle of the menu bar, like a real notch: an app with many menus can have some of them underneath it.
+- Over full-screen apps it steps aside; only alerts and the island you open yourself show there.
+- Built and tested on a 14" MacBook Pro (Apple chip) with a notch. Macs without a notch and Intel Macs were checked by simulating them on that Mac, not on real hardware yet.
+
+**Everyday quirks**
+- With a very full menu bar, the wings beside the notch can cover part of a status icon while an activity shows.
+- ⌥V (the clipboard shortcut) takes over that key from other apps; on a US keyboard it normally types "√". Change or turn it off in Settings → Clipboard.
+- Island is hidden from screen sharing and screenshots, your own included. Turn that off in Settings → General if you want it in your pictures.
+- The clipboard history lives in memory only, so it's empty after a restart or an update.
+
+**Installing**
+- Needs **macOS 26 Tahoe or later**.
+- There's no ready-made app to download: you build it from source (step by step above). Downloaded apps need Apple's paid notarisation to open without warnings, and building it yourself avoids that.
+- The first build asks once for your Mac's login password, to make the signing certificate (see step 4).
+
 ---
 
 **Everything below is the full detail: how each part behaves, why, and how it was tested.**
