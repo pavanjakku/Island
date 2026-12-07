@@ -10,6 +10,7 @@
 
 import Cocoa
 import SwiftUI
+import Combine
 import IOKit
 import IOKit.ps
 import CoreAudio
@@ -707,6 +708,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ])
         return r
     }
+
+    /// The list changed (a copy, ✕, forgotten, cleared): Clear History follows while the window is open.
+    func clipsChanged(empty: Bool) { clear.isEnabled = !empty }
 
     // Shown again: something may have changed meanwhile (copies forgotten or added, a setting reset).
     func windowDidBecomeKey(_ notification: Notification) { refresh() }
@@ -1574,31 +1578,16 @@ struct ScrollingName: View {
             let travel = slot + Self.gap
             let duration = Double(travel / Self.speed)
             let fade = min(10, room / 6) / room
-            // Timed from when the alert slid in (frame by frame, only while it's on screen).
-            TimelineView(.animation) { ctx in
-                let t = min(max((ctx.date.timeIntervalSince(start) - Self.wait) / duration, 0), 1)
-                let eased = (1 - cos(.pi * t)) / 2                       // gentle start and stop, steady between
-                let moving = min(t * 12, 1) * min((1 - t) * 12, 1)       // 0 at rest, 1 while it glides
-                // A box exactly the wing's room (one line high); the name and its copy slide inside it.
-                Text(text).font(font).lineLimit(1).hidden()
-                    .frame(width: room, alignment: .leading)
-                    .overlay(alignment: .leading) {
-                        HStack(spacing: Self.gap) {
-                            Text(text).font(font).foregroundColor(color ?? islandWhite).lineLimit(1).fixedSize()
-                                .frame(width: slot, alignment: .leading)
-                            Text(text).font(font).foregroundColor(color ?? islandWhite).lineLimit(1).fixedSize()
-                                .frame(width: slot, alignment: .leading)
-                        }
-                        .fixedSize()
-                        .offset(x: -travel * eased)
-                    }
-                    .clipped()
-                    .mask(LinearGradient(stops: [.init(color: .black.opacity(1 - moving), location: 0),
-                                                 .init(color: .black, location: fade),
-                                                 .init(color: .black, location: 1 - fade),
-                                                 .init(color: .clear, location: 1)],
-                                         startPoint: .leading, endPoint: .trailing))
-            }
+            // A box exactly the wing's room (one line high); Core Animation slides the name and its
+            // copy inside it, timed from when the alert slid in. (A SwiftUI TimelineView redrew the
+            // whole island every frame: ~10% CPU and dropped frames while a name scrolled.)
+            Text(text).font(font).lineLimit(1).hidden()
+                .frame(width: room, alignment: .leading)
+                .overlay {
+                    ScrollingStrip(look: "\(text)|\(String(describing: color))", picture: { Text(text).font(font).foregroundColor(color ?? islandWhite)
+                                                             .lineLimit(1).fixedSize() },
+                                   slot: slot, travel: travel, duration: duration, fade: fade, start: start)
+                }
         }
     }
 
@@ -1607,6 +1596,97 @@ struct ScrollingName: View {
     static func neededTime(_ text: String, room: CGFloat, medium: Bool) -> Double {
         let width = wingTextWidth(text, medium: medium)
         return ceil(width) + 1 > room ? 0.05 + wait + Double((ceil(width) + 2 + gap) / speed) + rest : 0
+    }
+}
+
+/// The moving part of a ScrollingName, all Core Animation: rests on the name's start for `wait`,
+/// glides one slot + gap to the left (gentle start and stop), and the copy lands where the name began.
+/// The left edge fades only while it moves. Nothing is redrawn while it runs.
+struct ScrollingStrip<Picture: View>: NSViewRepresentable {
+    let look: String                      // the name and its colour: a new one is drawn when it changes
+    /// The name as SwiftUI draws it (CATextLayer draws text ~20% thinner), turned into a picture once.
+    @ViewBuilder let picture: () -> Picture
+    let slot: CGFloat
+    let travel: CGFloat
+    let duration: Double
+    let fade: CGFloat
+    let start: Date
+
+    final class Coordinator { var key = "" }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        v.wantsLayer = true
+        v.layer?.masksToBounds = true
+        let strip = CALayer()
+        for _ in 0..<2 {
+            let t = CALayer()
+            t.contentsGravity = .topLeft          // drawn from the top, as Text sits in the same box
+            strip.addSublayer(t)
+        }
+        v.layer?.addSublayer(strip)
+        let mask = CAGradientLayer()
+        mask.startPoint = CGPoint(x: 0, y: 0.5)
+        mask.endPoint = CGPoint(x: 1, y: 0.5)
+        v.layer?.mask = mask
+        return v
+    }
+
+    func updateNSView(_ v: NSView, context: Context) {
+        DispatchQueue.main.async { configure(v, context.coordinator) }   // after SwiftUI has sized the view
+    }
+
+    private func configure(_ v: NSView, _ c: Coordinator) {
+        guard let root = v.layer, let strip = root.sublayers?.first,
+              let first = strip.sublayers?.first, let copy = strip.sublayers?.last,
+              let mask = root.mask as? CAGradientLayer else { return }
+        let b = v.bounds
+        let key = "\(look)|\(slot)|\(b.width)x\(b.height)|\(start.timeIntervalSinceReferenceDate)"
+        guard b.width > 0, key != c.key else { return }
+        c.key = key
+
+        let scale = v.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let renderer = ImageRenderer(content: picture())
+        renderer.scale = scale
+        let image = renderer.cgImage
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        strip.removeAllAnimations(); mask.removeAllAnimations()
+        for layer in [first, copy] { layer.contents = image; layer.contentsScale = scale }
+        first.frame = CGRect(x: 0, y: 0, width: slot, height: b.height)
+        copy.frame = CGRect(x: travel, y: 0, width: slot, height: b.height)
+        strip.frame = CGRect(x: 0, y: 0, width: travel + slot, height: b.height)
+        mask.frame = b
+        let solid = NSColor.black.cgColor
+        mask.locations = [0, NSNumber(value: Double(fade)), NSNumber(value: Double(1 - fade)), 1]
+        mask.colors = [solid, solid, solid, NSColor.clear.cgColor]
+        CATransaction.commit()
+
+        // Starts `wait` after the alert slid in (already under way if the view was made late).
+        let begin = root.convertTime(CACurrentMediaTime(), from: nil)
+            + start.addingTimeInterval(ScrollingName.wait).timeIntervalSinceNow
+        let move = CABasicAnimation(keyPath: "transform.translation.x")
+        move.fromValue = 0
+        move.toValue = -travel
+        move.timingFunction = CAMediaTimingFunction(controlPoints: 0.37, 0, 0.63, 1)   // (1 - cos πt) / 2
+        move.duration = duration
+        move.beginTime = begin
+        move.fillMode = .both
+        move.isRemovedOnCompletion = false
+        strip.add(move, forKey: "scroll")
+
+        // The left edge fades in over the first 1/12 of the glide and back out over the last 1/12.
+        let edge = CAKeyframeAnimation(keyPath: "colors")
+        let soft = NSColor.clear.cgColor
+        edge.values = [[solid, solid, solid, soft], [soft, solid, solid, soft],
+                       [soft, solid, solid, soft], [solid, solid, solid, soft]]
+        edge.keyTimes = [0, NSNumber(value: 1.0 / 12), NSNumber(value: 11.0 / 12), 1]
+        edge.duration = duration
+        edge.beginTime = begin
+        edge.fillMode = .both
+        edge.isRemovedOnCompletion = false
+        mask.add(edge, forKey: "edge")
     }
 }
 
@@ -3999,7 +4079,9 @@ final class MediaWatcher {
     }
 
     private func query(app: String) -> NowPlaying? {
+        // "is running" first: a `tell` to a player that quit a moment ago would open it again.
         let src = """
+        if application "\(app)" is not running then return "stopped"
         tell application "\(app)"
             set s to player state as string
             if s is "stopped" then return "stopped"
@@ -4053,7 +4135,7 @@ final class MediaWatcher {
                 self.lastArtKey = key
                 if let c = current {
                     if c.app == "Music",
-                       let data = self.run("tell application \"Music\" to get raw data of artwork 1 of current track")?.data {
+                       let data = self.run("if application \"Music\" is running then tell application \"Music\" to return raw data of artwork 1 of current track")?.data {
                         art = .some(NSImage(data: data))
                     } else if c.app != "Music", let url = URL(string: c.artworkURL), ["https", "http"].contains(url.scheme?.lowercased() ?? "") {
                         // Download in the background so play/pause commands never wait on the network.
@@ -4080,7 +4162,7 @@ final class MediaWatcher {
     func playerVolume(app: String, _ done: @escaping (Int?) -> Void) {
         if app == MusicPlayers.youTubeMusic { DispatchQueue.main.async { done(nil) }; return }
         queue.async {
-            let v = self.run("tell application \"\(app)\" to sound volume")?.int32Value
+            let v = self.run("if application \"\(app)\" is running then tell application \"\(app)\" to return sound volume")?.int32Value
             DispatchQueue.main.async { done(v.map(Int.init)) }
         }
     }
@@ -4498,8 +4580,11 @@ final class BackupWatcher {
             }
             let configured = self.configured
             let status = configured ? Self.run(["status", "-X"]).flatMap(Self.parse) : nil
+            // Couldn't read it (tmutil timed out or failed): keep what's showing. Treating that as
+            // "not running" said "Backup · Done" mid-backup, then brought the ring back.
+            let unread = configured && status == nil
             DispatchQueue.main.async {
-                if Date() > self.fakeUntil { self.apply(status) }
+                if Date() > self.fakeUntil, !unread { self.apply(status) }
                 self.schedule(configured: configured)
             }
         }
@@ -5637,10 +5722,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// wake it). Set in the settings window (Peek after).
     private var hoverDelay: TimeInterval { UserDefaults.standard.object(forKey: "hoverDelay") as? Double ?? 1.0 }
     private var powerSource: CFRunLoopSource?
+    private var clipsWatch: AnyCancellable?          // keeps Settings' Clear History in step with the list
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Motion.follow()
+        clipsWatch = model.$clips.map(\.isEmpty).removeDuplicates().sink { [weak self] empty in
+            self?.settingsWindow.clipsChanged(empty: empty)
+        }
         NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.model.reduceMotion != Motion.reduced else { return }
             self.model.reduceMotion = Motion.reduced
@@ -6671,7 +6760,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if SettingsWindow.numberChoices.contains(k) { d.set(Double(v) ?? 0, forKey: k) } else { d.set(v, forKey: k) }
             switch k {
             case "clipShortcut": updateClipboardKey()
-            case "clipLimit": model.clips = model.arrange(model.clips)      // fewer: the oldest go now
+            case "clipLimit":                                                  // fewer: the oldest go now
+                let kept = model.arrange(model.clips)
+                let gone = model.clips.filter { c in !kept.contains { $0.id == c.id } }
+                // One that's gone can't still be pasted with ⌘V: the newest kept one goes on the clipboard.
+                let wasOnClipboard = gone.map { clipWatcher.clearIfCurrent($0) }.contains(true)
+                model.clips = kept
+                if wasOnClipboard { putNewestOnClipboard() }
             default: break
             }
         case ("closeDelay", let v) where Double(v).map { $0 == -1 || SettingsWindow.customRange["closeDelay"]!.contains($0) } == true:
@@ -6680,7 +6775,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             previewAlert(k)
         case ("reset", "1"):
             resetSettings()
-        case (let k, "1"), (let k, "0") where SettingsWindow.flagKeys.contains(k):
+        // (A `where` covers only the pattern just before it: both need one, or every "…=1" stops here.)
+        case (let k, "1") where SettingsWindow.flagKeys.contains(k), (let k, "0") where SettingsWindow.flagKeys.contains(k):
             d.set(value == "1", forKey: k)
             switch k {
             case "showDevices":
@@ -7088,6 +7184,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                           ScrollingName.neededTime(n.trailing, room: model.noticeWing - 12, medium: true))
         }
         if !n.urgent, waiting?.notice.id == n.id { waiting = nil }
+        // Plain news (Charging, On Battery, Low Power, Connected…) over a warning (Low Battery, Not
+        // Ejected, Claude · Waiting…): the warning comes back afterwards for the time it had left,
+        // instead of being lost.
+        if !n.urgent, let cur = model.liveNotice, cur.urgent, cur.id != n.id {
+            let left = noticeUntil.timeIntervalSinceNow
+            if left > 0.5 { queueBehind(cur, for: max(left, 2)) }
+        }
         model.noticeShownAt = .distantFuture      // its name rests on its start until it has slid in
         model.noticeShown = false
         model.noticeClosing = false
