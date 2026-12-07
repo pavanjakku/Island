@@ -480,6 +480,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ("alertHot", "Mac running hot", "Throttling or Hot, with the app working it hardest."),
         ("alertApps", "New apps", "Installed, when an app arrives in Applications."),
         ("alertClaude", "Claude Code", "Done or Waiting, and alerts from the island command."),
+        ("clipTypeToFilter", "Type to filter", "In the list the shortcut opens, typing finds copies; Return pastes."),
+        ("clipScreenshots", "Screenshots", "Saved screenshots join the list and go on the clipboard."),
+        ("clipCleanLinks", "Clean links", "Trackers (utm_…, fbclid, si…) come off links as you copy them."),
+        ("clipPastedAlert", "Pasted alert", "⌘V in any app shows Pasted and where it went."),
     ]
     static var flagKeys: Set<String> { Set(flagRows.map(\.key)) }
     private var flagSwitches: [String: NSSwitch] = [:]
@@ -639,6 +643,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             choiceRow("clipForget", "Forget copies after", "Pinned copies are always kept. Never saved to disk."),
             row("Clipboard history", "Removes every copy from the list, pinned ones too.", [clear]),
         ])
+        section(clipboard, nil, ["clipTypeToFilter", "clipScreenshots", "clipCleanLinks", "clipPastedAlert"].map { flagRow($0) })
 
         let general = Page(title: "General", symbol: "gearshape")
         section(general, nil, [
@@ -5907,7 +5912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keys.forEach { d.removeObject(forKey: $0) }
         model.showMusic = true; model.songRing = true; model.showDevices = true
         refreshMusic(); updateAudioTap(); hideWindowsFromCapture(); updateClipboardKey(); showTasks()
-        forgetOldClips(); refreshDevices(force: true)
+        forgetOldClips(); refreshDevices(force: true); watchPasteKey()   // every switch back on
     }
 
     /// Settings: Alerts → Low battery levels ("20,10,5" unless changed).
@@ -6071,7 +6076,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerClipboardKey()
         shotWatcher.onShot = { [weak self] url in self?.addScreenshot(url) }
         clipWatcher.onRemote = { [weak self] item in self?.addRemoteCopy(item) }
-        watchPasteKey()
+        if allows("clipPastedAlert") { watchPasteKey() }   // Settings: Pasted alert off: ⌘V isn't watched at all
         backlight.prepare { [weak self] ok in if ok { self?.watchBacklightKeys() } }
         shotWatcher.refresh()
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -6642,7 +6647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 item.expires = Date().addingTimeInterval(Self.secretLifetime) // gone within a minute
             }
         }
-        if item.kind == .link, let clean = ClipSense.cleanLink(item.text) {
+        if item.kind == .link, allows("clipCleanLinks"), let clean = ClipSense.cleanLink(item.text) {   // Settings: Clean links
             item.text = clean
             item.rtf = nil                                  // its formatted copy still has the trackers
             clipWatcher.replaceText(clean, for: item)       // ⌘V pastes the clean link too
@@ -6688,6 +6693,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func addScreenshot(_ url: URL) {
+        guard allows("clipScreenshots") else { return }          // Settings: Screenshots off: left where macOS saved them
         guard let raw = try? Data(contentsOf: url), raw.count <= 25_000_000 else { return }
         // Apps paste PNG most reliably; JPEG/HEIC screenshots are turned into PNG.
         var data = raw
@@ -6860,7 +6866,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Password fields hide their keys from everyone. Uses the Accessibility permission (without it
     /// the list just shows, as before).
     private func startClipKeys() {
-        guard AXIsProcessTrusted() else { return }
+        guard AXIsProcessTrusted(), allows("clipTypeToFilter") else { return }   // Settings: Type to filter off: the list just shows
         if clipKeyTap == nil {
             let me = Unmanaged.passUnretained(self).toOpaque()
             guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
@@ -7042,6 +7048,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// for click-to-paste; every key except ⌘V is ignored straight away (nothing is kept or logged).
     /// Password fields hide keys from everyone, so a password paste never shows.
     private func watchPasteKey() {
+        guard pasteKeyMonitor == nil else { return }
         pasteKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard e.keyCode == UInt16(kVK_ANSI_V), !e.isARepeat else { return }
             let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -7108,6 +7115,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "showDownloads": if value == "0" { model.download = nil }    // back with the next change
             case "showCopies": showTasks()
             case "pauseForOtherAudio": if value == "0" { stopLoudnessProbes() }
+            case "clipTypeToFilter": if value == "0" { stopClipKeys() }        // an open ⌥V list stops taking keys
+            case "clipPastedAlert":
+                if value == "1" { watchPasteKey() }
+                else if let m = pasteKeyMonitor { NSEvent.removeMonitor(m); pasteKeyMonitor = nil }
             default: break
             }
         case ("clipForget", "900"), ("clipForget", "3600"), ("clipForget", "28800"):
