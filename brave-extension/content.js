@@ -93,7 +93,6 @@
       case 'next': click('.next-button'); break;
       case 'previous': click('.previous-button'); break;
       case 'seek': if (v && isFinite(msg.value)) v.currentTime = Math.max(0, msg.value); break;
-      case 'shuffle': click('.shuffle'); break;
     }
     setTimeout(report, 150);
   });

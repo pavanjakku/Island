@@ -46,7 +46,6 @@ struct NowPlaying: Equatable {
     var duration: Double
     var fetchedAt: Date
     var artworkURL: String     // Spotify only
-    var shuffle: Bool = false
 
     /// Position right now, moving smoothly between the 1-second polls.
     func livePosition(at now: Date) -> Double {
@@ -406,7 +405,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
                        ("Only on a click outside", "-1")],
         "clipForget": [("15 minutes", "900"), ("1 hour", "3600"), ("8 hours", "28800")],
         "clipLimit": [("4 copies", "4"), ("6 copies", "6"), ("8 copies", "8"), ("10 copies", "10")],
-        "clipShortcut": [("⌥V", "optV"), ("⌃⌥V", "ctrlOptV"), ("⌥⌘V", "optCmdV"), ("⌃⌘V", "ctrlCmdV"), ("Off", "off")],
+        "clipShortcut": [("⌥V", "optV"), ("⌃⌥V", "ctrlOptV"), ("⌥⇧V", "optShiftV"), ("⌃⌘V", "ctrlCmdV"), ("Off", "off")],
         "alertExtra": [("Normal", "0"), ("2 s longer", "2"), ("4 s longer", "4")],
         "lowBatteryLevels": [("20, 10, 5%", "20,10,5"), ("30, 15, 5%", "30,15,5"), ("15, 5%", "15,5"), ("10, 5%", "10,5")],
         "storageLimit": [("Under 10 GB", "10"), ("Under 20 GB", "20"), ("Under 50 GB", "50"), ("Under 5 GB", "5")],
@@ -935,7 +934,6 @@ func batterySymbol(_ b: BatteryInfo) -> String {
 
 struct IslandActions {
     var playPause: () -> Void
-    var toggleShuffle: () -> Void
     var chooseOutput: () -> Void
     var next: () -> Void
     var previous: () -> Void
@@ -976,6 +974,12 @@ struct IslandView: View {
                 content(state)
                     .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
                     .id(state)
+                // The alert's words in their own layer, kept while the alert closes: the island already
+                // shows what comes next (state isn't .notice then), and drawn inside `content` they were
+                // removed in one frame instead of fading. Here their 0.12 s fade runs as the island shrinks.
+                if let n = m.notice, !m.expanded {
+                    noticeView(n).id(n.id).transition(.swapNotice)
+                }
             }
             .frame(width: size.width, height: size.height)
             // Trimmed to the island's own rounded shape, not a rectangle: a notice fading out as the island
@@ -1007,9 +1011,9 @@ struct IslandView: View {
         switch state {
         case .idle: Color.clear
         case .compact: compact
-        // Own identity per notice: a new one replaces the old instead of SwiftUI morphing the text
-        // (that morph rendered off-screen and took ~60 MB of graphics memory for a moment).
-        case .notice: if let n = m.notice { noticeView(n).id(n.id).transition(.swapNotice) }
+        // Each notice has its own identity (in body): a new one replaces the old instead of SwiftUI
+        // morphing the text (that morph rendered off-screen and took ~60 MB of graphics memory for a moment).
+        case .notice: Color.clear                    // its words: the layer above (see body)
         case .expanded: expanded
         case .clipboard: clipboard
         }
@@ -3510,8 +3514,7 @@ final class BraveLink {
         lock.lock(); defer { lock.unlock() }
         guard let s = current else { return nil }
         return NowPlaying(app: MusicPlayers.youTubeMusic, title: s.title, artist: s.artist, isPlaying: s.playing,
-                          position: s.position, duration: s.duration, fetchedAt: s.at, artworkURL: s.artwork,
-                          shuffle: false)
+                          position: s.position, duration: s.duration, fetchedAt: s.at, artworkURL: s.artwork)
     }
 
     /// Island's AppleScript-style verbs, turned into the extension's commands.
@@ -3525,7 +3528,6 @@ final class BraveLink {
         case _ where verb.hasPrefix("set player position to "):
             guard let v = Double(verb.dropFirst("set player position to ".count)) else { return }
             info = ["cmd": "seek", "value": v]
-        case _ where verb.hasPrefix("set shuffling"): info = ["cmd": "shuffle"]
         default: return
         }
         DistributedNotificationCenter.default().postNotificationName(
@@ -4090,8 +4092,7 @@ final class MediaWatcher {
             \(app != "Music" ? "set art to artwork url of t" : "")
             set d to duration of t
             \(app == "Spotify" ? "set d to d / 1000" : "")
-            set sh to \(app != "Music" ? "shuffling" : "shuffle enabled")
-            return s & "\\n" & (name of t) & "\\n" & (artist of t) & "\\n" & (player position as string) & "\\n" & (d as string) & "\\n" & art & "\\n" & (sh as string)
+            return s & "\\n" & (name of t) & "\\n" & (artist of t) & "\\n" & (player position as string) & "\\n" & (d as string) & "\\n" & art
         end tell
         """
         guard let out = run(src)?.stringValue, out != "stopped" else { return nil }
@@ -4099,8 +4100,7 @@ final class MediaWatcher {
         guard f.count >= 6 else { return nil }
         func num(_ s: String) -> Double { Double(s.replacingOccurrences(of: ",", with: ".")) ?? 0 }
         return NowPlaying(app: app, title: f[1], artist: f[2], isPlaying: f[0] == "playing",
-                          position: num(f[3]), duration: num(f[4]), fetchedAt: Date(), artworkURL: f[5],
-                          shuffle: f.count > 6 && f[6] == "true")
+                          position: num(f[3]), duration: num(f[4]), fetchedAt: Date(), artworkURL: f[5])
     }
 
     /// Polls once; calls back on the main queue.
@@ -5738,7 +5738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // commands live in Island.noindex). Test hooks write them again when asked.
         if !UserDefaults.standard.bool(forKey: "debugLogs") {
             let dir = NSHomeDirectory() + "/Library/Application Support/Island.noindex/"
-            for f in ["status.txt", "glide.txt", "levels.txt", "raw.txt", "case.log", "watchdog.log", "hover.log", "ring.log", "beatlog.txt"] {
+            for f in ["status.txt", "glide.txt", "levels.txt", "raw.txt", "case.log", "watchdog.log", "hover.log", "ring.log"] {
                 try? FileManager.default.removeItem(atPath: dir + f)
             }
         }
@@ -5746,7 +5746,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? FileManager.default.removeItem(at: Self.dragFolder)     // a dragged picture left from last time
         let actions = IslandActions(
             playPause: { [weak self] in self?.mediaCommand("playpause") },
-            toggleShuffle: { [weak self] in self?.toggleShuffle() },
             chooseOutput: { [weak self] in self?.showOutputMenu() },
             next: { [weak self] in self?.mediaCommand("next track") },
             previous: { [weak self] in self?.mediaCommand("previous track") },
@@ -6592,10 +6591,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func updateClipboardKey() {
         if let k = hotKey { UnregisterEventHotKey(k); hotKey = nil }
         let mods: Int
+        // ⌥⌘V was offered once, but it's Finder's "Move Item Here": it became ⌥⇧V.
+        if UserDefaults.standard.string(forKey: "clipShortcut") == "optCmdV" {
+            UserDefaults.standard.set("optShiftV", forKey: "clipShortcut")
+        }
         switch UserDefaults.standard.string(forKey: "clipShortcut") ?? "optV" {
         case "off": hotKeyStatus = 0; return
         case "ctrlOptV": mods = controlKey | optionKey
-        case "optCmdV": mods = optionKey | cmdKey
+        case "optShiftV": mods = optionKey | shiftKey
         case "ctrlCmdV": mods = controlKey | cmdKey
         default: mods = optionKey
         }
@@ -6825,7 +6828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let backlight = KeyboardBacklight()
     private var backlightTap: CFMachPort?
 
-    /// ⌥ + the ☀ brightness keys (F1/F2) set the keyboard backlight in 1/32 steps; ⌥⇧ in half steps. This Mac has
+    /// ⌥ + the ☀ brightness keys (F1/F2) set the keyboard backlight in 1/32 steps (⌥⇧ is left to macOS: fine screen brightness). This Mac has
     /// no backlight keys of its own. Only those two keys with ⌥ are taken (they'd open Displays
     /// settings otherwise); every other key passes straight through, nothing is kept or logged.
     /// Uses the Accessibility permission Island already has; tries again until it's given.
@@ -6857,10 +6860,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let code = (e.data1 & 0xFFFF0000) >> 16
         guard code == 2 || code == 3 else { return false }          // NX_KEYTYPE_BRIGHTNESS_UP / _DOWN
         let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard mods.contains(.option), !mods.contains(.command), !mods.contains(.control),
+        // ⌥⇧ + ☀ is macOS's own fine screen-brightness step: left alone.
+        guard mods.contains(.option), !mods.contains(.command), !mods.contains(.control), !mods.contains(.shift),
               keyboardLightKeys else { return false }
         if (e.data1 & 0xFF00) >> 8 == 0xA {                          // key down (and its repeats)
-            let step = mods.contains(.shift) ? 1.0 / 64 : 1.0 / 32
+            let step = 1.0 / 32
             changeBacklight(by: code == 2 ? step : -step)
         }
         return true                                                  // its key up too
@@ -6994,9 +6998,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var musicRefreshes = 0
+    private var fakeMusicUntil = Date.distantPast     // ./test.sh samplemusic holds off the real player for 30 s
     private func refreshMusic() {
         musicRefreshes += 1
         guard model.showMusic else { model.nowPlaying = nil; return }
+        guard Date() > fakeMusicUntil else { return }     // ./test.sh samplemusic is showing
         if media.onSwitched == nil {
             media.onSwitched = { [weak self] started, others in
                 guard let self, self.pauseForOtherAudio else { return }
@@ -7102,14 +7108,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastTapRestart = Date()
         audioTap.stop()
         audioTap.start(bundleID: MusicPlayers.bundle(np.app))
-    }
-
-    private func toggleShuffle() {
-        guard let app = model.nowPlaying?.app else { return }
-        if app == "Tunes" { return }          // web services keep their own shuffle; Tunes has no switch for it
-        mediaCommand(app == "Spotify" ? "set shuffling to not shuffling"
-                     : app == MusicPlayers.youTubeMusic ? "set shuffling to true"   // presses YouTube Music's Shuffle
-                     : "set shuffle enabled to not shuffle enabled")
     }
 
     private var outputMenuOpen = false
@@ -8637,10 +8635,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "away:on": setAway(9, true)        // away until "away:off" (not rechecked like the screen saver)
         case "away:off": setAway(9, false)
         case "back": setAway(0, false)          // …and stopping
-        case "nomusic": model.nowPlaying = nil           // preview: as if no music app is running
+        case "nomusic": fakeMusicUntil = .distantPast; model.nowPlaying = nil           // preview: as if no music app is running
         case "hold": holdOpenUntil = Date().addingTimeInterval(4); expand()
         case "samplemusic", "samplemusic:playing":       // preview the player with a sample song (no app needed)
             let playing = what.hasSuffix(":playing")      // shown as playing (ring, glint), nothing really plays
+            fakeMusicUntil = Date().addingTimeInterval(30)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 self.model.nowPlaying = NowPlaying(app: "Spotify", title: "Sample Song", artist: "Sample Artist",
                                                    isPlaying: playing, position: 120, duration: 200, fetchedAt: Date(),
