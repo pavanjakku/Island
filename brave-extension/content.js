@@ -47,7 +47,7 @@
     } catch (e) { return false; }
   };
 
-  const join = (v) => {
+  const join = (v, fresh = false) => {
     if (gaveUp) return false;
     if (!navigator.userActivation || !navigator.userActivation.hasBeenActive) return false;
     try {
@@ -58,8 +58,15 @@
         analyser.smoothingTimeConstant = 0;
       }
       if (ctx.state !== 'running') ctx.resume().catch(() => {});
-      if (streamOf !== v) {
-        stream = v.captureStream();         // a copy; the video plays on unchanged
+      // A copy; the video plays on unchanged. Taken again when its sound has ended: after a song
+      // change the old copy can stay silent while the new song plays.
+      const live = stream && stream.getAudioTracks().some(t => t.readyState === 'live');
+      if (streamOf !== v || !live || fresh) {
+        if (stream) {                       // the old copy stops (the song itself plays on)
+          stream.removeEventListener('addtrack', connect);
+          stream.getTracks().forEach(t => t.stop());
+        }
+        stream = v.captureStream();
         streamOf = v;
         stream.addEventListener('addtrack', connect);   // a new song brings a new track
       }
@@ -78,6 +85,9 @@
     // loading, not muted) isn't the song's sound: stop, so Island listens to Brave itself.
     const audible = v && !v.paused && v.readyState >= 3 && !v.muted && v.volume > 0;
     quiet = audible && rms < 1e-6 ? quiet + 1 : 0;
+    // Silent copy while the song plays: take a fresh copy after ~0.5 s and again after ~2 s, so the
+    // bars start with the song instead of resting until Island gives up on the tab.
+    if (quiet === 45 || quiet === 180) join(v, true);
     if (quiet > 360) { gaveUp = true; stopMeter(); return; }
     const row = [rms < 0.003 ? 1 : 0];
     const binHz = ctx.sampleRate / 1024;
@@ -100,7 +110,9 @@
   document.addEventListener('loadedmetadata', () => { gaveUp = false; }, true);   // a new song: try the copy again
   document.addEventListener('playing', (e) => {
     const v = e.target;
-    if (v instanceof HTMLMediaElement && !meter && join(v)) meter = setInterval(measure, 11);
+    if (!(v instanceof HTMLMediaElement)) return;
+    if (!meter) { if (join(v)) meter = setInterval(measure, 11); }
+    else if (v !== streamOf) join(v);       // another player started while measuring: follow it
   }, true);
 
   const click = (sel) => { const b = document.querySelector(sel); if (b) b.click(); return !!b; };
