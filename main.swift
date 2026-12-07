@@ -197,6 +197,7 @@ final class IslandModel: ObservableObject {
             guard !expanded else { return }
             if showingClipboard { showingClipboard = false }   // opens on the player next time
             if hoverClip != nil { hoverClip = nil }            // no row left lit for next time
+            if clipFilter != nil { clipFilter = nil }          // typing ends with the list
             clipPointerY = nil; clipScrollY = 0
         }
     }
@@ -216,7 +217,80 @@ final class IslandModel: ObservableObject {
     @Published var showingClipboard = false
     /// Pinned items first, then the rest newest first (at most `clipLimit` of those). Set with `arrange`.
     @Published var clips: [ClipItem] = [] {
-        didSet { relightClip() }     // pin / remove / a new copy moves rows under a still pointer
+        didSet { refilter(); relightClip(); keepPick() }     // pin / remove / a new copy moves rows under a still pointer; all copies searched again
+    }
+    /// What's been typed while ⌥V's list is open (nil: the list didn't come from ⌥V, keys aren't taken).
+    /// Only the rows that contain it show; it's never kept once the list closes.
+    @Published var clipFilter: String? {
+        didSet { if clipFilter != oldValue { refilter(typing: true); clipPick = 0; relightClip() } }
+    }
+    /// The row ↑↓ picked while typing (Return pastes it): an index into `shownClips`.
+    @Published var clipPick = 0
+    /// Something has been typed: the list is filtered and the typed text shows above it.
+    var clipFiltering: Bool { !(clipFilter ?? "").isEmpty }
+    /// The rows the list shows: all of them, or those matching what's typed. Worked out once when the
+    /// copies or what's typed change (the list, its size and the pointer check read it many times a second).
+    private(set) var shownClips: [ClipItem] = []
+    /// Where what's typed is in each shown copy's text (a UTF-16 offset), so its row can show that line
+    /// without searching a big copy again on every redraw.
+    private(set) var matchAt: [UUID: Int] = [:]
+    /// Each copy's text with case and accents taken out, made once when typing starts and dropped when the
+    /// list closes. Searching it plainly takes ~8 ms for a 2 MB copy; ignoring case and accents while
+    /// searching took ~130 ms each key, holding up the island.
+    private var folded: [UUID: (text: String, sameLength: Bool)] = [:]
+    private static func fold(_ s: String) -> String { s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
+    /// What the shown rows were found with (folded), so a letter added after it searches only those rows.
+    private var filteredFor = ""
+    /// typing: what's typed changed (not the copies). A letter added can only drop rows, so only the
+    /// rows still showing are searched; Delete, Esc or a change to the copies searches them all again.
+    private func refilter(typing: Bool = false) {
+        guard let f = clipFilter?.trimmingCharacters(in: .whitespaces), !f.isEmpty else {
+            shownClips = clips; matchAt = [:]; filteredFor = ""
+            if clipFilter == nil { folded = [:] }
+            return
+        }
+        let wanted = Self.fold(f)
+        let narrowing = typing && !filteredFor.isEmpty && wanted.contains(filteredFor)
+        filteredFor = wanted
+        var at: [UUID: Int] = [:]
+        shownClips = (narrowing ? shownClips : clips).filter { c in
+            let fold: (text: String, sameLength: Bool)
+            if let known = folded[c.id] { fold = known } else {
+                // What the row says (a hidden card matches only what's shown: "Card •••• 4242"). Not the app it
+                // came from: one letter would then match nearly everything copied from that app.
+                let said: String
+                switch c.kind {
+                case .image: said = c.file == nil ? "Image" : "Screenshot " + (c.shotScreen ?? "")
+                case .files: said = c.text.split(separator: "\n").map { URL(fileURLWithPath: String($0)).lastPathComponent }.joined(separator: " ")
+                default: said = c.mask ?? c.text
+                }
+                let t = Self.fold(said)
+                fold = (t, t.utf16.count == said.utf16.count)
+                folded[c.id] = fold
+            }
+            guard let r = fold.text.range(of: wanted, options: .literal) else { return false }
+            if c.kind == .text || c.kind == .link, c.mask == nil {
+                if fold.sameLength {
+                    // Same length folded: the place found is the same place in the text itself.
+                    at[c.id] = fold.text.utf16.distance(from: fold.text.utf16.startIndex, to: r.lowerBound)
+                } else if c.text.utf16.count <= 200_000,
+                          // Folding changed its length (accents typed as two parts, as file names from Finder are):
+                          // found again in the text itself, for copies small enough to search that way quickly.
+                          let r = c.text.range(of: f, options: [.caseInsensitive, .diacriticInsensitive]) {
+                    at[c.id] = c.text.utf16.distance(from: c.text.utf16.startIndex, to: r.lowerBound)
+                }
+            }
+            return true
+        }
+        matchAt = at
+    }
+    /// The picked row, while ⌥V's list is open.
+    var pickedClip: UUID? {
+        guard clipFilter != nil, shownClips.indices.contains(clipPick) else { return nil }
+        return shownClips[clipPick].id
+    }
+    private func keepPick() {
+        if clipFilter != nil, clipPick >= shownClips.count { clipPick = max(0, shownClips.count - 1) }
     }
     /// Settings: Clipboard → Keep (4, 6, 8 or 10; 8 unless changed).
     var clipLimit: Int { min(10, max(1, (UserDefaults.standard.object(forKey: "clipLimit") as? NSNumber)?.intValue ?? 8)) }
@@ -236,6 +310,8 @@ final class IslandModel: ObservableObject {
     var clipPointerY: CGFloat? { didSet { relightClip() } }
     var clipScrollY: CGFloat = 0 { didSet { if clipScrollY != oldValue { relightClip() } } }
     let clipRowHeight: CGFloat = 34
+    /// The row showing what's typed (⌥V's list only).
+    let clipFilterHeight: CGFloat = 24
     /// A row is being dragged right now.
     var clipDragging = false
     /// When the last row drag ended: the mouse-up that ended it isn't a click, so dropping a row
@@ -249,7 +325,8 @@ final class IslandModel: ObservableObject {
         var lit: UUID? = nil
         if let y = clipPointerY {
             let i = Int(((y + clipScrollY) / clipRowHeight).rounded(.down))
-            if clips.indices.contains(i) { lit = clips[i].id }
+            let shown = shownClips
+            if shown.indices.contains(i) { lit = shown[i].id }
         }
         if hoverClip != lit { hoverClip = lit }
     }
@@ -320,8 +397,8 @@ final class IslandModel: ObservableObject {
         case .clipboard:
             // Top row (clipboard + Siri), then one 34 pt row per item ("Nothing copied yet" when empty).
             // Alerts, downloads and your activities stay as rows above the list, as on the player page.
-            let rows = CGFloat(max(1, min(clips.count, clipVisible))) + CGFloat(activityRowCount)
-            return CGSize(width: 312, height: notchHeight + 4 + rows * 34 + 8)
+            let rows = CGFloat(max(1, min(shownClips.count, clipVisible))) + CGFloat(activityRowCount)
+            return CGSize(width: 312, height: notchHeight + 4 + rows * 34 + 8 + (clipFiltering ? clipFilterHeight : 0))
         }
     }
 }
@@ -1007,6 +1084,8 @@ struct IslandView: View {
         .animation(springy, value: m.lifted)
         .animation(springy, value: m.showsSongPeek)
         .animation(springy, value: m.clips.count)
+        .animation(springy, value: m.shownClips.count)     // typing in ⌥V's list
+        .animation(springy, value: m.clipFiltering)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundColor(islandWhite)   // soft white: pure white glows on the mini-LED black
         .preferredColorScheme(.dark)
@@ -1405,20 +1484,40 @@ struct IslandView: View {
         VStack(spacing: 0) {
             topRow
             VStack(spacing: 4) { activityRows }       // an alert arriving now isn't hidden behind the list
-            if m.clips.isEmpty {
-                Text("Nothing copied yet").font(.system(size: 12)).foregroundColor(.gray)
+            if m.clipFiltering, let typed = m.clipFilter {
+                // What's been typed in ⌥V's list (Esc clears it).
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .medium)).foregroundColor(.gray)
+                    Text(typed).font(.system(size: 12)).lineLimit(1).truncationMode(.head)
+                    Spacer(minLength: 0)
+                }
+                .frame(height: m.clipFilterHeight)
+                // Gone at once on Esc: fading, it would sit over the rows sliding up into its place.
+                .transition(.asymmetric(insertion: .opacity, removal: .identity))
+            }
+            let shown = m.shownClips
+            let picked = m.hoverClip == nil ? m.pickedClip : nil      // the pointer's row wins over ↑↓'s
+            let match = m.clipFiltering ? m.clipFilter : nil
+            if shown.isEmpty {
+                Text(m.clips.isEmpty ? "Nothing copied yet" : "No match").font(.system(size: 12)).foregroundColor(.gray)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(height: 34)
             } else {
                 // Three rows show; the rest scroll (newest at the top).
+                ScrollViewReader { scroller in
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
-                        ForEach(m.clips) { c in
+                        ForEach(shown) { c in
                             ClipRow(item: c, now: m.now, hover: m.hoverClip == c.id,
+                                    picked: picked == c.id,
+                                    match: match, matchAt: m.matchAt[c.id],
                                     onDelete: { actions.deleteClip(c) },
                                     onPin: { actions.pinClip(c) },
                                     onOpen: { actions.openClip(c) })
                                 .contentShape(Rectangle())
+                                // Typing in ⌥V's list: rows come and go at once (fading, the old ones would sit over
+                                // the ones sliding into their place). Otherwise a new copy or a removed row fades.
+                                .transition(m.clipFilter != nil ? .identity : .opacity)
                                 .onTapGesture {
                                     // the end of a drag, not a click
                                     if m.clipDragging || Date().timeIntervalSince(m.clipDragEndedAt) < 0.4 { return }
@@ -1431,11 +1530,19 @@ struct IslandView: View {
                                 })
                         }
                     }
+                    // Typing: rows take their new places at once (sliding, one would cross a row appearing).
+                    .animation(nil, value: m.clipFilter)
                 }
                 // Rows reach 6 pt past the text on each side for their highlight; the scroll area
                 // must include that or it clips the highlight's edges.
                 .padding(.horizontal, -6)
-                .frame(height: CGFloat(min(m.clips.count, m.clipVisible)) * m.clipRowHeight)
+                .frame(height: CGFloat(min(shown.count, m.clipVisible)) * m.clipRowHeight)
+                // Typing in ⌥V's list: rows coming and going would flash the scroller (↑↓ keep the picked row in view).
+                .scrollIndicators(m.clipFilter != nil ? .never : .automatic)
+                // ↑↓ in ⌥V's list: the picked row scrolls into view.
+                .onChange(of: m.pickedClip) { _, id in
+                    if let id { scroller.scrollTo(id) }
+                }
                 // The lit row comes from the pointer's spot + the scroll offset (see relightClip),
                 // so it follows scrolling instead of going dark until the pointer leaves the row.
                 .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }) { _, y in
@@ -1444,6 +1551,7 @@ struct IslandView: View {
                 // The pointer itself is followed by AppDelegate.trackPointer (SwiftUI's own hover
                 // misses a pointer that was already on a row when the island started taking it).
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { f in m.clipListFrame = f }
+                }
             }
             Spacer(minLength: 0)
         }
@@ -1457,6 +1565,12 @@ struct ClipRow: View {
     let item: ClipItem
     let now: Date
     let hover: Bool
+    /// Picked with ↑↓ in ⌥V's list: lit like a hovered row, without its buttons.
+    var picked = false
+    /// What's typed in ⌥V's list: marked where it is in the row's text.
+    var match: String? = nil
+    /// Where it is in the copy's text (UTF-16 offset), from the filter.
+    var matchAt: Int? = nil
     var onDelete: () -> Void = {}
     var onPin: () -> Void = {}
     var onOpen: () -> Void = {}
@@ -1493,7 +1607,7 @@ struct ClipRow: View {
                 }
             }
             }
-            Text(label).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
+            shownText.font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
             if !dragging {
                 Spacer(minLength: 6)      // the text takes all the room the time / buttons don't need
                 trailing
@@ -1501,7 +1615,7 @@ struct ClipRow: View {
         }
         .padding(.horizontal, 6)
         .frame(height: 30)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(hover ? 0.12 : 0)))
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(hover || picked ? 0.12 : 0)))
         .frame(height: 34)
     }
 
@@ -1535,6 +1649,41 @@ struct ClipRow: View {
         }
     }
 
+    /// The row's text, with what's typed marked wherever it is: bright and semibold, the rest grey (as Spotlight does). A copy
+    /// whose match is on a later line shows that line; a match far along a line shows from just before it.
+    private var shownText: Text {
+        guard let m = match?.trimmingCharacters(in: .whitespaces), !m.isEmpty else { return Text(label) }
+        let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        var line = Substring(label)
+        if line.range(of: m, options: opts) == nil, let off = matchAt, off <= item.text.utf16.count,
+           // (only where a letter starts: an offset inside an emoji or accent isn't a place to cut)
+           let i = item.text.utf16.index(item.text.utf16.startIndex, offsetBy: off).samePosition(in: item.text) {
+            // Not on the first line: a piece of the line it's on, from up to 30 letters before it.
+            let t = item.text
+            var from = i, to = i, n = 0
+            while from > t.startIndex, n < 30 { let p = t.index(before: from); if t[p].isNewline { break }; from = p; n += 1 }
+            n = 0
+            while to < t.endIndex, n < 300, !t[to].isNewline { to = t.index(after: to); n += 1 }
+            line = t[from..<to]
+            while let c = line.first, c.isWhitespace { line = line.dropFirst() }
+        }
+        if let r = line.range(of: m, options: opts), line.distance(from: line.startIndex, to: r.lowerBound) > 20 {
+            var start = line.index(r.lowerBound, offsetBy: -10)
+            // from a whole word: the first one after a space in those 10 letters (if there is one)
+            if let space = line[start..<r.lowerBound].firstIndex(where: \.isWhitespace) { start = line.index(after: space) }
+            line = Substring("…" + line[start...].prefix(200).trimmingCharacters(in: .whitespaces))
+        }
+        var text = AttributedString(String(line.prefix(200)).trimmingCharacters(in: .whitespacesAndNewlines))
+        text.foregroundColor = .gray                // the rest steps back, as in Spotlight
+        var from = text.startIndex                  // every place it's found, as Find does
+        while let r = text[from...].range(of: m, options: opts), !r.isEmpty {
+            text[r].font = .system(size: 12, weight: .semibold)
+            text[r].foregroundColor = islandWhite
+            from = r.upperBound
+        }
+        return Text(text)
+    }
+
     private var label: String {
         switch item.kind {
         case .image: return item.file == nil ? "Image" : item.shotScreen.map { "Screenshot · \($0)" } ?? "Screenshot"
@@ -1543,9 +1692,16 @@ struct ClipRow: View {
             return names.count > 1 ? "\(names[0]) + \(names.count - 1) more" : (names.first ?? "File")
         default:
             if let mask = item.mask { return mask }        // a card or IBAN: never shown in full
-            // First line that has something on it, spaces squeezed.
-            let line = item.text.split(whereSeparator: \.isNewline).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            return String((line ?? "").prefix(200)).trimmingCharacters(in: .whitespaces)
+            // First line that has something on it, spaces squeezed. Read line by line (the row is redrawn
+            // every second while open; splitting a big copy into all its lines each time would cost).
+            var rest = item.text[...]
+            while !rest.isEmpty {
+                let end = rest.firstIndex(where: \.isNewline) ?? rest.endIndex
+                let line = rest[..<end]
+                if line.contains(where: { !$0.isWhitespace }) { return String(line.prefix(200)).trimmingCharacters(in: .whitespaces) }
+                rest = end == rest.endIndex ? "" : rest[rest.index(after: end)...]
+            }
+            return ""
         }
     }
 
@@ -6177,6 +6333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if p.y < screen.frame.maxY - 150, hoverSince == nil, leftSince == nil, !model.isOpen, !model.isLifted,
            panel.ignoresMouseEvents, !hoverNeedsLeave {
             if keyOpenUntil != .distantPast { keyOpenUntil = .distantPast }
+            if clipKeysOn { stopClipKeys() }
             if let m = outsideClickMonitor { NSEvent.removeMonitor(m); outsideClickMonitor = nil }
             return
         }
@@ -6189,6 +6346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the click still goes to whatever you clicked).
         let open = state == .expanded || state == .clipboard
         if !open, keyOpenUntil != .distantPast { keyOpenUntil = .distantPast }   // ⌥V's time ends with that opening
+        if state != .clipboard, clipKeysOn { stopClipKeys() }                    // …and so does typing in its list
         if open, outsideClickMonitor == nil {
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
                 self?.clickedOutside()
@@ -6234,6 +6392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// changed); -1: only a click outside closes it.
     private var closeDelay: Double { UserDefaults.standard.object(forKey: "closeDelay") as? Double ?? 0.5 }
     private func closeAfterClick() {
+        stopClipKeys()          // before Island's own ⌘V goes to the app in front
         model.expanded = false; leftSince = nil
         hoverNeedsLeave = true; hoverSince = nil
     }
@@ -6623,9 +6782,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// ⌥V: opens the list (it stays a few seconds without the pointer on it), or closes it.
     private func toggleClipboardFromKey() {
-        if model.state == .clipboard { model.expanded = false; leftSince = nil; return }
+        if model.state == .clipboard { stopClipKeys(); model.expanded = false; leftSince = nil; return }
         openClipboard()
         keyOpenUntil = Date().addingTimeInterval(6)
+        startClipKeys()
+    }
+
+    // MARK: Typing in ⌥V's list
+
+    private var clipKeyTap: CFMachPort?
+    private var clipKeysOn = false
+
+    /// While the list ⌥V opened is showing, typing filters it: ↑↓ pick a row, Return pastes it,
+    /// Delete removes a letter, Esc clears what's typed (a second Esc closes the list). Keys with
+    /// ⌘, ⌃ or ⌥ and keys the list doesn't use go on to the app in front as usual. The tap is off
+    /// whenever that list isn't showing, so no other typing is ever seen; nothing is kept or logged.
+    /// Password fields hide their keys from everyone. Uses the Accessibility permission (without it
+    /// the list just shows, as before).
+    private func startClipKeys() {
+        guard AXIsProcessTrusted() else { return }
+        if clipKeyTap == nil {
+            let me = Unmanaged.passUnretained(self).toOpaque()
+            guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                              eventsOfInterest: CGEventMask(1) << CGEventType.keyDown.rawValue,
+                                              callback: { _, type, event, info in
+                guard let info else { return Unmanaged.passUnretained(event) }
+                let me = Unmanaged<AppDelegate>.fromOpaque(info).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if me.clipKeysOn, let t = me.clipKeyTap { CGEvent.tapEnable(tap: t, enable: true) }
+                    return Unmanaged.passUnretained(event)
+                }
+                return type == .keyDown && me.clipKey(event) ? nil : Unmanaged.passUnretained(event)
+            }, userInfo: me) else { return }
+            clipKeyTap = tap
+            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        }
+        model.clipFilter = ""
+        clipKeysOn = true
+        if let t = clipKeyTap { CGEvent.tapEnable(tap: t, enable: true) }
+    }
+
+    private func stopClipKeys() {
+        guard clipKeysOn else { return }
+        clipKeysOn = false
+        if let t = clipKeyTap { CGEvent.tapEnable(tap: t, enable: false) }
+        model.clipFilter = nil
+    }
+
+    /// True when the key was for the list (the app in front never gets it).
+    private func clipKey(_ event: CGEvent) -> Bool {
+        // clipFilter is nil once the list closes: a list reopened by a click before the tap is switched off takes no keys.
+        guard clipKeysOn, model.state == .clipboard, model.clipFilter != nil else { return false }
+        let flags = event.flags
+        if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) { return false }
+        let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        return typeInClipList(code: code, text: NSEvent(cgEvent: event)?.characters)
+    }
+
+    /// One key in ⌥V's list (also the test hooks' way in). False: not a key the list uses.
+    private func typeInClipList(code: Int, text: String?) -> Bool {
+        let typed = model.clipFilter ?? ""
+        switch code {
+        case kVK_Escape:
+            if typed.isEmpty { stopClipKeys(); model.expanded = false; leftSince = nil }
+            else { model.clipFilter = "" }
+        case kVK_Delete:
+            if !typed.isEmpty { model.clipFilter = String(typed.dropLast()) }
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            // The row that's lit: the one under the pointer, else the picked one.
+            let shown = model.shownClips
+            if let c = shown.first(where: { $0.id == (model.hoverClip ?? model.pickedClip) }) { copyClip(c) }
+            else { NSSound.beep() }
+            return true
+        case kVK_DownArrow:
+            if model.clipPick < model.shownClips.count - 1 { model.clipPick += 1 }
+        case kVK_UpArrow:
+            if model.clipPick > 0 { model.clipPick -= 1 }
+        default:
+            // An accent key on its own (a dead key: ´ ^ ¨ on many layouts) gives no letter yet. Kept from the app,
+            // or the app would put that accent on whatever you type after the list closes.
+            if text == "" { return true }
+            // Letters, digits, symbols, space; not Tab, ←→, F-keys and the like (those go on to the app).
+            guard let t = text, !t.isEmpty,
+                  t.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 && !(0xF700...0xF8FF).contains($0.value) })
+            else { return false }
+            if typed.isEmpty, t == " " { return true }          // a leading space finds nothing new
+            if typed.count < 40 { model.clipFilter = typed + t }
+        }
+        keyOpenUntil = max(keyOpenUntil, Date().addingTimeInterval(6))   // typing keeps the list open
+        return true
     }
 
     private func togglePin(_ c: ClipItem) {
@@ -8414,6 +8659,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                          trailing: "40%", level: 0.4))   // the notice only, the light is left alone
         case "collapse": model.expanded = false; leftSince = nil
         case "clipboard": holdOpenUntil = Date().addingTimeInterval(4); expand(); model.showingClipboard = true
+        case _ where what.hasPrefix("cliptype:"):                // cliptype:<text>: typed into ⌥V's list (not into any app)
+            for ch in what.dropFirst(9) { _ = typeInClipList(code: -1, text: String(ch)) }
+        case "clipkey:esc": _ = typeInClipList(code: kVK_Escape, text: nil)
+        case "clipkey:delete": _ = typeInClipList(code: kVK_Delete, text: nil)
+        case "clipkey:up": _ = typeInClipList(code: kVK_UpArrow, text: nil)
+        case "clipkey:down": _ = typeInClipList(code: kVK_DownArrow, text: nil)
         case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                                      trailing: "\(b.percent)%", trailingTint: .green), for: 3)
         case "unplug": show(Notice(symbol: "battery.75percent", tint: islandWhite, title: "On Battery", subtitle: "",
@@ -8580,7 +8831,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let dl = model.download.map { "download=\($0.name)|app=\($0.appIcon != nil)|tint=\($0.appTint.map { String(format: "%.2f,%.2f,%.2f", $0.redComponent, $0.greenComponent, $0.blueComponent) } ?? "blue") " } ?? ""
             let np = model.nowPlaying
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
-            let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) "   // counts only, never contents
+            let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) " +   // counts only, never contents
+                "clipKeys=\(clipKeysOn) typed=\(model.clipFilter?.count ?? -1) shown=\(model.shownClips.count) pick=\(model.clipPick) "
             let text = clipCount + dl + posText + "rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
