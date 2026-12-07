@@ -103,6 +103,8 @@ Island shows YouTube Music playing in **Brave** like Spotify: artwork, progress 
 4. "Island for YouTube Music" appears in the list. Leave the folder where it is: Brave loads the extension from there.
 5. Open **music.youtube.com** in Brave and play a song (reload the tab if it was already open). It shows on the island within a second.
 
+While a song is still loading (a slow connection, a seek), the island holds its time and rests the bars until the sound starts. After updating Island, click the reload arrow on "Island for YouTube Music" in brave://extensions, then reload the YouTube Music tab.
+
 If several YouTube Music tabs are open, the island follows the one playing. To stop it, turn the extension off or remove it in brave://extensions.
 
 If nothing shows and brave://extensions lists an error "Specified native messaging host not found", run `./build.sh` again (it puts the helper's file where your Brave version looks for it), then reload the YouTube Music tab.

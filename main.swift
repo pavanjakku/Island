@@ -42,6 +42,9 @@ struct NowPlaying: Equatable {
     var title: String
     var artist: String
     var isPlaying: Bool
+    /// Playing but still waiting for its data (YouTube Music on a slow connection): the song stays
+    /// on the island, but its time holds and the bars rest until sound really starts.
+    var loading = false
     var position: Double
     var duration: Double
     var fetchedAt: Date
@@ -49,7 +52,7 @@ struct NowPlaying: Equatable {
 
     /// Position right now, moving smoothly between the 1-second polls.
     func livePosition(at now: Date) -> Double {
-        guard isPlaying else { return position }
+        guard isPlaying, !loading else { return position }
         return min(duration, position + now.timeIntervalSince(fetchedAt))
     }
 }
@@ -163,7 +166,9 @@ final class IslandModel: ObservableObject {
     /// The drawn notch is out of the way: nothing to see, and the pointer passes through to the app.
     var drawnHidden: Bool { drawnNotch && (frontFullScreen || videoFullScreen) && (state == .idle || state == .compact) }
 
-    @Published var nowPlaying: NowPlaying?
+    @Published var nowPlaying: NowPlaying? {
+        didSet { WaveformDriver.shared.setLoading(nowPlaying?.loading == true) }   // loading: the bars rest
+    }
     /// While the progress bar is dragged: the second under the pointer (the elapsed time shows it).
     @Published var scrubSeconds: Int?
     @Published var artwork: NSImage?
@@ -1272,7 +1277,7 @@ struct IslandView: View {
         if !m.songRing { artworkView(size: art, corner: art / 4) } else {
         artworkView(size: art, corner: art / 4)
             .overlay(SongRing(fraction: p.duration > 0 ? p.livePosition(at: Date()) / p.duration : 0,
-                              tint: m.artColor, playing: p.isPlaying, duration: p.duration)
+                              tint: m.artColor, playing: p.isPlaying && !p.loading, duration: p.duration)
                 .frame(width: art + 6, height: art + 6).allowsHitTesting(false))
         }
     }
@@ -1308,7 +1313,7 @@ struct IslandView: View {
                     // While dragging, the elapsed time follows the pointer (like iPhone).
                     ElapsedLabel(song: p, scrub: m.scrubSeconds).frame(width: 38, height: 14)
                     SongProgress(fraction: p.duration > 0 ? pos / p.duration : 0,
-                                 tint: Color(nsColor: m.artColor), playing: p.isPlaying, duration: p.duration,
+                                 tint: Color(nsColor: m.artColor), playing: p.isPlaying && !p.loading, duration: p.duration,
                                  onSeek: { f in m.scrubSeconds = nil; actions.seek(f) },
                                  onScrub: { f in
                                      let s = f.map { Int(($0 * p.duration).rounded(.down)) }
@@ -2830,11 +2835,20 @@ final class WaveformDriver {
         allBars.forEach(apply)
     }
 
+    /// The song is still loading (YouTube Music on a slow connection): nothing to hear yet, so the
+    /// bars rest as still dots instead of bouncing over the silence.
+    private(set) var loading = false
+    func setLoading(_ on: Bool) {
+        guard on != loading else { return }
+        loading = on
+        allBars.forEach(apply)
+    }
+
     private func apply(_ bars: [CALayer]) {
         for (i, bar) in bars.enumerated() {
-            if live {
+            if live && !loading {
                 bar.removeAnimation(forKey: "wave")
-            } else if resting || silent {
+            } else if resting || silent || loading {
                 bar.removeAnimation(forKey: "wave")
                 CATransaction.begin(); CATransaction.setAnimationDuration(0.5)
                 bar.transform = CATransform3DMakeScale(1, 0.2, 1)        // settle to a dot
@@ -2848,7 +2862,7 @@ final class WaveformDriver {
 
     /// Levels 0…1 for each bar, ~30 times a second.
     func show(_ levels: [Float]) {
-        guard live else { return }
+        guard live, !loading else { return }     // loading: the bars rest (see apply)
         if let bass = levels.first { SongRingView.beat(bass) }
         let sets = visibleBars
         guard !sets.isEmpty else { return }
@@ -3436,10 +3450,11 @@ final class BraveLink {
     static let shared = BraveLink()
     private struct State {
         var playing: Bool
+        var loading: Bool
         var title, artist, artwork: String
         var position, duration: Double
         var at: Date
-        func positionNow(_ now: Date) -> Double { position + (playing ? now.timeIntervalSince(at) : 0) }
+        func positionNow(_ now: Date) -> Double { position + (playing && !loading ? now.timeIntervalSince(at) : 0) }
     }
     private let lock = NSLock()
     private var current: State?
@@ -3493,7 +3508,7 @@ final class BraveLink {
         let title = d["title"] as? String ?? ""
         let now = Date()
         let new: State? = state == "stopped" || title.isEmpty ? nil :
-            State(playing: state == "playing", title: title, artist: d["artist"] as? String ?? "",
+            State(playing: state == "playing" || state == "loading", loading: state == "loading", title: title, artist: d["artist"] as? String ?? "",
                   artwork: d["artwork"] as? String ?? "",
                   position: (d["position"] as? NSNumber)?.doubleValue ?? 0,
                   duration: (d["duration"] as? NSNumber)?.doubleValue ?? 0, at: now)
@@ -3501,7 +3516,7 @@ final class BraveLink {
         lock.lock(); let old = current; current = new; lock.unlock()
         var changed = (old == nil) != (new == nil)
         if let o = old, let n = new {
-            changed = o.playing != n.playing || o.title != n.title || o.artist != n.artist || o.artwork != n.artwork
+            changed = o.playing != n.playing || o.loading != n.loading || o.title != n.title || o.artist != n.artist || o.artwork != n.artwork
                 || abs(n.position - o.positionNow(now)) > 2
         }
         if changed { onChange?() }
@@ -3514,7 +3529,7 @@ final class BraveLink {
         lock.lock(); defer { lock.unlock() }
         guard let s = current else { return nil }
         return NowPlaying(app: MusicPlayers.youTubeMusic, title: s.title, artist: s.artist, isPlaying: s.playing,
-                          position: s.position, duration: s.duration, fetchedAt: s.at, artworkURL: s.artwork)
+                          loading: s.loading, position: s.position, duration: s.duration, fetchedAt: s.at, artworkURL: s.artwork)
     }
 
     /// Island's AppleScript-style verbs, turned into the extension's commands.
@@ -8637,12 +8652,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "back": setAway(0, false)          // …and stopping
         case "nomusic": fakeMusicUntil = .distantPast; model.nowPlaying = nil           // preview: as if no music app is running
         case "hold": holdOpenUntil = Date().addingTimeInterval(4); expand()
-        case "samplemusic", "samplemusic:playing":       // preview the player with a sample song (no app needed)
-            let playing = what.hasSuffix(":playing")      // shown as playing (ring, glint), nothing really plays
+        case "samplemusic", "samplemusic:playing", "samplemusic:loading":   // preview the player with a sample song (no app needed)
+            let playing = what.hasSuffix(":playing") || what.hasSuffix(":loading")   // shown as playing (ring, glint), nothing really plays
+            let loading = what.hasSuffix(":loading")      // playing, but its data hasn't come yet (bars rest, time holds)
             fakeMusicUntil = Date().addingTimeInterval(30)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 self.model.nowPlaying = NowPlaying(app: "Spotify", title: "Sample Song", artist: "Sample Artist",
-                                                   isPlaying: playing, position: 120, duration: 200, fetchedAt: Date(),
+                                                   isPlaying: playing, loading: loading, position: 120, duration: 200, fetchedAt: Date(),
                                                    artworkURL: "")
             }
         case "recordlevels": recording = []

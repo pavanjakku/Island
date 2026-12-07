@@ -37,7 +37,7 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type !== 'state' || !sender.tab) return;
   const id = sender.tab.id;
   // Follow the playing tab; a paused tab only counts if it's the one already followed (or none is).
-  if (msg.state !== 'playing' && tab !== null && tab !== id) return;
+  if (msg.state !== 'playing' && msg.state !== 'loading' && tab !== null && tab !== id) return;
   tab = id;
   send(msg);
 });

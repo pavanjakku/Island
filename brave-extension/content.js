@@ -6,7 +6,10 @@
     const v = document.querySelector('video');
     const m = navigator.mediaSession && navigator.mediaSession.metadata;
     const art = m && m.artwork && m.artwork.length ? m.artwork[m.artwork.length - 1].src : '';
-    const state = (!v || !m || !m.title) ? 'stopped' : (v.paused ? 'paused' : 'playing');
+    // Not paused but still waiting for the song's data (a slow connection, a seek): "loading", so
+    // Island holds the progress and rests the bars instead of running them over silence.
+    const loading = v && !v.paused && (v.readyState < 3 || v.seeking);
+    const state = (!v || !m || !m.title) ? 'stopped' : (v.paused ? 'paused' : loading ? 'loading' : 'playing');
     try {
       chrome.runtime.sendMessage({
         type: 'state', state,
@@ -16,48 +19,67 @@
       });
     } catch (e) { /* extension reloaded: this old copy stops */ clearInterval(timer); }
   };
-  for (const e of ['play', 'pause', 'playing', 'ended', 'seeked', 'loadedmetadata'])
+  for (const e of ['play', 'pause', 'playing', 'ended', 'seeked', 'loadedmetadata', 'waiting', 'stalled', 'canplay'])
     document.addEventListener(e, report, true);
   const timer = setInterval(report, 1000);
 
-  // Island's music bars from this tab alone, so another Brave tab's sound doesn't move them. The
-  // player's sound passes through Brave's own audio engine on its way out (unchanged: no effects,
-  // its volume still applies), where an analyser reads each band's loudness, the same five bands
-  // Island measures. Island falls back to listening to all of Brave if these readings stop.
-  // Joined only when a song starts (never midway through one) and only once you've clicked in the
-  // page: Brave's audio engine stays silent until then, and the music would be too.
+  // Island's music bars from this tab alone, so another Brave tab's sound doesn't move them. The bars
+  // read a COPY of the player's sound (captureStream): the music itself plays exactly as YouTube
+  // Music plays it and never passes through anything of Island's. (1.2 routed the music through
+  // Brave's audio engine to measure it; when Brave blocked that route the song played in silence.)
+  // An analyser reads each band's loudness, the same five bands Island measures. If the copy stays
+  // silent while the song plays (the browser can withhold it), the readings stop and Island listens
+  // to all of Brave instead. Started only once you've clicked in the page (Brave needs that first).
   const EDGES = [40, 160, 500, 1500, 4500, 12000];
   let ctx = null, analyser = null, meter = null, batch = [];
-  const hooked = new WeakSet();
+  let stream = null, streamOf = null, source = null;
+  let quiet = 0, gaveUp = false;           // readings of silence in a row while the song is audible
   const freq = new Float32Array(512), wave = new Float32Array(1024);
 
+  const connect = () => {
+    const tracks = stream ? stream.getAudioTracks() : [];
+    if (!tracks.length) return false;
+    try {
+      if (source) source.disconnect();
+      source = ctx.createMediaStreamSource(new MediaStream(tracks));
+      source.connect(analyser);            // the analyser only: nothing goes to the speakers from here
+      return true;
+    } catch (e) { return false; }
+  };
+
   const join = (v) => {
-    if (hooked.has(v)) return true;
+    if (gaveUp) return false;
     if (!navigator.userActivation || !navigator.userActivation.hasBeenActive) return false;
     try {
       if (!ctx) {
         ctx = new AudioContext();
-        // If Brave ever pauses the engine (it shouldn't), start it again at once: the music goes through it.
-        ctx.onstatechange = () => { if (ctx.state !== 'running' && ctx.state !== 'closed') ctx.resume().catch(() => {}); };
         analyser = ctx.createAnalyser();
         analyser.fftSize = 1024;
         analyser.smoothingTimeConstant = 0;
       }
-      if (ctx.state !== 'running') { ctx.resume().catch(() => {}); return false; }
-      const src = ctx.createMediaElementSource(v);
-      hooked.add(v);
-      src.connect(ctx.destination);
-      src.connect(analyser);
-      return true;
-    } catch (e) { return false; }      // e.g. already joined by an older copy of this script: Island listens to Brave
+      if (ctx.state !== 'running') ctx.resume().catch(() => {});
+      if (streamOf !== v) {
+        stream = v.captureStream();         // a copy; the video plays on unchanged
+        streamOf = v;
+        stream.addEventListener('addtrack', connect);   // a new song brings a new track
+      }
+      return connect();
+    } catch (e) { return false; }            // no copy for this video: Island listens to Brave
   };
 
   const measure = () => {
+    const v = streamOf;
     analyser.getFloatFrequencyData(freq);
     analyser.getFloatTimeDomainData(wave);
     let sq = 0;
     for (let i = 0; i < wave.length; i++) sq += wave[i] * wave[i];
-    const row = [Math.sqrt(sq / wave.length) < 0.003 ? 1 : 0];
+    const rms = Math.sqrt(sq / wave.length);
+    // A copy that stays at exact silence for 4 s while the song really plays (not paused, not
+    // loading, not muted) isn't the song's sound: stop, so Island listens to Brave itself.
+    const audible = v && !v.paused && v.readyState >= 3 && !v.muted && v.volume > 0;
+    quiet = audible && rms < 1e-6 ? quiet + 1 : 0;
+    if (quiet > 360) { gaveUp = true; stopMeter(); return; }
+    const row = [rms < 0.003 ? 1 : 0];
     const binHz = ctx.sampleRate / 1024;
     for (let b = 0; b < 5; b++) {
       const lo = Math.max(1, Math.floor(EDGES[b] / binHz));
@@ -72,15 +94,13 @@
       batch = [];
     }
   };
-  const stopMeter = () => { if (meter) { clearInterval(meter); meter = null; } batch = []; };
-  document.addEventListener('play', (e) => {
-    if (e.target instanceof HTMLMediaElement) join(e.target);
-  }, true);
+  const stopMeter = () => { if (meter) { clearInterval(meter); meter = null; } batch = []; quiet = 0; };
   document.addEventListener('pause', stopMeter, true);
   document.addEventListener('ended', stopMeter, true);
+  document.addEventListener('loadedmetadata', () => { gaveUp = false; }, true);   // a new song: try the copy again
   document.addEventListener('playing', (e) => {
     const v = e.target;
-    if (v instanceof HTMLMediaElement && hooked.has(v) && !meter) meter = setInterval(measure, 11);
+    if (v instanceof HTMLMediaElement && !meter && join(v)) meter = setInterval(measure, 11);
   }, true);
 
   const click = (sel) => { const b = document.querySelector(sel); if (b) b.click(); return !!b; };
