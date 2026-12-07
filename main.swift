@@ -1001,7 +1001,28 @@ func debugHoverLog(_ event: String) {
     else { try? line.write(to: url, atomically: true, encoding: .utf8) }
 }
 
-private let springy = Animation.spring(response: 0.42, dampingFraction: 0.78)
+private let springy = Animation(TrimmedSpring(response: 0.42, damping: 0.78))
+
+/// SwiftUI's spring, ended once less than 0.2% of the move is left. SwiftUI runs it until it has fully
+/// settled (0.81 s for the island's spring, ~97 frames at 120 Hz), redrawing the whole island every
+/// frame (~2 ms each), though the last third moves it less than half a pixel. Ended here it's the same
+/// motion in ~67 frames (0.56 s); the last step is under 0.5 pt even when the island grows 210 pt.
+struct TrimmedSpring: CustomAnimation {
+    let spring: Spring
+    let end: TimeInterval
+    init(response: Double, damping: Double) {
+        spring = Spring(response: response, dampingRatio: damping)
+        // An underdamped spring's swing shrinks by e^(-damping·ω·t) (ω = 2π / response); 1.3 covers the
+        // overshoot. Stop when that's under 0.2% of the move.
+        end = log(1.3 / 0.002) / (damping * 2 * .pi / response)
+    }
+    func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
+        time >= end ? nil : spring.value(target: value, time: time)
+    }
+    func velocity<V: VectorArithmetic>(value: V, time: TimeInterval, context: AnimationContext<V>) -> V? {
+        spring.velocity(target: value, time: time)
+    }
+}
 
 func timeText(_ seconds: Double) -> String {
     let s = max(0, Int(seconds.rounded()))
@@ -1064,7 +1085,9 @@ struct IslandView: View {
                     .fill(Color.black)
                 content(state)
                     .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
-                    .id(state)
+                    // The two open pages are one view (openPage): 📋 swaps only what's under the top row,
+                    // instead of the whole island being thrown away and drawn again.
+                    .id(state == .clipboard ? IslandState.expanded : state)
                 // The alert's words in their own layer, kept while the alert closes: the island already
                 // shows what comes next (state isn't .notice then), and drawn inside `content` they were
                 // removed in one frame instead of fading. Here their 0.12 s fade runs as the island shrinks.
@@ -1072,7 +1095,9 @@ struct IslandView: View {
                     noticeView(n).id(n.id).transition(.swapNotice)
                 }
             }
-            .frame(width: size.width, height: size.height)
+            // Pinned to the top: content taller than the island (for a moment while it springs smaller)
+            // is cut at the bottom, never centred, which moved the top row up and down.
+            .frame(width: size.width, height: size.height, alignment: .top)
             // Trimmed to the island's own rounded shape, not a rectangle: a notice fading out as the island
             // closes is drawn as one black layer, and a rectangle let it square off the rounded corners.
             .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: radius, bottomTrailingRadius: radius, style: .continuous))
@@ -1107,8 +1132,7 @@ struct IslandView: View {
         // Each notice has its own identity (in body): a new one replaces the old instead of SwiftUI
         // morphing the text (that morph rendered off-screen and took ~60 MB of graphics memory for a moment).
         case .notice: Color.clear                    // its words: the layer above (see body)
-        case .expanded: expanded
-        case .clipboard: clipboard
+        case .expanded, .clipboard: openPage
         }
     }
 
@@ -1339,7 +1363,7 @@ struct IslandView: View {
             .opacity(m.noticeShown && !m.noticeClosing ? 1 : 0)
         }
         .frame(height: m.notchHeight)
-        .animation(.spring(response: 0.45, dampingFraction: 0.82), value: m.noticeShown)
+        .animation(Animation(TrimmedSpring(response: 0.45, damping: 0.82)), value: m.noticeShown)
         // Fades quicker than the island closes (0.12 s, easing out), so the text is gone before the
         // closing edges reach it instead of being cut through by them.
         .animation(.easeOut(duration: 0.12), value: m.noticeClosing)
@@ -1347,14 +1371,30 @@ struct IslandView: View {
 
     // MARK: Expanded
 
-    var expanded: some View {
-        VStack(spacing: 4) {
+    /// The open island, both pages: one top row (Siri, ⚙︎, the ring or 🗑, 📋) and the alert and
+    /// activity rows under it stay where they are when 📋 switches pages; only the song or the list
+    /// changes (the old one out, then the new one in).
+    var openPage: some View {
+        VStack(spacing: 0) {
             topRow
-            activityRows
-            if m.showMusic, m.nowPlaying != nil { music }
+            // An alert, your activity or a download: on both pages, in the same place.
+            VStack(spacing: 4) { activityRows }
+                .padding(.top, m.activityRowCount > 0 ? 4 : 0)
+            ZStack(alignment: .top) {
+                // .swap: the old page is gone (0.08 s) before the new one fades in, so the song and the
+                // list are never drawn over each other.
+                if m.showingClipboard { clipboard.transition(.swap) }
+                else { expanded.transition(.swap) }
+            }
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, (m.showMusic && m.nowPlaying != nil) || m.download != nil || m.custom != nil || m.task != nil || m.liveNotice != nil ? 8 : 0)
+    }
+
+    /// The player page's own part: the music, 4 pt under the rows above it. No song: nothing, so the
+    /// page is exactly the top row's height.
+    @ViewBuilder var expanded: some View {
+        if m.showMusic, m.nowPlaying != nil { music.padding(.top, 4) }
     }
 
     /// Closed island: the artwork with the song's progress running round it, in the same style as the
@@ -1500,10 +1540,9 @@ struct IslandView: View {
 
     // MARK: Clipboard history
 
+    /// The clipboard page's own part: what's typed (⌥V), then the list.
     var clipboard: some View {
         VStack(spacing: 0) {
-            topRow
-            VStack(spacing: 4) { activityRows }       // an alert arriving now isn't hidden behind the list
             if m.clipFiltering, let typed = m.clipFilter {
                 // What's been typed in ⌥V's list (Esc clears it).
                 HStack(spacing: 6) {
@@ -1573,9 +1612,7 @@ struct IslandView: View {
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { f in m.clipListFrame = f }
                 }
             }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16)
     }
 }
 
@@ -6058,6 +6095,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wsnc = NSWorkspace.shared.notificationCenter
         wsnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.setAway(2, true) }
         wsnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.setAway(2, false) }
+        // Going to sleep (the lid closing, the Apple menu): the open island closes first, in case the
+        // screens-asleep notice comes late or not at all.
+        wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.closeForAway() }
         // Woken up: back on the notch, even if the screens changed while asleep without telling us.
         wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.placeOnNotchScreen() }
@@ -7410,11 +7450,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item)
         }
         outputMenuOpen = true
+        outputMenu = menu
         let mouse = host.convert(panel.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
         menu.popUp(positioning: nil, at: mouse, in: host)   // returns when the menu closes
+        outputMenu = nil
         outputMenuOpen = false
         leftSince = nil
     }
+    /// The output menu while it's open (going away closes it, with the island under it).
+    private weak var outputMenu: NSMenu?
 
     @objc private func pickOutput(_ item: NSMenuItem) {
         userPickedOutputAt = Date()          // your own choice: don't auto-pause for it
@@ -8617,6 +8661,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let was = screenAway
         if on { awayReasons.insert(reason) } else { awayReasons.remove(reason) }
         guard was != screenAway else { return }
+        if screenAway { closeForAway() }
         if screenAway {
             // Fade out, then stop every animation in the island (bars, glint, ring): nobody sees them,
             // but each frame would still cost WindowServer as much as a visible one.
@@ -8638,6 +8683,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateAudioTap()                         // back: bars listen again if music plays
             refreshMusic()
         }
+    }
+
+    /// The lid closed, the screen locked or slept, the screen saver started: the open island closes at once
+    /// (no animation: it's fading out, and its clock is about to stop). Coming back, it's closed; a pointer
+    /// still resting where the island was only lifts it again once it has moved off and back.
+    private func closeForAway() {
+        stopClipKeys()                                     // ⌥V's typing ends with the list
+        outputMenu?.cancelTracking()                       // an open output menu goes with the island
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) {
+            if model.expanded { model.expanded = false }
+            if model.lifted { model.lifted = false }
+        }
+        leftSince = nil; hoverSince = nil; hoverNeedsLeave = true
     }
 
     /// Stops (or restarts) the clock of every animation in the island at once.
