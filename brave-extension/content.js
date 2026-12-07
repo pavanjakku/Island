@@ -62,12 +62,14 @@
       // change the old copy can stay silent while the new song plays.
       const live = stream && stream.getAudioTracks().some(t => t.readyState === 'live');
       if (streamOf !== v || !live || fresh) {
-        if (stream) {                       // the old copy stops (the song itself plays on)
-          stream.removeEventListener('addtrack', connect);
-          stream.getTracks().forEach(t => t.stop());
-        }
+        const old = stream;
         stream = v.captureStream();
         streamOf = v;
+        if (old && old !== stream) {        // the old copy stops (the song itself plays on), but never
+          old.removeEventListener('addtrack', connect);   // a track the new copy still uses
+          const keep = new Set(stream.getTracks());
+          old.getTracks().forEach(t => { if (!keep.has(t)) t.stop(); });
+        }
         stream.addEventListener('addtrack', connect);   // a new song brings a new track
       }
       return connect();
@@ -105,14 +107,17 @@
     }
   };
   const stopMeter = () => { if (meter) { clearInterval(meter); meter = null; } batch = []; quiet = 0; };
-  document.addEventListener('pause', stopMeter, true);
-  document.addEventListener('ended', stopMeter, true);
+  // Only the player being measured stops it (an old player pausing after a new one started doesn't).
+  const stopIfMeasured = (e) => { if (!streamOf || e.target === streamOf) stopMeter(); };
+  document.addEventListener('pause', stopIfMeasured, true);
+  document.addEventListener('ended', stopIfMeasured, true);
   document.addEventListener('loadedmetadata', () => { gaveUp = false; }, true);   // a new song: try the copy again
   document.addEventListener('playing', (e) => {
     const v = e.target;
     if (!(v instanceof HTMLMediaElement)) return;
     if (!meter) { if (join(v)) meter = setInterval(measure, 11); }
-    else if (v !== streamOf) join(v);       // another player started while measuring: follow it
+    // Already measuring: follow another player that started, or take a new copy if this one's ended.
+    else if (v !== streamOf || !(stream && stream.getAudioTracks().some(t => t.readyState === 'live'))) join(v);
   }, true);
 
   const click = (sel) => { const b = document.querySelector(sel); if (b) b.click(); return !!b; };

@@ -3188,6 +3188,7 @@ final class AudioLevelTap {
     /// YouTube Music in Brave: the bars come from the extension measuring that tab alone (other Brave
     /// tabs don't move them). If its readings stop for a second, back to listening to all of Brave.
     private(set) var fromTab = false
+    private var tabSince = Date.distantPast
     /// The tab's readings sit on another loudness scale than the tap's: on a switch, the bars' memory
     /// of the recent loudest and the running average start again from the first reading (on `queue`).
     private var scaleIsTab: Bool?
@@ -3202,7 +3203,7 @@ final class AudioLevelTap {
 
     @discardableResult
     func start(bundleID: String) -> Bool {
-        let tab = bundleID == MusicPlayers.brave && BraveLink.shared.levelsFresh
+        let tab = bundleID == MusicPlayers.brave && (BraveLink.shared.levelsFresh || BraveLink.shared.tabMeasures)
         if isRunning && self.bundleID == bundleID && fromTab == tab { return true }
         stop()
         self.bundleID = bundleID
@@ -3446,6 +3447,7 @@ final class AudioLevelTap {
         noteScale(tab: true)
         fromTab = true
         startLog = "tab"
+        tabSince = Date()
         generation += 1
         let gen = generation
         queue.sync { self.queueGeneration = gen; self.lastDue = .now() }
@@ -3467,6 +3469,8 @@ final class AudioLevelTap {
     func checkSource() {
         guard isRunning, let b = bundleID, b == MusicPlayers.brave,
               BraveLink.shared.levelsFresh != fromTab else { return }
+        // Just started on the tab: give its readings 2 s to come before listening to all of Brave.
+        if fromTab, Date().timeIntervalSince(tabSince) < 2 { return }
         start(bundleID: b)
     }
 
@@ -3687,10 +3691,14 @@ final class BraveLink {
     private var levelsAt = Date.distantPast
     /// Readings came in the last second (the tab plays and the extension can measure it).
     var levelsFresh: Bool { Date().timeIntervalSince(levelsAt) < 1 }
+    /// The tab sent readings in the last 10 minutes (not cleared on pause): when a song starts again its
+    /// readings follow within a moment, so the bars wait for them instead of listening to all of Brave.
+    private var levelsEverAt = Date.distantPast
+    var tabMeasures: Bool { Date().timeIntervalSince(levelsEverAt) < 600 }
 
     private func levels(_ d: [String: Any]) {
         guard let rows = d["r"] as? [[NSNumber]] else { return }
-        levelsAt = Date()
+        levelsAt = Date(); levelsEverAt = levelsAt
         levelSink?(rows.map { $0.map(\.floatValue) })
     }
 

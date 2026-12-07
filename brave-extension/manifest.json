@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Island for YouTube Music",
-  "version": "1.5",
+  "version": "1.7",
   "description": "Shows the YouTube Music song playing in Brave on Island (the Dynamic Island for the Mac) and lets the island play, pause, skip and seek.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs2uMUr1B70XnizAKyb20kvCUQRaptKrYWMryHsKJC63Tb80GNiEqSEHuE7YhjGuMfWjRrfMR9jxF+wCRI7kByJ17OCRRs4L8vbGKR98aK/IBe4Fui9arLC64gV/nyZZjPJN7bCvGna/A2CQRkVThtloiQoq+lqxFpGrwyDzzrTSWcTMeOXscHsv6cRre4C6fVdUk/IBFwdz4AtV5t3XRi9FQ+i1NpZIrrvw/KVSv6/PpY9aMRQE7xwuKNJG3OnZg2DIjtBNAj6cols2DrRiiPgM6YQcWzXKHPiWlgdtci9AZ07S/N2PoBYhlAT7vVMKZGU9vWODK+DcYaVWCgEp6bwIDAQAB",
   "permissions": ["nativeMessaging"],
