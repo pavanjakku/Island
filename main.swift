@@ -6,7 +6,7 @@
 // Notice    drops down for a few seconds (charging, low battery, headphones)
 // Expanded  click the island: music controls, clipboard, Siri and Settings buttons
 // Clipboard click 📋 in the open island: the last things you copied; click one to copy it again
-// Settings  the ⚙︎ button beside Siri in the open island (right-click the clipboard page: Clear History).
+// Settings  the ⚙︎ button beside Siri in the open island (🗑 beside 📋 on the clipboard page: Clear History).
 
 import Cocoa
 import SwiftUI
@@ -196,6 +196,7 @@ final class IslandModel: ObservableObject {
             isOpen = expanded
             guard !expanded else { return }
             if showingClipboard { showingClipboard = false }   // opens on the player next time
+            if confirmClear { confirmClear = false }           // a half-done 🗑 click doesn't wait for next time
             if hoverClip != nil { hoverClip = nil }            // no row left lit for next time
             if clipFilter != nil { clipFilter = nil }          // typing ends with the list
             clipPointerY = nil; clipScrollY = 0
@@ -214,10 +215,17 @@ final class IslandModel: ObservableObject {
     /// A video is playing full screen: keep to the bare notch (alerts still show).
     @Published var videoFullScreen = false
     /// The open island is showing clipboard history instead of the player.
-    @Published var showingClipboard = false
+    @Published var showingClipboard = false {
+        didSet { if !showingClipboard, confirmClear { confirmClear = false } }
+    }
+    /// 🗑 beside 📋 was clicked once: it's red, and a second click within 3 s clears the list.
+    @Published var confirmClear = false
     /// Pinned items first, then the rest newest first (at most `clipLimit` of those). Set with `arrange`.
     @Published var clips: [ClipItem] = [] {
-        didSet { refilter(); relightClip(); keepPick() }     // pin / remove / a new copy moves rows under a still pointer; all copies searched again
+        didSet {
+            refilter(); relightClip(); keepPick()     // pin / remove / a new copy moves rows under a still pointer; all copies searched again
+            if clips.isEmpty, confirmClear { confirmClear = false }   // emptied another way: 🗑 doesn't come back red with the next copy
+        }
     }
     /// What's been typed while ⌥V's list is open (nil: the list didn't come from ⌥V, keys aren't taken).
     /// Only the rows that contain it show; it's never kept once the list closes.
@@ -1021,6 +1029,7 @@ struct IslandActions {
     var previous: () -> Void
     var expand: () -> Void
     var toggleClipboard: () -> Void
+    var clearClips: () -> Void = {}
     var openSiri: () -> Void
     var openSettings: () -> Void = {}
     var copyClip: (ClipItem) -> Void
@@ -1467,7 +1476,18 @@ struct IslandView: View {
             .padding(.leading, -5)               // the tiles 14 pt from the edge, as 📋 is on the right
             Spacer()
             HStack(spacing: 2) {
-                if m.showDevices, let d = m.devices.first { DeviceRing(device: d, all: m.devices, showCase: m.showingCase) }   // the lowest battery
+                // Beside the notch there's room for two: the battery ring, or 🗑 on a clipboard page with copies
+                // (a third would sit under the notch, out of sight). The ring stays on the music page.
+                let showClear = m.showingClipboard && !m.clips.isEmpty
+                if !showClear, m.showDevices, let d = m.devices.first { DeviceRing(device: d, all: m.devices, showCase: m.showingCase) }   // the lowest battery
+                if showClear {
+                    // Clear History, beside 📋 on the clipboard page. Two clicks: the first turns it red.
+                    // Same size and colour as 📋 beside it; red once it's asking.
+                    IconButton(symbol: m.confirmClear ? "trash.fill" : "trash", size: 15) { actions.clearClips() }
+                        .foregroundColor(m.confirmClear ? .red : islandWhite)
+                        .help(m.confirmClear ? "Click again to clear every copy, pinned ones too" : "Clear History")
+                        .transition(.opacity)
+                }
                 IconButton(symbol: m.showingClipboard ? "doc.on.clipboard.fill" : "doc.on.clipboard", size: 15) {
                     actions.toggleClipboard()
                 }
@@ -5523,7 +5543,6 @@ final class ClipDragSource: NSObject, NSDraggingSource {
 }
 
 final class IslandHostingView<V: View>: NSHostingView<V> {
-    var onRightClick: ((NSEvent) -> Void)?
     /// A clipboard row's drag ended: where (screen point) and what the app did with it ([] = refused).
     var onDragEnded: ((NSPoint, NSDragOperation) -> Void)? {
         get { dragSource.onEnded } set { dragSource.onEnded = newValue }
@@ -5531,7 +5550,8 @@ final class IslandHostingView<V: View>: NSHostingView<V> {
     private let dragSource = ClipDragSource()
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
+    /// A right-click on the island does nothing (Clear History is 🗑 beside 📋; settings are ⚙︎ beside Siri).
+    override func rightMouseDown(with event: NSEvent) {}
 
     /// Starts a drag of these items with this picture under the pointer.
     func startDrag(_ writers: [NSPasteboardWriting], image: NSImage) -> Bool {
@@ -5924,6 +5944,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toggleClipboard: { [weak self] in
                 self?.model.now = Date(); self?.model.clipPointerY = nil; self?.model.clipScrollY = 0; self?.model.showingClipboard.toggle()
             },
+            clearClips: { [weak self] in self?.clearClipsButton() },
             openSiri: { [weak self] in self?.openSiri() },
             openSettings: { [weak self] in self?.openSettings() },
             copyClip: { [weak self] c in self?.copyClip(c, plain: NSEvent.modifierFlags.contains(.option)) },
@@ -5945,7 +5966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Never in screen shares, recordings or screenshots (Zoom, Meet, Teams, FaceTime, QuickTime,
         // ⇧⌘3…): others see the plain notch area. Test hook "capture:on" shows it until a restart.
         panel.sharingType = hideFromSharing ? .none : .readOnly
-        // Its menus too (right-click, output device): each menu window is hidden the moment it opens.
+        // Its menus too (the output device menu): each menu window is hidden the moment it opens.
         for name in [NSMenu.didBeginTrackingNotification, NSWindow.didChangeOcclusionStateNotification,
                      NSWindow.didUpdateNotification] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
@@ -5961,7 +5982,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isMovable = false
 
         host = IslandHostingView(rootView: IslandView(m: model, actions: actions))
-        host.onRightClick = { [weak self] e in self?.showRightClickMenu(e) }
         host.onDragEnded = { [weak self] p, op in self?.dragEnded(at: p, operation: op) }
         panel.contentView = host
 
@@ -8530,27 +8550,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         loudnessProbes.removeAll()
     }
 
-    // MARK: Right-click (the clipboard page's Clear History)
+    // MARK: Clear History (🗑 beside 📋, and Settings)
 
-    private func showRightClickMenu(_ event: NSEvent) {
-        // Only the clipboard page has one (Clear History). Settings are the ⚙︎ button beside Siri;
-        // a right-click anywhere else (the closed island, the main page) does nothing.
-        guard model.state == .clipboard else { return }
-        let menu = NSMenu()
-        menu.autoenablesItems = false              // so Clear History really greys out on an empty list
-        let clear = NSMenuItem(title: "Clear History", action: #selector(clearClips), keyEquivalent: "")
-        clear.target = self
-        clear.isEnabled = !model.clips.isEmpty
-        menu.addItem(clear)
-        outputMenuOpen = true                       // keep the island open while the menu is up
-        NSMenu.popUpContextMenu(menu, with: event, for: host)   // returns when the menu closes
-        outputMenuOpen = false
-        leftSince = nil
-    }
-
-    @objc private func clearClips() {
+    private func clearClips() {
         model.clips.forEach { clipWatcher.clearIfCurrent($0) }
         model.clips = []
+    }
+
+    private var clearAskedAt = Date.distantPast
+    /// 🗑 on the clipboard page: the first click asks (it turns red for 3 s), the second clears, as
+    /// Clear History does. One stray click beside 📋 never loses the list.
+    private func clearClipsButton() {
+        holdOpenUntil = max(holdOpenUntil, Date().addingTimeInterval(0.3))   // the list shrinking isn't the pointer leaving
+        if model.confirmClear {
+            // A double-click isn't two choices: the second click counts only once the red has shown a moment.
+            guard Date().timeIntervalSince(clearAskedAt) > 0.4 else { return }
+            model.confirmClear = false
+            clearClips()
+            return
+        }
+        model.confirmClear = true
+        let asked = Date(); clearAskedAt = asked
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.clearAskedAt == asked else { return }
+            self.model.confirmClear = false
+        }
     }
 
     /// Off now and at future logins; ./enable.sh turns it back on.
@@ -8661,6 +8685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "clipboard": holdOpenUntil = Date().addingTimeInterval(4); expand(); model.showingClipboard = true
         case _ where what.hasPrefix("cliptype:"):                // cliptype:<text>: typed into ⌥V's list (not into any app)
             for ch in what.dropFirst(9) { _ = typeInClipList(code: -1, text: String(ch)) }
+        case "clipclear": clearClipsButton()                     // as a click on 🗑 (twice clears the list)
         case "clipkey:esc": _ = typeInClipList(code: kVK_Escape, text: nil)
         case "clipkey:delete": _ = typeInClipList(code: kVK_Delete, text: nil)
         case "clipkey:up": _ = typeInClipList(code: kVK_UpArrow, text: nil)
