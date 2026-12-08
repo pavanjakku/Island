@@ -5990,6 +5990,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// False until the first check after launch: sounds already playing then are not "new".
     private var otherAudioPrimed = false
     private var musicWasPlaying = false
+    /// Apps that had sound open when you started the music (a video paused on a site, a browser…):
+    /// Island never pauses the music for them, even when their sound starts later. By app, with
+    /// when each last had sound open; dropped after 5 minutes without any (tab or app closed).
+    private var keptApps: [String: Date] = [:]
     private var resumeQuietSince: Date?
     private var restTick = 0
     private var playerMuted = false
@@ -6024,7 +6028,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // commands live in Island.noindex). Test hooks write them again when asked.
         if !UserDefaults.standard.bool(forKey: "debugLogs") {
             let dir = NSHomeDirectory() + "/Library/Application Support/Island.noindex/"
-            for f in ["status.txt", "glide.txt", "levels.txt", "raw.txt", "case.log", "watchdog.log", "hover.log", "ring.log"] {
+            for f in ["status.txt", "glide.txt", "levels.txt", "raw.txt", "case.log", "watchdog.log", "hover.log", "ring.log", "pause.log"] {
                 try? FileManager.default.removeItem(atPath: dir + f)
             }
         }
@@ -6547,6 +6551,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     /// A line in Island.noindex/case.log (the last 50): when a case went on its charger and what the ring did.
+    /// A line in Island.noindex/pause.log (the last 50): why "Pause for other sound" armed or paused.
+    private func pauseLog(_ line: String) {
+        guard UserDefaults.standard.bool(forKey: "debugLogs") else { return }   // only for testing: nothing kept otherwise
+        let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/pause.log")
+        let old = (try? String(contentsOf: url, encoding: .utf8))?.split(separator: "\n").suffix(49).joined(separator: "\n") ?? ""
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss.S"
+        try? (old + (old.isEmpty ? "" : "\n") + f.string(from: Date()) + " " + line).write(to: url, atomically: true, encoding: .utf8)
+    }
     private func caseLog(_ line: String) {
         guard UserDefaults.standard.bool(forKey: "debugLogs") else { return }   // only for testing: nothing kept otherwise
         let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/case.log")
@@ -8504,6 +8516,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // its silences (video paused) are noted so a quick pause → play music → resume still counts.
         let musicPlaying = model.nowPlaying?.isPlaying == true
         defer { musicWasPlaying = musicPlaying }
+        // You started the music over these apps: leave the music alone for them from now on.
+        if musicPlaying, !musicWasPlaying {
+            for src in sources where keptApps[src.bundle] == nil { pauseLog("music started · \(src.bundle) kept: never pauses the music") }
+            for src in sources { keptApps[src.bundle] = now }
+        }
+        for src in sources where keptApps[src.bundle] != nil { keptApps[src.bundle] = now }
+        keptApps = keptApps.filter { now.timeIntervalSince($0.value) < 300 }
         if let q = resumeQuietSince {
             if musicPlaying || !sources.isEmpty { resumeQuietSince = nil }          // music back, or a video again
             else if now.timeIntervalSince(q) >= 10, let np = model.nowPlaying {
@@ -8530,6 +8549,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         for src in sources {
+            if keptApps[src.bundle] != nil {           // started the music over it: never measured, never paused for
+                if let p = loudnessProbes[src.id] { p.stop(); loudnessProbes[src.id] = nil }
+                continue
+            }
             let isNew = otherAudioSince[src.id] == nil
             let since = otherAudioSince[src.id] ?? now
             otherAudioSince[src.id] = since
@@ -8554,6 +8577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         // Also if it started or resumed in the last 15 s (Stremio closes its sound while
                         // paused, so a resume shows up as a fresh start): you're switching back to the video.
                         if now.timeIntervalSince(p.lastSilentAt) < 15 || now.timeIntervalSince(since) < 15 { p.armed = true }
+                        pauseLog("music started · \(src.bundle) silent \(Int(now.timeIntervalSince(p.lastSilentAt)))s ago, sound since \(Int(now.timeIntervalSince(since)))s · armed=\(p.armed)")
                     }
                     let share = p.takeLoudShare()
                     if let share, now.timeIntervalSince(p.started) >= 0.6 {   // skip the silent warm-up
@@ -8565,13 +8589,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let soundNow = p.recent.count >= 4
                         && p.recent.reduce(0, +) / Double(p.recent.count) >= 0.4
                         && p.recent.filter({ $0 > 0.15 }).count >= 3
-                    if p.quietTicks >= 6 { p.sounding = false; p.armed = true; p.keepMusic = false }   // 3 s of real silence (video paused)
+                    if p.quietTicks >= 6 { if !p.armed { pauseLog("\(src.bundle) quiet 3 s · armed") }; p.sounding = false; p.armed = true; p.keepMusic = false }   // 3 s of real silence (video paused)
                     // Music just (re)started and this app is silent right now (video paused):
                     // its next sound is a resume, even if that comes within 3 s.
-                    if !p.armed, !p.sounding, !p.keepMusic, p.quietTicks >= 1, p.recent.count <= 2 { p.armed = true }
+                    if !p.armed, !p.sounding, !p.keepMusic, p.quietTicks >= 1, p.recent.count <= 2 { p.armed = true; pauseLog("\(src.bundle) quiet right after play · recent=\(p.recent.map { String(format: "%.2f", $0) }) · armed") }
                     if soundNow, !p.sounding {
                         p.sounding = true
                         startedNow = p.armed
+                        pauseLog("\(src.bundle) sounding · recent=\(p.recent.map { String(format: "%.2f", $0) }) · \(p.armed ? "PAUSE music" : "left alone")")
                         p.armed = false
                     }
                 }
