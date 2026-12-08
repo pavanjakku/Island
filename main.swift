@@ -6098,6 +6098,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startAppInstallWatch()
         startSystemWatch()
         startHeadphoneWatch()
+        startInputDeviceWatch()
         audioTap.onLevels = { [weak self] levels in self?.levelsArrived(levels) }
         // Muted or at 0 (or back): the bars rest or wake at once, told by macOS rather than asked.
         OutputSilence.shared.onChange = { [weak self] silent in
@@ -8290,6 +8291,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     static func duration(_ minutes: Int) -> String {
         minutes < 60 ? "\(minutes) min" : minutes % 60 == 0 ? "\(minutes / 60) h" : "\(minutes / 60) h \(minutes % 60) min"
+    }
+
+    // MARK: Mouse, keyboard, trackpad
+
+    private var inputDevicePort: IONotificationPortRef?
+    /// A Magic Mouse, Keyboard or Trackpad turned on or off: the ring follows at once instead of at the
+    /// next 15 s read. macOS tells us through IOKit; a new one's battery is known a few seconds later.
+    private func startInputDeviceWatch() {
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        inputDevicePort = port
+        IONotificationPortSetDispatchQueue(port, .main)
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        let callback: IOServiceMatchingCallback = { ctx, iter in
+            var changed = false
+            while true { let s = IOIteratorNext(iter); if s == 0 { break }; IOObjectRelease(s); changed = true }
+            guard changed, let ctx else { return }
+            let me = Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue()
+            for after in [0.3, 2, 5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak me] in me?.refreshDevices(force: true) }
+            }
+        }
+        for kind in [kIOFirstMatchNotification, kIOTerminatedNotification] {
+            var iter: io_iterator_t = 0
+            guard IOServiceAddMatchingNotification(port, kind, IOServiceMatching("AppleDeviceManagementHIDEventService"),
+                                                   callback, me, &iter) == KERN_SUCCESS else { continue }
+            while true { let s = IOIteratorNext(iter); if s == 0 { break }; IOObjectRelease(s) }   // arms it; what's there now isn't news
+        }
     }
 
     // MARK: Headphones
