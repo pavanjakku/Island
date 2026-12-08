@@ -3203,7 +3203,9 @@ final class AudioLevelTap {
 
     @discardableResult
     func start(bundleID: String) -> Bool {
-        let tab = bundleID == MusicPlayers.brave && (BraveLink.shared.levelsFresh || BraveLink.shared.tabMeasures)
+        // Starting afresh (a song starts): wait for the tab if it measured lately. Already running (the
+        // 2 s check, a refresh): follow only readings that are coming now, so a silent tab falls back.
+        let tab = bundleID == MusicPlayers.brave && (BraveLink.shared.levelsFresh || (!isRunning && BraveLink.shared.tabMeasures))
         if isRunning && self.bundleID == bundleID && fromTab == tab { return true }
         stop()
         self.bundleID = bundleID
@@ -3694,10 +3696,12 @@ final class BraveLink {
     /// The tab sent readings in the last 10 minutes (not cleared on pause): when a song starts again its
     /// readings follow within a moment, so the bars wait for them instead of listening to all of Brave.
     private var levelsEverAt = Date.distantPast
+    /// Test hook "tabreadings:off": ignore the tab's readings, as if the extension stopped measuring.
+    var dropReadings = false
     var tabMeasures: Bool { Date().timeIntervalSince(levelsEverAt) < 600 }
 
     private func levels(_ d: [String: Any]) {
-        guard let rows = d["r"] as? [[NSNumber]] else { return }
+        guard !dropReadings, let rows = d["r"] as? [[NSNumber]] else { return }
         levelsAt = Date(); levelsEverAt = levelsAt
         levelSink?(rows.map { $0.map(\.floatValue) })
     }
@@ -9006,6 +9010,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "away:off": setAway(9, false)
         case "back": setAway(0, false)          // …and stopping
         case "nomusic": fakeMusicUntil = .distantPast; model.nowPlaying = nil           // preview: as if no music app is running
+        case "tabreadings:off": BraveLink.shared.dropReadings = true
+        case "tabreadings:on": BraveLink.shared.dropReadings = false
+        case "tapstop": audioTap.stop()   // the next tick starts it again, as when a song starts
         case "hold": holdOpenUntil = Date().addingTimeInterval(4); expand()
         case "samplemusic", "samplemusic:playing", "samplemusic:loading":   // preview the player with a sample song (no app needed)
             let playing = what.hasSuffix(":playing") || what.hasSuffix(":loading")   // shown as playing (ring, glint), nothing really plays
