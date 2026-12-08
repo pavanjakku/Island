@@ -6005,12 +6005,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hoverDelay: TimeInterval { UserDefaults.standard.object(forKey: "hoverDelay") as? Double ?? 1.0 }
     private var powerSource: CFRunLoopSource?
     private var clipsWatch: AnyCancellable?          // keeps Settings' Clear History in step with the list
+    private var closeWatch: AnyCancellable?          // the island closing (from anywhere) stops the ring's steps
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Motion.follow()
         clipsWatch = model.$clips.map(\.isEmpty).removeDuplicates().sink { [weak self] empty in
             self?.settingsWindow.clipsChanged(empty: empty)
+        }
+        closeWatch = model.$expanded.removeDuplicates().sink { [weak self] open in
+            if !open { self?.stopRingTurn() }
         }
         NotificationCenter.default.addObserver(forName: Motion.changed, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.model.reduceMotion != Motion.reduced else { return }
@@ -6525,7 +6529,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// counts as newer than any read already under way (which would put the old charging state back).
     private var devicesRead = 0, devicesShown = 0
     private var lastDocked: [String] = []               // which AirPods sit in their case, as last seen
-    private var caseCycle = 0                            // each opening restarts the AirPods → case → AirPods turn
     /// Whether each AirPods case was charging at the last look (nil: not seen yet, so nothing happens at
     /// launch or when a case first shows up already on its charger).
     private var caseWasCharging: [String: Bool] = [:]
@@ -6593,15 +6596,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard model.devices.first?.name == name else { return }   // the ring shows another device
         showCaseFor3s()
     }
+    /// The ring's steps after opening (or the case for 3 s): one timer, stopped when the island closes,
+    /// so nothing keeps running while it's closed.
+    private var ringTimer: Timer?
+    private func stopRingTurn() {
+        ringTimer?.invalidate()
+        ringTimer = nil
+    }
+    private func startRingTimer(every seconds: TimeInterval, repeats: Bool, _ tick: @escaping (Timer) -> Void) {
+        let t = Timer(timeInterval: seconds, repeats: repeats, block: tick)
+        RunLoop.main.add(t, forMode: .common)          // keeps stepping while a menu is open
+        ringTimer = t
+    }
+
     /// The case right now for 3 s, then the AirPods (a case put on its charger while the island is open).
     private func showCaseFor3s() {
-        caseCycle += 1
-        let cycle = caseCycle
+        stopRingTurn()
         model.ringName = nil                                     // back on the AirPods, then their case
         model.showingCase = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, cycle == self.caseCycle else { return }
-            self.model.showingCase = false
+        startRingTimer(every: 3, repeats: false) { [weak self] _ in
+            self?.model.showingCase = false
+            self?.ringTimer = nil
         }
     }
 
@@ -6609,32 +6624,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// case is under 50%, every other connected device (and its case), then back to the first.
     /// Decided 3 s in, when the read made on opening has arrived.
     private func startCaseTurn() {
-        caseCycle += 1
-        let cycle = caseCycle
+        stopRingTurn()
         model.ringName = nil
         model.showingCase = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, cycle == self.caseCycle, self.model.expanded, let first = self.model.devices.first else { return }
-            let all = self.model.devices
-            var steps: [(name: String, onCase: Bool)] = first.caseLevel != nil ? [(first.name, true)] : []
-            if all.contains(where: { $0.percent < 50 || ($0.caseLevel ?? 100) < 50 }) {
-                for d in all.dropFirst() {
-                    steps.append((d.name, false))
-                    if d.caseLevel != nil { steps.append((d.name, true)) }
+        var steps: [(name: String, onCase: Bool)]? = nil
+        var next = 0
+        startRingTimer(every: 3, repeats: true) { [weak self] _ in
+            guard let self, self.model.expanded else { self?.stopRingTurn(); return }
+            if steps == nil {
+                guard let first = self.model.devices.first else { self.stopRingTurn(); return }
+                let all = self.model.devices
+                var s: [(name: String, onCase: Bool)] = first.caseLevel != nil ? [(first.name, true)] : []
+                if all.contains(where: { $0.percent < 50 || ($0.caseLevel ?? 100) < 50 }) {
+                    for d in all.dropFirst() {
+                        s.append((d.name, false))
+                        if d.caseLevel != nil { s.append((d.name, true)) }
+                    }
                 }
+                guard !s.isEmpty else { self.stopRingTurn(); return }
+                s.append((first.name, false))
+                steps = s
             }
-            guard !steps.isEmpty else { return }
-            steps.append((first.name, false))
-            for (i, step) in steps.enumerated() {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3 * Double(i)) { [weak self] in
-                    guard let self, cycle == self.caseCycle, self.model.expanded else { return }
-                    let last = i == steps.count - 1
-                    // A device gone since (turned off): skip it, the ring stays where it is.
-                    guard last || self.model.devices.contains(where: { $0.name == step.name }) else { return }
-                    self.model.ringName = last ? nil : step.name
-                    self.model.showingCase = step.onCase
-                }
-            }
+            guard let steps, next < steps.count else { self.stopRingTurn(); return }
+            let step = steps[next]
+            let last = next == steps.count - 1
+            next += 1
+            if last { self.stopRingTurn() }
+            // A device gone since (turned off): skip it, the ring stays where it is.
+            guard last || self.model.devices.contains(where: { $0.name == step.name }) else { return }
+            self.model.ringName = last ? nil : step.name
+            self.model.showingCase = step.onCase
         }
     }
     private func dockedAirPods(_ parts: [String: [String: (percent: Int, inCase: Bool)]] = airPodParts()) -> [String] {
@@ -9026,7 +9045,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
             let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) " +   // counts only, never contents
                 "clipKeys=\(clipKeysOn) typed=\(model.clipFilter?.count ?? -1) shown=\(model.shownClips.count) pick=\(model.clipPick) "
-            let text = clipCount + dl + posText + "rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = clipCount + dl + posText + "ringTimer=\(ringTimer != nil) ring=\(model.ringName ?? "-") rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
