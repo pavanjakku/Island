@@ -182,10 +182,13 @@ final class IslandModel: ObservableObject {
     /// (a copy, a tap, other news, the open island), though it is still drawn while it fades.
     var liveNotice: Notice? { noticeClosing ? nil : notice }
     @Published var battery: BatteryInfo?
-    /// Connected Bluetooth devices that report a battery (AirPods, a Magic Mouse…), lowest first.
+    /// Connected Bluetooth devices that report a battery (AirPods, a Magic Mouse…), in ring order
+    /// (see ringOrder): the first is the one the ring rests on.
     @Published var devices: [DeviceBattery] = []
     /// The ring shows the AirPods' case for 3 s, 3 s after the island opens.
     @Published var showingCase = false
+    /// The device the ring shows while it steps through them after opening; nil = the first.
+    @Published var ringName: String?
     @Published var download: DownloadInfo?
     @Published var custom: CustomActivity?
     @Published var task: SystemTask?                    // a Finder copy or Time Machine backup
@@ -1524,7 +1527,9 @@ struct IslandView: View {
                 // Beside the notch there's room for two: the battery ring, or 🗑 on a clipboard page with copies
                 // (a third would sit under the notch, out of sight). The ring stays on the music page.
                 let showClear = m.showingClipboard && !m.clips.isEmpty
-                if !showClear, m.showDevices, let d = m.devices.first { DeviceRing(device: d, all: m.devices, showCase: m.showingCase) }   // the lowest battery
+                if !showClear, m.showDevices, let d = m.devices.first(where: { $0.name == m.ringName }) ?? m.devices.first {
+                    DeviceRing(device: d, all: m.devices, showCase: m.showingCase)   // AirPods first (see ringOrder)
+                }
                 if showClear {
                     // Clear History, beside 📋 on the clipboard page. Two clicks: the first turns it red.
                     // Same size and colour as 📋 beside it; red once it's asking.
@@ -5362,7 +5367,14 @@ func connectedDeviceBatteries() -> [DeviceBattery] {
             }
         }
     }
-    return playable(out).sorted { $0.percent < $1.percent }
+    return ringOrder(playable(out))
+}
+
+/// The ring's order: a mouse, keyboard or trackpad at 20% or under first (lowest first), then
+/// headphones (AirPods), then the rest, each lowest first. The ring rests on the first.
+func ringOrder(_ devices: [DeviceBattery]) -> [DeviceBattery] {
+    func rank(_ d: DeviceBattery) -> Int { !d.isAudio && d.percent <= 20 ? 0 : d.isAudio ? 1 : 2 }
+    return devices.sorted { (rank($0), $0.percent) < (rank($1), $1.percent) }
 }
 
 /// "L 84%  R 80%" style battery text for a connected Bluetooth device, or nil.
@@ -6584,6 +6596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showCaseFor3s() {
         caseCycle += 1
         let cycle = caseCycle
+        model.ringName = nil                                     // back on the AirPods, then their case
         model.showingCase = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self, cycle == self.caseCycle else { return }
@@ -6591,16 +6604,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Once per opening, 3 s apart: the first device (AirPods), its case, and then, if any device or
+    /// case is under 50%, every other connected device (and its case), then back to the first.
+    /// Decided 3 s in, when the read made on opening has arrived.
     private func startCaseTurn() {
         caseCycle += 1
         let cycle = caseCycle
+        model.ringName = nil
         model.showingCase = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, cycle == self.caseCycle, self.model.expanded, self.model.devices.first?.caseLevel != nil else { return }
-            self.model.showingCase = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                guard let self, cycle == self.caseCycle else { return }
-                self.model.showingCase = false
+            guard let self, cycle == self.caseCycle, self.model.expanded, let first = self.model.devices.first else { return }
+            let all = self.model.devices
+            var steps: [(name: String, onCase: Bool)] = first.caseLevel != nil ? [(first.name, true)] : []
+            if all.contains(where: { $0.percent < 50 || ($0.caseLevel ?? 100) < 50 }) {
+                for d in all.dropFirst() {
+                    steps.append((d.name, false))
+                    if d.caseLevel != nil { steps.append((d.name, true)) }
+                }
+            }
+            guard !steps.isEmpty else { return }
+            steps.append((first.name, false))
+            for (i, step) in steps.enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3 * Double(i)) { [weak self] in
+                    guard let self, cycle == self.caseCycle, self.model.expanded else { return }
+                    let last = i == steps.count - 1
+                    // A device gone since (turned off): skip it, the ring stays where it is.
+                    guard last || self.model.devices.contains(where: { $0.name == step.name }) else { return }
+                    self.model.ringName = last ? nil : step.name
+                    self.model.showingCase = step.onCase
+                }
             }
         }
     }
@@ -8884,9 +8916,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let symbol = deviceSymbol(kind: kind, name: f[0])
                 let c = f.count > 3 ? f[3] : ""              // case level, "c" at the end = charging: "45c"
                 let cl = Int(c.replacingOccurrences(of: "c", with: ""))
-                return DeviceBattery(name: f[0], symbol: symbol, percent: p, detail: "\(p)%", isAudio: false,   // fake: never filtered
+                return DeviceBattery(name: f[0], symbol: symbol, percent: p, detail: "\(p)%", isAudio: isAudioKind(kind),
                                      caseLevel: cl, caseSymbol: cl == nil ? nil : caseSymbol(symbol), caseCharging: c.hasSuffix("c"))
-            }.sorted { $0.percent < $1.percent }
+            }
+            model.devices = ringOrder(model.devices)
         case _ where what.hasPrefix("installed:"):   // installed:<app path>: the alert for that app being installed
             announceInstalled(String(what.dropFirst(10)))
         case _ where what.hasPrefix("drivemountat:"):   // drivemountat:<path>: a drive mounted there (real measuring, Time Machine check)
