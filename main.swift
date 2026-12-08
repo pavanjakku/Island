@@ -2113,7 +2113,8 @@ struct DeviceRing: View {
                     .offset(x: 2.5, y: 2.5)
             }
         }
-        .animation(.easeInOut(duration: 0.35), value: onCase)
+        // Another device or its case: the icon cross-fades and the ring slides to the new level and colour.
+        .animation(.easeInOut(duration: 0.35), value: "\(device.name)|\(onCase)")
         .frame(width: 26, height: 26)
         .padding(.trailing, -1)                     // 8 pt to 📋, the same gap as Siri to Settings
         .help(all.map { "\($0.name): \($0.detail)" }.joined(separator: "\n"))
