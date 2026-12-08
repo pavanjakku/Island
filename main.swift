@@ -5298,6 +5298,25 @@ func airPodParts() -> [String: [String: (percent: Int, inCase: Bool)]] {
     return out
 }
 
+/// Battery levels IOKit has for Bluetooth input devices (Magic Mouse, Keyboard, Trackpad),
+/// keyed by address in IOKit's form ("bc-89-a7-e6-66-d2").
+func hidBatteryLevels() -> [String: Int] {
+    var out: [String: Int] = [:]
+    var iter: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleDeviceManagementHIDEventService"), &iter) == KERN_SUCCESS else { return out }
+    defer { IOObjectRelease(iter) }
+    while true {
+        let s = IOIteratorNext(iter)
+        if s == 0 { break }
+        defer { IOObjectRelease(s) }
+        guard let p = IORegistryEntryCreateCFProperty(s, "BatteryPercent" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int,
+              let a = IORegistryEntryCreateCFProperty(s, "DeviceAddress" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+        else { continue }
+        out[a.lowercased().replacingOccurrences(of: ":", with: "-")] = p
+    }
+    return out
+}
+
 /// Every connected Bluetooth device that reports a battery, lowest first. Runs system_profiler
 /// (~0.2 s): call it off the main thread.
 func connectedDeviceBatteries() -> [DeviceBattery] {
@@ -5306,13 +5325,18 @@ func connectedDeviceBatteries() -> [DeviceBattery] {
           let sections = json["SPBluetoothDataType"] as? [[String: Any]] else { return [] }
     var out: [DeviceBattery] = []
     let buds = airPodParts()
+    let hid = hidBatteryLevels()
     for section in sections {
         for entry in section["device_connected"] as? [[String: Any]] ?? [] {
             for (name, value) in entry {
                 guard let props = value as? [String: Any] else { continue }
                 func pct(_ k: String) -> Int? { (props[k] as? String).flatMap { Int($0.replacingOccurrences(of: "%", with: "")) } }
                 let l = pct("device_batteryLevelLeft"), r = pct("device_batteryLevelRight")
-                let main = pct("device_batteryLevelMain"), caseLevel = pct("device_batteryLevelCase")
+                // A Magic Mouse/Keyboard/Trackpad: newer macOS leaves its level out of system_profiler,
+                // so take IOKit's for the same Bluetooth address.
+                let address = (props["device_address"] as? String)?.lowercased().replacingOccurrences(of: ":", with: "-")
+                let main = pct("device_batteryLevelMain") ?? address.flatMap { hid[$0] }
+                let caseLevel = pct("device_batteryLevelCase")
                 guard var lowest = [l, r].compactMap({ $0 }).min() ?? main else { continue }
                 var parts: [String] = []
                 if let l, let r { parts = l == r ? ["\(l)%"] : ["L \(l)%", "R \(r)%"] }
