@@ -8520,6 +8520,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if musicPlaying, !musicWasPlaying {
             for src in sources where keptApps[src.bundle] == nil { pauseLog("music started · \(src.bundle) kept: never pauses the music") }
             for src in sources { keptApps[src.bundle] = now }
+            // The music is back: the pause Island made is over, so no "Resume" hint when that app closes later.
+            pausedFor.removeAll(); pausedAt.removeAll(); resumeQuietSince = nil
         }
         for src in sources where keptApps[src.bundle] != nil { keptApps[src.bundle] = now }
         keptApps = keptApps.filter { now.timeIntervalSince($0.value) < 300 }
