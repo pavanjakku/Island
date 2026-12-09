@@ -4388,6 +4388,17 @@ final class MediaWatcher {
                     if c.app == "Music",
                        let data = self.run("if application \"Music\" is running then tell application \"Music\" to return raw data of artwork 1 of current track")?.data {
                         art = .some(NSImage(data: data))
+                    } else if c.app == "Music" {
+                        // Music has no cover to give: a song streamed from Apple Music that isn't in your
+                        // library, or one whose cover hasn't loaded yet. Ask Apple's iTunes search instead.
+                        let album = self.run("if application \"Music\" is running then tell application \"Music\" to return album of current track")?.stringValue ?? ""
+                        Self.lookUpCover(artist: c.artist, album: album, title: c.title) { img in
+                            self.queue.async {
+                                guard self.lastArtKey == key else { return }          // song changed meanwhile
+                                if img == nil { self.lastArtKey = "" }               // try again on the next update
+                                DispatchQueue.main.async { self.onArtwork?(img) }
+                            }
+                        }
                     } else if c.app != "Music", let url = URL(string: c.artworkURL), ["https", "http"].contains(url.scheme?.lowercased() ?? "") {
                         // Download in the background so play/pause commands never wait on the network.
                         var req = URLRequest(url: url)
@@ -4407,6 +4418,38 @@ final class MediaWatcher {
             }
             DispatchQueue.main.async { done(current, art) }
         }
+    }
+
+    /// The album's cover from Apple's public iTunes search (no account, nothing kept): the result
+    /// whose artist and album match the song's, as a 600 px picture. nil if none matches.
+    static func lookUpCover(artist: String, album: String, title: String, _ done: @escaping (NSImage?) -> Void) {
+        func same(_ a: String, _ b: String) -> Bool {
+            let f = { (s: String) in s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                .replacingOccurrences(of: #"\s*[\(\[].*?[\)\]]"#, with: "", options: .regularExpression)   // "(Deluxe)", "[Live]"
+                .trimmingCharacters(in: .whitespaces) }
+            return !a.isEmpty && f(a) == f(b)
+        }
+        let byAlbum = !album.isEmpty
+        var parts = URLComponents(string: "https://itunes.apple.com/search")!
+        parts.queryItems = [URLQueryItem(name: "term", value: "\(artist) \(byAlbum ? album : title)"),
+                            URLQueryItem(name: "entity", value: byAlbum ? "album" : "song"),
+                            URLQueryItem(name: "limit", value: "10"),
+                            URLQueryItem(name: "country", value: Locale.current.region?.identifier ?? "US")]
+        guard let url = parts.url else { done(nil); return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        artSession.dataTask(with: req) { data, _, _ in
+            let results = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["results"] as? [[String: Any]] ?? []
+            let hit = results.first { r in
+                same(r["artistName"] as? String ?? "", artist)
+                    && (byAlbum ? same(r["collectionName"] as? String ?? "", album) : same(r["trackName"] as? String ?? "", title))
+            }
+            guard let small = hit?["artworkUrl100"] as? String,
+                  let big = URL(string: small.replacingOccurrences(of: "100x100bb", with: "600x600bb")) else { done(nil); return }
+            var r2 = URLRequest(url: big)
+            r2.timeoutInterval = 10
+            artSession.dataTask(with: r2) { d, _, _ in done(d.flatMap { NSImage(data: $0) }) }.resume()
+        }.resume()
     }
 
     /// The player's own volume (0–100), or nil if it can't be read. Runs on the player queue.
