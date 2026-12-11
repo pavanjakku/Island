@@ -12,6 +12,11 @@ DOMAIN="gui/$(id -u)"
 rm -rf build
 mkdir -p build/Island.app/Contents/MacOS
 cp Info.plist build/Island.app/Contents/Info.plist
+# The build's commit, so a problem report names the exact code ("a1b2c3d", "-changes" if not committed).
+if BUILD=$(git rev-parse --short HEAD 2>/dev/null); then
+  git diff --quiet HEAD -- main.swift 2>/dev/null || BUILD="$BUILD-changes"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" build/Island.app/Contents/Info.plist
+fi
 mkdir -p build/Island.app/Contents/Resources
 cp AppIcon.icns build/Island.app/Contents/Resources/AppIcon.icns
 # One app for every Mac: built for Apple chips and Intel, joined into a universal binary.

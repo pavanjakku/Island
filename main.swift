@@ -464,6 +464,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let hideSharing = NSSwitch()
     private let hideMirrored = NSSwitch()
     private let reset = NSButton(title: "Reset…", target: nil, action: nil)
+    private let report = NSButton(title: "Report…", target: nil, action: nil)
     private let off = NSButton(title: "Turn Off…", target: nil, action: nil)
 
     /// On/off switches that are simply saved under their key (on unless turned off), read where each
@@ -668,6 +669,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             row("Hide while mirrored", "Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too.", [hideMirrored]),
         ])
         section(general, nil, [
+            row("Report a problem", "Opens a filled-in report on Island's GitHub page. You read it and send it.", [report]),
             row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
             row("Turn off Island", "Stops it now and at every login. To turn it on, type island on in Terminal.", [off]),
         ])
@@ -677,6 +679,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         }
         clear.target = self; clear.action = #selector(clearHistory)
         reset.target = self; reset.action = #selector(askReset)
+        report.target = self; report.action = #selector(openReport)
         off.target = self; off.action = #selector(askTurnOff)
 
         let tabs = NSTabViewController()
@@ -945,6 +948,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    @objc private func openReport() { NSWorkspace.shared.open(ProblemReport.url()) }
+
     @objc private func askReset() {
         guard let w = window else { return }
         let ask = NSAlert()
@@ -978,6 +983,129 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 /// something), Island quits and launchd starts it again at once (KeepAlive), instead of every
 /// feature staying frozen. Counts awake time only, so the Mac sleeping never trips it. Writes one
 /// line to Island.noindex/watchdog.log when it does.
+/// Report a problem: a GitHub issue on Island's page, filled in with what went wrong and this Mac's
+/// setup, which you read and send yourself (nothing is sent without you). After a crash or a freeze
+/// Island says so once, on the next launch; clicking that opens the report.
+enum ProblemReport {
+    static let repo = "pavanjakku/Island"
+    static let frozeFile = NSHomeDirectory() + "/Library/Application Support/Island.noindex/froze.txt"
+    private static let seenKey = "problemsSeenUntil"      // crash reports older than this were already offered
+    /// What went wrong last time, if anything: read once at launch.
+    static var lastProblem: String?
+
+    /// After launch: the watchdog's note, or a crash report macOS wrote since the last check. Looked
+    /// for 15 s in, as macOS can still be writing the report when launchd has already restarted Island.
+    /// The first launch ever only marks where to start, so crashes from before reporting existed aren't offered.
+    static func checkLastRun(_ found: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+            let d = UserDefaults.standard
+            let since = d.object(forKey: seenKey) as? Double
+            d.set(Date().timeIntervalSince1970, forKey: seenKey)
+            var problems: [String] = []
+            if let froze = try? String(contentsOfFile: frozeFile, encoding: .utf8) {
+                problems.append(froze)
+                try? FileManager.default.removeItem(atPath: frozeFile)
+            }
+            if let since, let crash = newestCrash(after: Date(timeIntervalSince1970: since)) { problems.append(crash) }
+            guard !problems.isEmpty else { return }
+            lastProblem = problems.joined(separator: "\n\n")
+            found()
+        }
+    }
+
+    /// The newest Island crash report after a time, cut down to what explains it: the kind of crash,
+    /// Swift's own message, and the crashed thread's calls.
+    static func newestCrash(after: Date) -> String? {
+        let dir = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/DiagnosticReports")
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        let newest = files
+            .filter { $0.lastPathComponent.hasPrefix("Island-") && $0.pathExtension == "ips" }
+            .compactMap { u -> (URL, Date)? in
+                guard let m = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate, m > after else { return nil }
+                return (u, m)
+            }
+            .max { $0.1 < $1.1 }
+        guard let (url, date) = newest, let text = try? String(contentsOf: url, encoding: .utf8),
+              let split = text.firstIndex(of: "\n"),
+              let body = try? JSONSerialization.jsonObject(with: Data(text[split...].utf8)) as? [String: Any] else { return nil }
+        var out = ["Crashed at \(date.formatted(date: .numeric, time: .standard))"]
+        if let e = body["exception"] as? [String: Any] {
+            out.append("Exception: \(e["type"] as? String ?? "?") \(e["signal"] as? String ?? "") \(e["subtype"] as? String ?? "")")
+        }
+        if let t = body["termination"] as? [String: Any], let i = t["indicator"] as? String { out.append("Termination: \(i)") }
+        if let asi = body["asi"] as? [String: Any] {
+            for case let lines as [String] in asi.values { out.append(contentsOf: lines.prefix(3)) }
+        }
+        let images = (body["usedImages"] as? [[String: Any]] ?? []).map { $0["name"] as? String ?? "?" }
+        if let n = body["faultingThread"] as? Int, let threads = body["threads"] as? [[String: Any]], n < threads.count,
+           let frames = threads[n]["frames"] as? [[String: Any]] {
+            out.append("Crashed thread:")
+            for f in frames.prefix(15) {
+                let i = f["imageIndex"] as? Int ?? -1
+                let image = i >= 0 && i < images.count ? images[i] : "?"
+                let symbol = f["symbol"] as? String ?? "0x" + String(f["imageOffset"] as? Int ?? 0, radix: 16)
+                out.append("  \(image)  \(symbol)")
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// This Mac's setup: what a fix needs to know, nothing personal (your home folder shows as ~).
+    static func details() -> String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        func sysctl(_ name: String) -> String {
+            var size = 0
+            sysctlbyname(name, nil, &size, nil, 0)
+            var buf = [CChar](repeating: 0, count: max(size, 1))
+            sysctlbyname(name, &buf, &size, nil, 0)
+            return String(cString: buf)
+        }
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let notch = NSScreen.screens.contains { $0.safeAreaInsets.top > 0 }
+        var lines = [
+            "Island: \(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?"))",
+            "macOS: \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+            "Mac: \(sysctl("hw.model")), \(sysctl("machdep.cpu.brand_string"))",
+            "Screens: \(NSScreen.screens.count), \(notch ? "with a notch" : "no notch (drawn)")",
+        ]
+        let quitLog = NSHomeDirectory() + "/Library/Application Support/Island.noindex/quit.log"
+        if let q = try? String(contentsOfFile: quitLog, encoding: .utf8) {
+            lines.append("Last quits:\n" + q.split(separator: "\n").suffix(5).joined(separator: "\n"))
+        }
+        return lines.joined(separator: "\n").replacingOccurrences(of: NSHomeDirectory(), with: "~")
+    }
+
+    /// The new-issue page, filled in. Kept under GitHub's address length limit (about 8,000
+    /// characters once encoded): the crash part is cut shorter until it fits.
+    static func url() -> URL {
+        let full = (lastProblem ?? "").replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        var keep = full.count
+        while true {
+            let u = url(problem: keep < full.count ? String(full.prefix(keep)) + "\n…" : full)
+            if u.absoluteString.count <= 7500 || keep == 0 { return u }
+            keep = keep * 3 / 4
+        }
+    }
+
+    private static func url(problem: String) -> URL {
+        let body = """
+        **What happened?**
+        (What you were doing, what you saw, and what you expected.)
+
+        **Details** (filled in by Island)
+        ```
+        \(details())\(problem.isEmpty ? "" : "\n\n" + problem)
+        ```
+        """
+        var parts = URLComponents(string: "https://github.com/\(repo)/issues/new")!
+        parts.queryItems = [URLQueryItem(name: "title", value: problem.isEmpty ? "Problem: " : "Island crashed or froze"),
+                            URLQueryItem(name: "body", value: body)]
+        // A "+" left as it is reads as a space on GitHub ("operator+", a build's "-changes" stays as is).
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return parts.url!
+    }
+}
+
 enum Watchdog {
     private static let queue = DispatchQueue(label: "island.watchdog", qos: .utility)
     private static var timer: DispatchSourceTimer?
@@ -997,6 +1125,9 @@ enum Watchdog {
         if let sent = pingSent {
             guard now - sent > limit else { return }
             let line = "\(Date()) main thread held up for \((now - sent) / 1_000_000_000) s: restarting\n"
+            // For the next launch: "Island froze" and Report a problem (see ProblemReport). One line, replaced each time.
+            try? "Froze: the main thread was held up for \((now - sent) / 1_000_000_000) s, so Island restarted itself."
+                .write(toFile: ProblemReport.frozeFile, atomically: false, encoding: .utf8)
             // Only for testing: Island leaves no records behind otherwise (launchd restarts it either way).
             if UserDefaults.standard.bool(forKey: "debugLogs") {
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/watchdog.log")
@@ -6091,6 +6222,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         Watchdog.start()
+        // Crashed or froze last time: say so once, a little after starting; a click opens the report.
+        ProblemReport.checkLastRun { [weak self] in
+            self?.showWhenFree(Notice(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Restarted",
+                                      subtitle: "", trailing: "Report", trailingTint: .orange, opensApp: "report"), for: 8)
+        }
         try? FileManager.default.removeItem(at: Self.dragFolder)     // a dragged picture left from last time
         let actions = IslandActions(
             playPause: { [weak self] in self?.mediaCommand("playpause") },
@@ -6508,6 +6644,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func trackPointer() {
         guard let screen else { return }
+        // Hidden (mirrored, screen saver, locked): clicks at the notch go to the menu bar, not to an
+        // island nobody can see.
+        if screenAway {
+            if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
+            hoverSince = nil
+            return
+        }
+        if mirrorPeek, model.state != .clipboard { mirrorPeek = false; updateMirrorHide() }   // ⌥V's list closed
         let p = NSEvent.mouseLocation
         // Far below the closed island with nothing pending (no hover, not lifted, not open): nothing can
         // change, so skip working out the island's state and size (~17 times a second, most of the time).
@@ -7008,6 +7152,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// ⌥V: opens the list (it stays a few seconds without the pointer on it), or closes it.
     private func toggleClipboardFromKey() {
+        // Locked, asleep, screen saver: no list you can't see, and no typing caught for it.
+        guard !userAway else { return }
+        // Hidden while mirrored: the island shows for the list (on the mirror too), then hides again.
+        if awayReasons.contains(3) { mirrorPeek = true; updateMirrorHide() }
         if model.state == .clipboard { stopClipKeys(); model.expanded = false; leftSince = nil; return }
         openClipboard()
         keyOpenUntil = Date().addingTimeInterval(6)
@@ -8164,6 +8312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openApp(_ id: String) {
         model.notice = nil
         if id == Self.storageSettings, let url = URL(string: id) { NSWorkspace.shared.open(url); return }
+        if id == "report" { NSWorkspace.shared.open(ProblemReport.url()); return }       // "Island restarted · Report"
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
@@ -8540,10 +8689,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// resumes the music by itself; a video that keeps playing while you press play is left alone
     /// until it goes silent.
     private func checkOtherAudio(now: Date) {
-        guard pauseForOtherAudio, !screenAway else {
+        guard pauseForOtherAudio, !userAway else {
             stopLoudnessProbes()
             // The bare notch over a full-screen video doesn't depend on pausing music for it.
-            if screenAway { updateFullScreenVideo([]) }
+            if userAway { updateFullScreenVideo([]) }
             else if Int(now.timeIntervalSince1970 * 2) % 2 == 0 { updateFullScreenVideo(OtherAudio.playing()) }
             return
         }
@@ -8861,11 +9010,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Settings: Hide while mirrored. A mirror shows the Mac's own picture, so the island can only
     /// stay off the iPad or TV by going from the Mac too; it comes back when the mirroring ends.
     private var fakeMirror = false                // test hook "mirror:on"
+    private var mirrorPeek = false                // shown for ⌥V's list while mirrored, until it closes
     private func updateMirrorHide() {
         let mirrored = fakeMirror || links.contains { $0.mirroring }
-        setAway(3, mirrored && UserDefaults.standard.bool(forKey: "hideWhenMirrored"))
+        setAway(3, mirrored && UserDefaults.standard.bool(forKey: "hideWhenMirrored") && !mirrorPeek)
     }
     private var screenAway: Bool { !awayReasons.isEmpty }
+    /// Away for real (screen saver, locked, asleep), not just hidden while mirrored: you're still using the Mac.
+    private var userAway: Bool { !awayReasons.subtracting([3]).isEmpty }
 
     /// macOS doesn't always announce the end (a screen saver that quits or crashes, a missed
     /// unlock): while "away", check once a second whether it's really still so.
@@ -8959,6 +9111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 4 General
         case _ where what.hasPrefix("setting:"): applySetting(String(what.dropFirst(8)))   // setting:<key>=<value>, as the settings window sends it
         case "freeze": Thread.sleep(forTimeInterval: 25)    // tests the watchdog: Island restarts itself
+        case "reporturl":    // writes Island.noindex/report.txt: the Report a problem page's address
+            try? ProblemReport.url().absoluteString.write(toFile: NSHomeDirectory() + "/Library/Application Support/Island.noindex/report.txt", atomically: true, encoding: .utf8)
         case "mirror:on": fakeMirror = true; updateMirrorHide()        // as if mirrored to an iPad
         case "mirror:off": fakeMirror = false; updateMirrorHide()
         case "capture:on": capturable = true; hideWindowsFromCapture()   // for test screenshots, until a restart

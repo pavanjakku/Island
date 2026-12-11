@@ -258,6 +258,14 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 - With a very full menu bar, macOS may place status icons right beside the notch; the compact wings (~54 pt) can cover part of one while an activity shows. macOS doesn't reveal status-icon positions without Accessibility permission.
 - **What Island keeps on disk (checked 2026-12-06):** only your settings (the settings window's choices, and the keyboard light level so it can come back after macOS dims it), your own activity from `island show` for up to 10 minutes, and, while the Mac is on its charger, when you plugged it in and which charging alerts were already shown (so a restart doesn't repeat them; all removed the moment you unplug). Island.noindex holds only the app and its two commands (`island`, `claude-hook`). No logs: the AirPods case log and the watchdog's restart note are written only when testing (`defaults write local.island.notch debugLogs -bool true`), and the test hooks' files (`status.txt`, `glide.txt`, `levels.txt`, `raw.txt`) are removed each time Island starts. The clipboard history lives in memory only and is gone when Island quits (a dragged picture sits in a private temp folder for 2 minutes, and any left over is removed at the next start). Spotify artwork is downloaded without any disk cache or cookies, so nothing records what you've played. Island's launcher writes no output files.
 
+## Report a problem
+
+Settings → General → **Report…** opens a new issue on this page, already filled in with Island's
+build, your macOS version, your Mac's model, and (after a crash or freeze) what went wrong. You
+read it, say what happened, and send it; nothing is sent without you. If Island crashed or froze,
+it says **Restarted · Report** once when it starts again; click it for the same report.
+You need a GitHub account to send it.
+
 ## Commands
 
 ```bash
