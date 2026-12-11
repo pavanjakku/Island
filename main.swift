@@ -452,6 +452,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let apply: (String) -> Void          // "key=value", see AppDelegate.applySetting
     private let turnOff: () -> Void
     private let clipCount: () -> Int
+    private let homeScreen: () -> NSScreen?
     private var window: NSWindow?
     private var tabs: NSTabViewController?
 
@@ -514,8 +515,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     static let numberChoices: Set<String> = ["hoverDelay", "clipForget", "clipLimit", "alertExtra", "storageLimit", "closeDelay"]
     private var popups: [String: NSPopUpButton] = [:]
 
-    init(apply: @escaping (String) -> Void, turnOff: @escaping () -> Void, clipCount: @escaping () -> Int) {
-        self.apply = apply; self.turnOff = turnOff; self.clipCount = clipCount
+    init(apply: @escaping (String) -> Void, turnOff: @escaping () -> Void, clipCount: @escaping () -> Int,
+         homeScreen: @escaping () -> NSScreen?) {
+        self.apply = apply; self.turnOff = turnOff; self.clipCount = clipCount; self.homeScreen = homeScreen
         super.init()
         // Changed some other way (Terminal, a test hook, Reset): the open window follows.
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -531,7 +533,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         window = w
         if let page, let tabs, page < tabs.tabViewItems.count { tabs.selectedTabViewItemIndex = page }
         refresh()
-        if !w.isVisible { w.center() }
+        // Opens in the middle of the island's own screen. center() would use the screen you last
+        // typed on, which can be an extended display or an iPad.
+        if !w.isVisible, let s = homeScreen() ?? NSScreen.screens.first {
+            let v = s.visibleFrame, f = w.frame
+            // A little above the middle, like center(), and never past the screen's top or bottom.
+            let y = min(v.maxY - f.height, max(v.minY, v.midY - f.height / 2 + (v.height - f.height) / 6))
+            w.setFrameOrigin(NSPoint(x: (v.midX - f.width / 2).rounded(), y: y.rounded()))
+        }
         // Island has no Dock icon and never becomes the front app, so this is a panel that shows as
         // the active window without taking the front from the app you're in (like the island itself).
         w.orderFrontRegardless()
@@ -4395,7 +4404,9 @@ final class MediaWatcher {
                         Self.lookUpCover(artist: c.artist, album: album, title: c.title) { img in
                             self.queue.async {
                                 guard self.lastArtKey == key else { return }          // song changed meanwhile
-                                if img == nil { self.lastArtKey = "" }               // try again on the next update
+                                if img == nil {                                      // try again in a minute, not on every update
+                                    self.queue.asyncAfter(deadline: .now() + 60) { if self.lastArtKey == key { self.lastArtKey = "" } }
+                                }
                                 DispatchQueue.main.async { self.onArtwork?(img) }
                             }
                         }
@@ -7206,7 +7217,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var settingsWindow = SettingsWindow(
         apply: { [weak self] change in self?.applySetting(change) },
         turnOff: { [weak self] in self?.turnOff() },
-        clipCount: { [weak self] in self?.model.clips.count ?? 0 })
+        clipCount: { [weak self] in self?.model.clips.count ?? 0 },
+        homeScreen: { [weak self] in self?.screen })
 
     @objc private func openSettings() {
         closeAfterClick()
@@ -9215,9 +9227,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-signal(SIGTERM, SIG_IGN)
+// Who asked Island to quit: the signal's sender is noted by a tiny handler (it may only store a
+// number), then written to quit.log by the normal quit below. A rebuild or ./disable.sh shows as launchd.
+var termSender: pid_t = 0
+var termAction = sigaction()
+termAction.__sigaction_u.__sa_sigaction = { _, info, _ in termSender = info?.pointee.si_pid ?? 0 }
+termAction.sa_flags = SA_SIGINFO
+sigaction(SIGTERM, &termAction, nil)
+
+/// "name (pid), started by parent (pid)" for the process that sent the quit.
+func describeProcess(_ pid: pid_t) -> String {
+    func name(_ pid: pid_t) -> String {
+        var buf = [CChar](repeating: 0, count: 4096)
+        return proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : "gone"
+    }
+    guard pid > 0 else { return "unknown" }
+    var info = proc_bsdinfo()
+    let parent = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 ? pid_t(info.pbi_ppid) : 0
+    return "\(name(pid)) (\(pid))" + (parent > 0 ? ", started by \(name(parent)) (\(parent))" : "")
+}
+
 let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-termSource.setEventHandler { exit(0) }
+termSource.setEventHandler {
+    let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/quit.log")
+    let old = (try? String(contentsOf: url, encoding: .utf8))?.split(separator: "\n").suffix(19).map(String.init) ?? []
+    let line = "\(Date().formatted(date: .numeric, time: .standard)) quit asked by \(describeProcess(termSender))"
+    try? (old + [line]).joined(separator: "\n").appending("\n").write(to: url, atomically: true, encoding: .utf8)
+    exit(0)
+}
 termSource.resume()
 
 let app = NSApplication.shared
