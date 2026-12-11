@@ -993,11 +993,12 @@ enum ProblemReport {
     /// What went wrong last time, if anything: read once at launch.
     static var lastProblem: String?
 
-    /// After launch: the watchdog's note, or a crash report macOS wrote since the last check. Looked
-    /// for 15 s in, as macOS can still be writing the report when launchd has already restarted Island.
+    /// At launch and again 15 s in (macOS can still be writing a crash report when launchd has already
+    /// restarted Island): the watchdog's note, or a crash report macOS wrote since the last look.
+    /// Looking at once too means a crash that comes back within seconds is still noticed on a later start.
     /// The first launch ever only marks where to start, so crashes from before reporting existed aren't offered.
     static func checkLastRun(_ found: @escaping () -> Void) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+        func look() -> Bool {
             let d = UserDefaults.standard
             let since = d.object(forKey: seenKey) as? Double
             d.set(Date().timeIntervalSince1970, forKey: seenKey)
@@ -1007,10 +1008,12 @@ enum ProblemReport {
                 try? FileManager.default.removeItem(atPath: frozeFile)
             }
             if let since, let crash = newestCrash(after: Date(timeIntervalSince1970: since)) { problems.append(crash) }
-            guard !problems.isEmpty else { return }
+            guard !problems.isEmpty else { return false }
             lastProblem = problems.joined(separator: "\n\n")
-            found()
+            return true
         }
+        if look() { DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: found); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { if look() { found() } }
     }
 
     /// The newest Island crash report after a time, cut down to what explains it: the kind of crash,
