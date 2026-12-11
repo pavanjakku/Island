@@ -462,6 +462,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let clear = NSButton(title: "Clear History", target: nil, action: nil)
     private let keyboardKeys = NSSwitch()
     private let hideSharing = NSSwitch()
+    private let hideMirrored = NSSwitch()
     private let reset = NSButton(title: "Reset…", target: nil, action: nil)
     private let off = NSButton(title: "Turn Off…", target: nil, action: nil)
 
@@ -664,13 +665,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         section(general, nil, [
             row("Keyboard light keys", "⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings.", [keyboardKeys]),
             row("Hide from screen sharing", "Others in a call, and your screenshots, see the plain notch.", [hideSharing]),
+            row("Hide while mirrored", "Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too.", [hideMirrored]),
         ])
         section(general, nil, [
             row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
             row("Turn off Island", "Stops it now and at every login. To turn it on, type island on in Terminal.", [off]),
         ])
 
-        for c in [showMusic, liveBars, songRing, keyboardKeys, hideSharing] as [NSControl] {
+        for c in [showMusic, liveBars, songRing, keyboardKeys, hideSharing, hideMirrored] as [NSControl] {
             c.target = self; c.action = #selector(changed(_:))
         }
         clear.target = self; clear.action = #selector(clearHistory)
@@ -829,6 +831,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         songRing.state = bool("songRing") ? .on : .off
         keyboardKeys.state = bool("keyboardLightKeys") ? .on : .off
         hideSharing.state = bool("hideFromSharing") ? .on : .off
+        hideMirrored.state = d.bool(forKey: "hideWhenMirrored") ? .on : .off      // off unless turned on
         for (k, sw) in flagSwitches {
             sw.state = bool(k) ? .on : .off
             // All alerts off: the single alerts fade (their own choice is kept, shown as it is).
@@ -883,6 +886,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         case songRing: apply("songRing=\(flag(songRing))")
         case keyboardKeys: apply("keyboardLightKeys=\(flag(keyboardKeys))")
         case hideSharing: apply("hideFromSharing=\(flag(hideSharing))")
+        case hideMirrored: apply("hideWhenMirrored=\(flag(hideMirrored))")
         default:
             if let k = flagSwitches.first(where: { $0.value === sender })?.key, let sw = sender as? NSSwitch {
                 apply("\(k)=\(flag(sw))")
@@ -6010,11 +6014,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Settings: Reset… — every setting back to how Island started. Clipboard copies are kept.
     private func resetSettings() {
         let d = UserDefaults.standard
-        let keys = ["showMusic", "liveBars", "songRing", "keyboardLightKeys", "hideFromSharing"]
+        let keys = ["showMusic", "liveBars", "songRing", "keyboardLightKeys", "hideFromSharing", "hideWhenMirrored"]
             + Array(SettingsWindow.flagKeys) + Array(SettingsWindow.choices.keys)
         keys.forEach { d.removeObject(forKey: $0) }
         model.showMusic = true; model.songRing = true; model.showDevices = true
-        refreshMusic(); updateAudioTap(); hideWindowsFromCapture(); updateClipboardKey(); showTasks()
+        refreshMusic(); updateAudioTap(); hideWindowsFromCapture(); updateClipboardKey(); showTasks(); updateMirrorHide()
         forgetOldClips(); refreshDevices(force: true); watchPasteKey()   // every switch back on
     }
 
@@ -6299,6 +6303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if l.symbol == "airplayvideo", let m = airplayMakers.known[l.name] { Self.apply(m, to: &l) }
             return l
         }
+        updateMirrorHide()
         guard announce else { return }
         // Matched by name: macOS gives a screen a new number each time it comes back (and Sidecar
         // when switching mode), so numbers would make a reconnect look like a disconnect.
@@ -7286,6 +7291,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case ("hideFromSharing", "1"), ("hideFromSharing", "0"):
             d.set(value == "1", forKey: "hideFromSharing")
             hideWindowsFromCapture()
+        case ("hideWhenMirrored", "1"), ("hideWhenMirrored", "0"):
+            d.set(value == "1", forKey: "hideWhenMirrored")
+            updateMirrorHide()
         case ("clearClipboard", _):
             clearClips()
         default: return
@@ -8848,7 +8856,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Away (screen saver / locked / display asleep)
 
-    private var awayReasons: Set<Int> = []        // 0 screen saver, 1 locked, 2 display asleep, 9 test hook
+    private var awayReasons: Set<Int> = []        // 0 screen saver, 1 locked, 2 display asleep, 3 mirrored, 9 test hook
+
+    /// Settings: Hide while mirrored. A mirror shows the Mac's own picture, so the island can only
+    /// stay off the iPad or TV by going from the Mac too; it comes back when the mirroring ends.
+    private var fakeMirror = false                // test hook "mirror:on"
+    private func updateMirrorHide() {
+        let mirrored = fakeMirror || links.contains { $0.mirroring }
+        setAway(3, mirrored && UserDefaults.standard.bool(forKey: "hideWhenMirrored"))
+    }
     private var screenAway: Bool { !awayReasons.isEmpty }
 
     /// macOS doesn't always announce the end (a screen saver that quits or crashes, a missed
@@ -8943,6 +8959,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 4 General
         case _ where what.hasPrefix("setting:"): applySetting(String(what.dropFirst(8)))   // setting:<key>=<value>, as the settings window sends it
         case "freeze": Thread.sleep(forTimeInterval: 25)    // tests the watchdog: Island restarts itself
+        case "mirror:on": fakeMirror = true; updateMirrorHide()        // as if mirrored to an iPad
+        case "mirror:off": fakeMirror = false; updateMirrorHide()
         case "capture:on": capturable = true; hideWindowsFromCapture()   // for test screenshots, until a restart
         case "capture:off": capturable = false; hideWindowsFromCapture()
         case "kbup": changeBacklight(by: 1.0 / 32)       // changes your keyboard backlight
