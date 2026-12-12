@@ -517,7 +517,107 @@ final class LightSwitch: NSControl {
     }
 }
 
-final class SettingsWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
+/// Settings' page buttons, drawn by Island with layers (icon, name, a rounded highlight on the page
+/// showing). macOS's toolbar laid out and redrew all its buttons on every click; here a click only
+/// recolours a few layers, which the window server draws.
+final class PageBar: NSView {
+    static let height: CGFloat = 60
+    var onPick: ((Int) -> Void)?
+    var selected = 0 { didSet { if selected != oldValue { recolor() } } }
+    private final class Item: NSView {
+        let highlight = CALayer(), icon = CALayer(), mask = CALayer(), label = CATextLayer()
+        let index: Int; weak var bar: PageBar?
+        init(index: Int, title: String, symbol: String, bar: PageBar) {
+            self.index = index; self.bar = bar
+            super.init(frame: .zero)
+            wantsLayer = true
+            layer?.addSublayer(highlight); layer?.addSublayer(icon); layer?.addSublayer(label)
+            highlight.cornerRadius = 9
+            let cfg = NSImage.SymbolConfiguration(pointSize: 19, weight: .regular)
+            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?.withSymbolConfiguration(cfg) {
+                var r = NSRect(origin: .zero, size: img.size)
+                mask.contents = img.cgImage(forProposedRect: &r, context: nil, hints: nil)
+                mask.contentsGravity = .resizeAspect
+                icon.frame = CGRect(origin: .zero, size: img.size)
+            }
+            icon.mask = mask
+            label.string = title
+            label.font = NSFont.systemFont(ofSize: 11) as CTFont
+            label.fontSize = 11
+            label.alignmentMode = .center
+            setAccessibilityElement(true)
+            setAccessibilityRole(.radioButton)
+            setAccessibilityLabel(title)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override var isFlipped: Bool { true }
+        var labelWidth: CGFloat { ceil((label.string as? String ?? "").size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width) }
+        override func layout() {
+            super.layout()
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            let b = bounds
+            highlight.frame = b.insetBy(dx: 0, dy: 4)
+            let iw = icon.bounds.width, ih = icon.bounds.height
+            icon.frame = CGRect(x: (b.width - iw) / 2, y: 10 + (22 - ih) / 2, width: iw, height: ih)
+            mask.frame = icon.bounds
+            label.frame = CGRect(x: 0, y: 36, width: b.width, height: 15)
+            let scale = window?.backingScaleFactor ?? 2
+            label.contentsScale = scale; mask.contentsScale = scale
+            CATransaction.commit()
+        }
+        override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); needsLayout = true }
+        override func mouseDown(with event: NSEvent) { bar?.pick(index) }
+        override func accessibilityPerformPress() -> Bool { bar?.pick(index); return true }
+    }
+    private var items: [Item] = []
+
+    init(pages: [(title: String, symbol: String)]) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 100, height: Self.height))
+        wantsLayer = true
+        for (i, p) in pages.enumerated() {
+            let it = Item(index: i, title: p.title, symbol: p.symbol, bar: self)
+            items.append(it); addSubview(it)
+        }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.tabGroup)
+        recolor()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+    override func layout() {
+        super.layout()
+        let widths = items.map { max(54, $0.labelWidth + 18) }
+        let gap: CGFloat = 4
+        var x = (bounds.width - widths.reduce(0, +) - gap * CGFloat(items.count - 1)) / 2
+        for (it, w) in zip(items, widths) {
+            it.frame = NSRect(x: x.rounded(), y: 0, width: w, height: Self.height)
+            x += w + gap
+        }
+    }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); recolor() }
+    fileprivate func pick(_ i: Int) {
+        guard i != selected else { return }
+        selected = i
+        onPick?(i)
+    }
+    private func recolor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let accent = NSColor.controlAccentColor.cgColor, plain = NSColor.secondaryLabelColor.cgColor
+            let fill = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            for it in items {
+                let on = it.index == selected
+                it.highlight.backgroundColor = on ? fill : NSColor.clear.cgColor
+                it.icon.backgroundColor = on ? accent : plain
+                it.label.foregroundColor = on ? accent : plain
+                it.setAccessibilityValue(on ? 1 : 0)
+            }
+            CATransaction.commit()
+        }
+    }
+}
+
+final class SettingsWindow: NSObject, NSWindowDelegate {
     private let apply: (String) -> Void          // "key=value", see AppDelegate.applySetting
     private let turnOff: () -> Void
     private let clipCount: () -> Int
@@ -538,7 +638,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
     /// its layout rebuilt, the Tab-key order worked out again): 100–150 ms of CPU a click.
     private var pages: [Page] = []
     private var current = 0
-    private static func pageID(_ i: Int) -> NSToolbarItem.Identifier { .init("page\(i)") }
+    private var pageBar: PageBar?
 
     private let showMusic = LightSwitch()
     private let liveBars = LightSwitch()
@@ -705,9 +805,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
             stack.spacing = 6
             stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 20, right: 20)
             stack.translatesAutoresizingMaskIntoConstraints = false
+            symbolName = symbol
             image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         }
         var image: NSImage?
+        var symbolName = ""
         /// The page's own height, all rows showing.
         private(set) var natural: CGFloat = 0
         required init?(coder: NSCoder) { fatalError() }
@@ -837,13 +939,24 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         let fixed = min(music.natural, room)
         for p in pages { p.fix(height: fixed) }
         self.pages = pages
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: fixed))
+        let barH = PageBar.height
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: fixed + barH + 1))
         for p in pages {
-            p.view.frame = content.bounds
+            p.view.frame = NSRect(x: 0, y: 0, width: Self.width, height: fixed)
             p.view.autoresizingMask = [.width, .height]
             content.addSubview(p.view)
         }
-        let w = Window(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: fixed),
+        let bar = PageBar(pages: pages.map { ($0.title ?? "", $0.symbolName) })
+        bar.frame = NSRect(x: 0, y: fixed + 1, width: Self.width, height: barH)
+        bar.autoresizingMask = [.width, .minYMargin]
+        bar.onPick = { [weak self] i in self?.select(i) }
+        content.addSubview(bar)
+        pageBar = bar
+        let line = NSBox(frame: NSRect(x: 0, y: fixed, width: Self.width, height: 1))
+        line.boxType = .separator
+        line.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(line)
+        let w = Window(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: fixed + barH + 1),
                        styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
         w.hidesOnDeactivate = false                   // panels hide when their app isn't in front; this one stays
         w.becomesKeyOnlyIfNeeded = false
@@ -853,13 +966,6 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         w.delegate = self
         w.contentView = content
         w.title = "Island Settings"
-        // Page buttons in the toolbar, like System Settings' old panes (as the tab view had them).
-        let bar = NSToolbar(identifier: "IslandSettingsPages")
-        bar.delegate = self
-        bar.allowsUserCustomization = false
-        bar.displayMode = .iconAndLabel
-        w.toolbar = bar
-        w.toolbarStyle = .preference
         window = w
         current = -1
         select(0)
@@ -871,31 +977,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         guard i >= 0, i < pages.count, i != current else { return }
         for (j, p) in pages.enumerated() where (j == i) == p.view.isHidden { p.view.isHidden = j != i }
         current = i
-        window?.toolbar?.selectedItemIdentifier = Self.pageID(i)
+        pageBar?.selected = i
         refreshUsage()                        // its cost lines (hidden pages' lines aren't updated)
     }
-    @objc private func pagePicked(_ item: NSToolbarItem) {
-        if let i = (0..<pages.count).first(where: { Self.pageID($0) == item.itemIdentifier }) { select(i) }
-    }
 
-    private var pageIDs: [NSToolbarItem.Identifier] { (0..<5).map(Self.pageID) }
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace] + pageIDs + [.flexibleSpace]
-    }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace] + pageIDs
-    }
-    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { pageIDs }
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        guard let i = pageIDs.firstIndex(of: id), i < pages.count else { return nil }
-        let item = NSToolbarItem(itemIdentifier: id)
-        item.label = pages[i].title ?? ""
-        item.image = pages[i].image
-        item.target = self
-        item.action = #selector(pagePicked(_:))
-        return item
-    }
 
     /// Test hooks settings:end / settings:mid: the page scrolled down, if it scrolls.
     func scrollTo(_ part: CGFloat) {
@@ -8051,7 +8136,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard featureOn(k) else {
             let avgs = parts.compactMap { usageMeter.averages[$0] }
             guard !avgs.isEmpty else { return "Off." }
-            return "Off · saves about \(pct(avgs.reduce(0, +))) on this Mac (measured while it was on)."
+            let saved = pct(avgs.reduce(0, +))
+            // "under 0.01% CPU" already says how much: no "about" before it.
+            return "Off · saves \(saved.hasPrefix("under") ? "" : "about ")\(saved) on this Mac (measured while it was on)."
         }
         guard let now = usageMeter.recent[k] ?? (usageMeter.sampled ? 0 : nil) else { return "Measuring on this Mac…" }
         if k == "showMusic" {
