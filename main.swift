@@ -796,7 +796,6 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// feature runs. AppDelegate.applySetting takes exactly these keys.
     static let flagRows: [(key: String, title: String, detail: String)] = [
         ("findMusicApps", "Other music apps", "Finds any app playing music (never video) through Now Playing, with Apple's perl. Off: Spotify, Music, Tunes and YouTube Music only."),
-        ("safariMusic", "YouTube Music in Safari", "Shows it like Spotify (with Other music apps on), found by its tab's name. YouTube videos never show."),
         ("pauseOnDisconnect", "Pause when headphones go", "When Bluetooth headphones disconnect, e.g. AirPods moving to your iPhone."),
         ("pauseForOtherAudio", "Pause for other sound", "When a video or call starts playing sound; Resume is offered after."),
         ("showDevices", "Device batteries", "The battery ring beside Siri: AirPods, their case, mouse, keyboard."),
@@ -1055,7 +1054,6 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         section(music, nil, [
             row("Show music", "Your music in the island: artwork, bars and the player.", [showMusic], usageKey: "showMusic"),
             musicRow(flagRow("findMusicApps"), flagSwitches["findMusicApps"]!),
-            musicRow(flagRow("safariMusic"), flagSwitches["safariMusic"]!),
             musicRow(row("Live music bars", "The bars follow the song. Off: they bounce on their own.", [liveBars], usageKey: "liveBars"), liveBars),
             musicRow(row("Song ring", "The song's progress round the artwork, glowing with the bass.", [songRing], usageKey: "songRing"), songRing),
             choiceRow("hoverDelay", "Peek after", "How long the pointer rests before the song's name shows."),
@@ -4621,7 +4619,6 @@ final class AutoPlayer {
     private let lock = NSLock()
     private var current: State?
     private var art: NSImage?
-    private var lastArt: (id: String, image: NSImage)?
     /// Now Playing names this player right now, so commands reach it (not while a video has taken over).
     private var addressable = false
     /// Called on the main queue when the song, play/pause or picture changes, or the position jumps.
@@ -4652,45 +4649,6 @@ final class AutoPlayer {
                                    "com.vivaldi.Vivaldi", "com.kagi.kagimacOS", "app.zen-browser", "org.chromium",
                                    "com.openai.atlas", "ai.perplexity.comet", "com.duckduckgo"]
     static func isBrowser(_ bundle: String) -> Bool { browsers.contains { bundle.hasPrefix($0) } }
-    static func isSafari(_ bundle: String) -> Bool { bundle.hasPrefix("com.apple.Safari") || bundle.hasPrefix("com.apple.WebKit") }
-    /// Settings → YouTube Music in Safari (on unless turned off): Safari's Now Playing is music when a
-    /// Safari tab is named "<that song> | YouTube Music" (YouTube's own tabs end "- YouTube": videos stay out).
-    private var safariMusic: Bool { UserDefaults.standard.object(forKey: "safariMusic") as? Bool ?? true }
-    /// Music in Safari is playing now (its sound is then the music, never something to pause it for).
-    var safariPlaying: Bool { lock.lock(); defer { lock.unlock() }; return current.map { Self.isSafari($0.bundle) && $0.playing } ?? false }
-    /// Safari's tab names, background tabs too, read with the Accessibility permission Island already
-    /// has (no Safari automation prompt). The page itself isn't read: only the tab bar and window titles.
-    private static func safariTabNames() -> [String] {
-        guard AXIsProcessTrusted(),
-              let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").first?.processIdentifier
-        else { return [] }
-        func attr(_ e: AXUIElement, _ a: String) -> AnyObject? { var v: AnyObject?; AXUIElementCopyAttributeValue(e, a as CFString, &v); return v }
-        var names: [String] = []
-        func walk(_ e: AXUIElement, _ depth: Int) {
-            let role = attr(e, "AXRole") as? String ?? ""
-            if role == "AXWindow" || role == "AXRadioButton", let t = attr(e, "AXTitle") as? String, !t.isEmpty { names.append(t) }
-            guard depth < 6, role != "AXWebArea", role != "AXScrollArea", role != "AXRadioButton" else { return }
-            for c in (attr(e, "AXChildren") as? [AXUIElement]) ?? [] { walk(c, depth + 1) }
-        }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.5)                  // a busy Safari never holds Island up
-        for w in (attr(app, "AXWindows") as? [AXUIElement]) ?? [] { walk(w, 0) }
-        return names
-    }
-    /// A Safari tab plays this song on YouTube Music (the window title may lead with a tab group's name).
-    private static func youTubeMusicTab(playing title: String) -> Bool {
-        guard !title.isEmpty else { return false }
-        return safariTabNames().contains { $0.hasSuffix("\(title) | YouTube Music") }
-    }
-    private var safariChecked: (title: String, yes: Bool, at: Date)?
-    private var lineCount = 0
-    /// Music in Safari turned off: a Safari song leaves the island at once.
-    func safariSettingChanged() {
-        queue.async {
-            self.lock.lock(); let safari = self.current.map { Self.isSafari($0.bundle) } ?? false; self.lock.unlock()
-            if safari && !self.safariMusic { self.set(nil, addressable: false) }
-        }
-    }
 
     /// Settings switch: off stops the reader at once and Island goes back to its own players only.
     func setEnabled(_ on: Bool) {
@@ -4795,34 +4753,7 @@ final class AutoPlayer {
         let type = d["type"] as? String ?? ""
         // Players Island reads its own way, Island itself, and YouTube Music while the extension reports it.
         let known = MusicPlayers.bundles.contains(bundle) || bundle.hasPrefix("local.island") || Self.isBrowser(bundle)
-        // Every picture is kept as it comes (the reader sends each only once), even with a line that's
-        // put off for a second look below.
-        if d["again"] == nil { lineCount += 1 }
-        if let b64 = d["artData"] as? String, let data = Data(base64Encoded: b64), let img = NSImage(data: data) {
-            lock.lock(); lastArt = ((d["art"] as? String) ?? "", img); lock.unlock()
-        }
-        // A second look at a line that a newer one has replaced: that one has its own look.
-        if let n = d["again"] as? Int, n != lineCount { return }
-        let title = d["title"] as? String ?? ""
-        var fromSafari = false
-        if Self.isSafari(bundle) && safariMusic && type != "video" {
-            // Asked once a song; a "no" again after 4 s (the tab's name may not have caught up yet).
-            if let c = safariChecked, c.title == title, c.yes || Date().timeIntervalSince(c.at) < 4 { fromSafari = c.yes }
-            else { fromSafari = Self.youTubeMusicTab(playing: title); safariChecked = (title, fromSafari, Date()) }
-        }
-        lock.lock(); let wasSafari = current.map { Self.isSafari($0.bundle) } ?? false; lock.unlock()
-        if wasSafari && Self.isSafari(bundle) && !fromSafari {
-            // The tab's name can follow the song a moment late: look again in 1.5 s before the song
-            // leaves (meanwhile it stays, so ⏭ ⏮ keep going to Safari). Then a video, or the switch off: it goes.
-            if safariMusic, type != "video", d["again"] == nil {
-                safariChecked = nil
-                var again = d; again["again"] = lineCount
-                queue.asyncAfter(deadline: .now() + 1.5) { self.handle(again) }
-                return
-            }
-            set(nil, addressable: false); return
-        }
-        guard (type == "audio" && !known) || fromSafari else {
+        guard type == "audio", !known else {
             // A video or a known player took Now Playing. A paused music app goes (nothing left of it to
             // show). One still playing stays as it was, but commands can't reach it until it's back.
             lock.lock(); let wasPlaying = current?.playing == true; addressable = false; lock.unlock()
@@ -4836,14 +4767,9 @@ final class AutoPlayer {
                       elapsed: (d["elapsed"] as? NSNumber)?.doubleValue ?? 0,
                       rate: (d["rate"] as? NSNumber)?.doubleValue ?? 0, at: Date())
         // The picture comes only when it changes; a different picture id without one means none.
-        // The reader sends a picture only when it changes, so the last one is kept: a song that left
-        // (a video took over) and came back gets its picture again.
         lock.lock()
-        if d["artData"] != nil, let kept = lastArt, kept.id == s.artID {
-            art = kept.image
-        } else if s.artID != current?.artID || s.bundle != current?.bundle || art == nil {
-            art = lastArt.flatMap { $0.id == s.artID && !s.artID.isEmpty ? $0.image : nil }
-        }
+        if let b64 = d["artData"] as? String, let data = Data(base64Encoded: b64) { art = NSImage(data: data) }
+        else if s.artID != current?.artID || s.bundle != current?.bundle { art = nil }
         lock.unlock()
         set(s, addressable: true)
     }
@@ -4881,12 +4807,8 @@ final class AutoPlayer {
     }
 
     /// Island's AppleScript-style verbs, sent to the player through Now Playing (only while it's the one there).
-    /// The last command and what became of it, for ./test.sh status (sent, or why not).
-    private var lastCommand = "-"
     func send(_ verb: String) {
-        lock.lock(); let ok = addressable && current != nil
-        lastCommand = "\(verb.replacingOccurrences(of: " ", with: "_"))@\(Int(Date().timeIntervalSince1970) % 1000):" + (ok ? "sent" : current == nil ? "no-song" : "not-addressable")
-        lock.unlock()
+        lock.lock(); let ok = addressable && current != nil; lock.unlock()
         guard ok else { return }
         var cmd: String
         switch verb {
@@ -4908,7 +4830,7 @@ final class AutoPlayer {
 
     var statusText: String {
         lock.lock(); defer { lock.unlock() }
-        return "auto=\(status)|\(current.map { "\($0.bundle)|\($0.playing ? "playing" : "paused")|art=\(art != nil)" } ?? "-")|addr=\(addressable)|cmd=\(lastCommand)"
+        return "auto=\(status)|\(current.map { "\($0.bundle)|\($0.playing ? "playing" : "paused")|art=\(art != nil)" } ?? "-")|addr=\(addressable)"
     }
 }
 
@@ -8509,7 +8431,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "showCopies": showTasks()
             case "pauseForOtherAudio": if value == "0" { stopLoudnessProbes() }
             case "findMusicApps": AutoPlayer.shared.setEnabled(value == "1")
-            case "safariMusic": AutoPlayer.shared.safariSettingChanged()
             case "measureCosts":
                 if value == "1", settingsWindow.isOpen { usageMeter.start() } else if value == "0" { usageMeter.stop() }
             case "clipTypeToFilter": if value == "0" { stopClipKeys() }        // an open ⌥V list stops taking keys
@@ -8890,10 +8811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The last ⏯ ⏭ ⏮ pressed and the player it went to, for ./test.sh status.
-    private var lastPress = "-"
     private func mediaCommand(_ verb: String) {
-        lastPress = "\(verb.replacingOccurrences(of: " ", with: "_"))@\(Int(Date().timeIntervalSince1970) % 1000):\(model.nowPlaying?.app.replacingOccurrences(of: " ", with: "_") ?? "no-player")"
         guard let app = model.nowPlaying?.app else { return }
         media.command(verb, app: app)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.refreshMusic() }
@@ -9803,10 +9721,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         otherAudioTick += 1
         if otherAudioTick % 2 == 1 || lastSources == nil { lastSources = OtherAudio.playing() }
         // YouTube Music playing in Brave: Brave's sound is that music, not something to pause it for.
-        // Music in Safari the same: Safari's sound is that music.
-        let safari = AutoPlayer.shared.safariPlaying
-        let sources = (lastSources ?? []).filter { !(BraveLink.shared.isPlaying && $0.bundle.hasPrefix(MusicPlayers.brave))
-            && !(safari && AutoPlayer.isSafari($0.bundle)) }
+        let sources = (lastSources ?? []).filter { !(BraveLink.shared.isPlaying && $0.bundle.hasPrefix(MusicPlayers.brave)) }
         let ids = Set(sources.map(\.id))
         if Int(now.timeIntervalSince1970 * 2) % 2 == 0 { updateFullScreenVideo(sources) }   // once a second
         if !otherAudioPrimed {
@@ -10449,7 +10364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
             let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) " +   // counts only, never contents
                 "clipKeys=\(clipKeysOn) typed=\(model.clipFilter?.count ?? -1) shown=\(model.shownClips.count) pick=\(model.clipPick) "
-            let text = clipCount + dl + posText + AutoPlayer.shared.statusText + " press=\(lastPress) ringTimer=\(ringTimer != nil) ring=\(model.ringName ?? "-") rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = clipCount + dl + posText + AutoPlayer.shared.statusText + " ringTimer=\(ringTimer != nil) ring=\(model.ringName ?? "-") rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
