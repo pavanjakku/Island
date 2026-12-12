@@ -752,6 +752,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         let ms = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0) / 1e6
         return String(format: "page %d: %.1f ms CPU, window %.0f×%.0f", i, ms, window?.frame.width ?? 0, window?.frame.height ?? 0)
     }
+    func scrollTest(_ done: @escaping (String) -> Void) {
+        guard current >= 0, current < pages.count else { done("no window"); return }
+        pages[current].scrollTest(done: done)
+    }
     /// Test hook "settings:press:<key>": presses a switch as a click (or VoiceOver) does.
     func press(_ key: String) -> Bool { flagSwitches[key]?.accessibilityPerformPress() ?? false }
     /// Whether the window still exists (test hook "settings:alive").
@@ -774,6 +778,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         // the active window without taking the front from the app you're in (like the island itself).
         w.orderFrontRegardless()
         w.makeKey()
+        w.disableCursorRects()
         measuring(true)                  // counting starts now (if Measure costs is on), and stops on close
         refreshUsage()
         if usageTimer == nil {
@@ -874,6 +879,31 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             ])
             view = holder
             preferredContentSize = NSSize(width: SettingsWindow.width, height: min(h, room))
+        }
+        /// Test hook "settings:scrolltest": scrolls down and up smoothly for 4 s, one step a frame, as a
+        /// trackpad does, and says how much CPU that took.
+        func scrollTest(done: @escaping (String) -> Void) {
+            guard let scroll = view.subviews.first as? NSScrollView, let doc = scroll.documentView else { done("no scroll"); return }
+            let maxY = max(0, doc.bounds.height - scroll.contentView.bounds.height)
+            guard maxY > 0 else { done("page doesn't scroll"); return }
+            let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            var cpu0 = rusage(); getrusage(RUSAGE_SELF, &cpu0)
+            var frames = 0
+            let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { t in
+                frames += 1
+                let el = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9
+                let phase = el.truncatingRemainder(dividingBy: 2) / 2          // down 1 s, up 1 s
+                let y = maxY * (phase < 0.5 ? phase * 2 : (1 - phase) * 2)
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                if el >= 4 {
+                    t.invalidate()
+                    var cpu1 = rusage(); getrusage(RUSAGE_SELF, &cpu1)
+                    func ms(_ r: rusage) -> Double { Double(r.ru_utime.tv_sec + r.ru_stime.tv_sec) * 1000 + Double(r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1000 }
+                    done(String(format: "scrolled %.0f pt, %d frames, %.0f ms CPU in 4 s (%.1f%%)", maxY, frames, ms(cpu1) - ms(cpu0), (ms(cpu1) - ms(cpu0)) / 40))
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
         }
         func scrollTo(_ part: CGFloat) {
             guard let scroll = view.subviews.first as? NSScrollView, let doc = scroll.documentView else { return }
@@ -985,6 +1015,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         w.delegate = self
         w.contentView = content
         w.title = "Island Settings"
+        // No text cursor anywhere in this window (no text fields; Custom… is its own sheet): without
+        // cursor rects, scrolling doesn't walk every row's views to update them on every frame
+        // (about a tenth less CPU while scrolling). Again each time it becomes key, in case AppKit
+        // turns them back on.
+        w.disableCursorRects()
         window = w
         current = -1
         select(0)
@@ -1147,7 +1182,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     func clipsChanged(empty: Bool) { clear.isEnabled = !empty }
 
     // Shown again: something may have changed meanwhile (copies forgotten or added, a setting reset).
-    func windowDidBecomeKey(_ notification: Notification) { refresh() }
+    func windowDidBecomeKey(_ notification: Notification) { window?.disableCursorRects(); refresh() }
 
     private func refresh() {
         let d = UserDefaults.standard
@@ -9953,6 +9988,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "reducemotion:real": Motion.override = nil
         case "settings:end": settingsWindow.show(); settingsWindow.scrollTo(1)
         case "settings:close": settingsWindow.close()
+        case "settings:scrolltest":
+            settingsWindow.scrollTest { line in
+                try? (line + "\n").write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt"),
+                                          atomically: true, encoding: .utf8)
+            }
         case _ where what.hasPrefix("settings:press:"): _ = settingsWindow.press(String(what.dropFirst(15)))
         case _ where what.hasPrefix("settings:tab:"):
             let line = settingsWindow.pickTab(Int(what.dropFirst(13)) ?? 0) + " windows=\(NSApp.windows.count)\n"
