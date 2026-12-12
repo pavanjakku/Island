@@ -470,6 +470,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// On/off switches that are simply saved under their key (on unless turned off), read where each
     /// feature runs. AppDelegate.applySetting takes exactly these keys.
     static let flagRows: [(key: String, title: String, detail: String)] = [
+        ("findMusicApps", "Other music apps", "Finds any app playing music (never video) through Now Playing, with Apple's perl. Off: Spotify, Music, Tunes and YouTube Music only."),
         ("pauseOnDisconnect", "Pause when headphones go", "When Bluetooth headphones disconnect, e.g. AirPods moving to your iPhone."),
         ("pauseForOtherAudio", "Pause for other sound", "When a video or call starts playing sound; Resume is offered after."),
         ("showDevices", "Device batteries", "The battery ring beside Siri: AirPods, their case, mouse, keyboard."),
@@ -529,6 +530,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         }
     }
     private var refreshQueued = false
+
+    /// Test hook "settings:close": closes the window, as its close button does.
+    func close() { window?.performClose(nil) }
 
     func show(page: Int? = nil) {
         let w = window ?? makeWindow()
@@ -629,6 +633,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         let music = Page(title: "Music", symbol: "music.note")
         section(music, nil, [
             row("Show music", "Spotify or Music in the island: artwork, bars and the player.", [showMusic]),
+            flagRow("findMusicApps"),
             row("Live music bars", "The bars follow the song. Off: they bounce on their own.", [liveBars]),
             row("Song ring", "The song's progress round the artwork, glowing with the bass.", [songRing]),
             choiceRow("hoverDelay", "Peek after", "How long the pointer rests before the song's name shows."),
@@ -3982,10 +3987,53 @@ final class AutoPlayer {
     private var failures: [Date] = []
     private(set) var status = "off"                 // for ./test.sh status
     private let queue = DispatchQueue(label: "island.autoplayer")
+    /// Settings → Music → Other music apps (on unless turned off).
+    private var wanted: Bool { UserDefaults.standard.object(forKey: "findMusicApps") as? Bool ?? true }
+    private var lastLineAt = Date()
+    private var hangCheck: DispatchSourceTimer?
+
+    /// Browsers are never "the music": one process plays videos and songs alike, so taking its sound
+    /// as music would stop a video from pausing the music. (YouTube Music in Brave has its own reader.)
+    private static let browsers = ["com.apple.Safari", "com.apple.WebKit", "com.brave.Browser", "com.google.Chrome",
+                                   "org.mozilla.firefox", "company.thebrowser", "com.microsoft.edgemac", "com.operasoftware",
+                                   "com.vivaldi.Vivaldi", "com.kagi.kagimacOS", "app.zen-browser", "org.chromium",
+                                   "com.openai.atlas", "ai.perplexity.comet", "com.duckduckgo"]
+    static func isBrowser(_ bundle: String) -> Bool { browsers.contains { bundle.hasPrefix($0) } }
+
+    /// Settings switch: off stops the reader at once and Island goes back to its own players only.
+    func setEnabled(_ on: Bool) {
+        queue.async {
+            if on { self.failures = []; if self.process == nil { self.launch() } }
+            else { self.shutDown(); self.status = "off (Settings)"; self.set(nil, addressable: false) }
+        }
+    }
+
+    private func shutDown() {
+        let p = process
+        process = nil
+        try? input?.close(); input = nil                 // the helper ends when its input closes
+        if let p, p.isRunning { p.terminate() }
+    }
 
     /// Starts the reader (once). It runs as long as Island does and costs next to nothing while idle.
     func start() {
-        queue.async { if self.process == nil { self.launch() } }
+        queue.async {
+            guard self.wanted else { self.status = "off (Settings)"; return }
+            if self.process == nil { self.launch() }
+            // While a song plays the helper reports at least every ~5 s. Nothing for 20 s: it hung.
+            // Then it's stopped (and started again), and the song it reported leaves the island.
+            if self.hangCheck == nil {
+                let t = DispatchSource.makeTimerSource(queue: self.queue)
+                t.schedule(deadline: .now() + 10, repeating: 10)
+                t.setEventHandler {                       // AutoPlayer lives as long as Island
+                    guard let p = self.process, p.isRunning else { return }
+                    self.lock.lock(); let playing = self.current?.playing == true; self.lock.unlock()
+                    if playing, Date().timeIntervalSince(self.lastLineAt) > 20 { self.status = "hung"; p.terminate() }
+                }
+                t.resume()
+                self.hangCheck = t
+            }
+        }
         guard quitWatch == nil else { return }
         // The music app quitting takes it off the island at once.
         quitWatch = NSWorkspace.shared.notificationCenter.addObserver(
@@ -4015,12 +4063,17 @@ final class AutoPlayer {
             self?.queue.async { self?.ended() }
         }
         do { try p.run() } catch { status = "failed"; return }
-        process = p; input = inp.fileHandleForWriting; status = "on"
+        process = p; input = inp.fileHandleForWriting; status = "on"; lastLineAt = Date()
+        // Commands never wait on the helper: if it stopped reading, a command is dropped instead.
+        let fd = inp.fileHandleForWriting.fileDescriptor
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(fd, F_SETNOSIGPIPE, 1)         // a helper that died never takes Island down with it
     }
 
     /// The reader stopped: start it again, unless it keeps failing (5 times in a minute: then it rests).
     private func ended() {
         process = nil; input = nil; buffer.removeAll()
+        guard wanted else { set(nil, addressable: false); return }      // turned off in Settings: stays off
         failures = failures.filter { Date().timeIntervalSince($0) < 60 } + [Date()]
         set(nil, addressable: false)
         guard failures.count < 5 else { status = "stopped (kept failing)"; return }
@@ -4030,6 +4083,7 @@ final class AutoPlayer {
 
     private func received(_ d: Data) {
         guard !d.isEmpty else { return }
+        lastLineAt = Date()
         buffer.append(d)
         while let nl = buffer.firstIndex(of: 0x0A) {
             let line = buffer.subdata(in: buffer.startIndex..<nl)
@@ -4044,8 +4098,7 @@ final class AutoPlayer {
         if bundle.isEmpty { set(nil, addressable: false); return }     // nothing in Now Playing
         let type = d["type"] as? String ?? ""
         // Players Island reads its own way, Island itself, and YouTube Music while the extension reports it.
-        let known = MusicPlayers.bundles.contains(bundle) || bundle.hasPrefix("local.island")
-            || (bundle == MusicPlayers.brave && BraveLink.shared.nowPlaying() != nil)
+        let known = MusicPlayers.bundles.contains(bundle) || bundle.hasPrefix("local.island") || Self.isBrowser(bundle)
         guard type == "audio", !known else {
             // A video or a known player took Now Playing. A paused music app goes (nothing left of it to
             // show). One still playing stays as it was, but commands can't reach it until it's back.
@@ -4114,7 +4167,11 @@ final class AutoPlayer {
             cmd = "seek \(v)"
         default: return
         }
-        queue.async { try? self.input?.write(contentsOf: Data((cmd + "\n").utf8)) }
+        queue.async {
+            guard let fd = self.input?.fileDescriptor else { return }
+            let bytes = Array((cmd + "\n").utf8)
+            _ = bytes.withUnsafeBufferPointer { write(fd, $0.baseAddress, $0.count) }   // non-blocking: never waits
+        }
     }
 
     var statusText: String {
@@ -6362,6 +6419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.showMusic = true; model.songRing = true; model.showDevices = true
         refreshMusic(); updateAudioTap(); hideWindowsFromCapture(); updateClipboardKey(); showTasks(); updateMirrorHide()
         forgetOldClips(); refreshDevices(force: true); watchPasteKey()   // every switch back on
+        AutoPlayer.shared.setEnabled(true)
     }
 
     /// Settings: Alerts → Low battery levels ("20,10,5" unless changed).
@@ -7635,6 +7693,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "showDownloads": if value == "0" { model.download = nil }    // back with the next change
             case "showCopies": showTasks()
             case "pauseForOtherAudio": if value == "0" { stopLoudnessProbes() }
+            case "findMusicApps": AutoPlayer.shared.setEnabled(value == "1")
             case "clipTypeToFilter": if value == "0" { stopClipKeys() }        // an open ⌥V list stops taking keys
             case "clipPastedAlert":
                 if value == "1" { watchPasteKey() }
@@ -9320,6 +9379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "reducemotion:off": Motion.override = false
         case "reducemotion:real": Motion.override = nil
         case "settings:end": settingsWindow.show(); settingsWindow.scrollTo(1)
+        case "settings:close": settingsWindow.close()
         case "settings:mid": settingsWindow.show(); settingsWindow.scrollTo(0.6)
         case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 4 General
         case _ where what.hasPrefix("setting:"): applySetting(String(what.dropFirst(8)))   // setting:<key>=<value>, as the settings window sends it
