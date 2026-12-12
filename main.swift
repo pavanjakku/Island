@@ -453,6 +453,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let turnOff: () -> Void
     private let clipCount: () -> Int
     private let homeScreen: () -> NSScreen?
+    private let usage: (String) -> String?
+    /// The cost line under each measured switch (key → label), refreshed every 2 s while the window shows.
+    private var usageLabels: [String: NSTextField] = [:]
+    private var usageTimer: Timer?
+    /// Rows that only do something while Show music is on: they fade when it's off.
+    private var musicRows: [(view: NSView, control: NSControl)] = []
     private var window: NSWindow?
     private var tabs: NSTabViewController?
 
@@ -493,6 +499,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ("clipPastedAlert", "Pasted alert", "⌘V in any app shows Pasted and where it went."),
     ]
     static var flagKeys: Set<String> { Set(flagRows.map(\.key)) }
+    /// Switches whose cost is measured (see Usage): each gets a line with what it uses on this Mac.
+    static let measured: Set<String> = ["showMusic", "findMusicApps", "liveBars", "songRing", "pauseOnDisconnect",
+                                        "pauseForOtherAudio", "showDevices", "showDownloads", "showCopies", "alertsAll",
+                                        "clipboard", "clipTypeToFilter", "clipScreenshots", "clipCleanLinks",
+                                        "clipPastedAlert", "keyboardLightKeys", "island"]
     private var flagSwitches: [String: NSSwitch] = [:]
     private var flagRowViews: [String: NSView] = [:]
 
@@ -519,8 +530,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var popups: [String: NSPopUpButton] = [:]
 
     init(apply: @escaping (String) -> Void, turnOff: @escaping () -> Void, clipCount: @escaping () -> Int,
-         homeScreen: @escaping () -> NSScreen?) {
+         homeScreen: @escaping () -> NSScreen?, usage: @escaping (String) -> String?) {
         self.apply = apply; self.turnOff = turnOff; self.clipCount = clipCount; self.homeScreen = homeScreen
+        self.usage = usage
         super.init()
         // Changed some other way (Terminal, a test hook, Reset): the open window follows.
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -551,6 +563,22 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         // the active window without taking the front from the app you're in (like the island itself).
         w.orderFrontRegardless()
         w.makeKey()
+        refreshUsage()
+        if usageTimer == nil {
+            let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refreshUsage() }
+            RunLoop.main.add(t, forMode: .common)
+            usageTimer = t
+        }
+    }
+
+    /// Closed: the cost lines stop updating (nothing runs for a window nobody sees).
+    func windowWillClose(_ notification: Notification) { usageTimer?.invalidate(); usageTimer = nil }
+
+    private func refreshUsage() {
+        for (k, l) in usageLabels {
+            let text = usage(k) ?? ""
+            if l.stringValue != text { l.stringValue = text }
+        }
     }
 
     private final class Window: NSPanel {
@@ -632,10 +660,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private func makeWindow() -> NSWindow {
         let music = Page(title: "Music", symbol: "music.note")
         section(music, nil, [
-            row("Show music", "Spotify or Music in the island: artwork, bars and the player.", [showMusic]),
-            flagRow("findMusicApps"),
-            row("Live music bars", "The bars follow the song. Off: they bounce on their own.", [liveBars]),
-            row("Song ring", "The song's progress round the artwork, glowing with the bass.", [songRing]),
+            row("Show music", "Your music in the island: artwork, bars and the player.", [showMusic], usageKey: "showMusic"),
+            musicRow(flagRow("findMusicApps"), flagSwitches["findMusicApps"]!),
+            musicRow(row("Live music bars", "The bars follow the song. Off: they bounce on their own.", [liveBars], usageKey: "liveBars"), liveBars),
+            musicRow(row("Song ring", "The song's progress round the artwork, glowing with the bass.", [songRing], usageKey: "songRing"), songRing),
             choiceRow("hoverDelay", "Peek after", "How long the pointer rests before the song's name shows."),
         ])
         section(music, "Pause the music", [flagRow("pauseOnDisconnect"), flagRow("pauseForOtherAudio")])
@@ -660,7 +688,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             choiceRow("clipLimit", "Keep", "How many copies the list holds. Pinned ones are extra."),
             choiceRow("clipShortcut", "Shortcut", "Opens the list from any app."),
             choiceRow("clipForget", "Forget copies after", "Pinned copies are always kept. Never saved to disk."),
-            row("Clipboard history", "Removes every copy from the list, pinned ones too.", [clear]),
+            row("Clipboard history", "Removes every copy from the list, pinned ones too.", [clear], usageKey: "clipboard"),
         ])
         section(clipboard, nil, ["clipTypeToFilter", "clipScreenshots", "clipCleanLinks", "clipPastedAlert"].map { flagRow($0) })
 
@@ -669,11 +697,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             choiceRow("closeDelay", "Close the open island", "After the pointer leaves. A click outside always closes it."),
         ])
         section(general, nil, [
-            row("Keyboard light keys", "⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings.", [keyboardKeys]),
+            row("Keyboard light keys", "⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings.", [keyboardKeys], usageKey: "keyboardLightKeys"),
             row("Hide from screen sharing", "Others in a call, and your screenshots, see the plain notch.", [hideSharing]),
             row("Hide while mirrored", "Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too.", [hideMirrored]),
         ])
         section(general, nil, [
+            row("Island's own cost", "CPU is a share of one processor core; memory as Activity Monitor shows it.", [], usageKey: "island"),
             row("Report a problem", "Opens a filled-in report on Island's GitHub page. You read it and send it.", [report]),
             row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
             row("Turn off Island", "Stops it now and at every login. To turn it on, type island on in Terminal.", [off]),
@@ -732,7 +761,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             controls.append(b)
         }
         controls.append(sw)
-        let v = row(r.title, r.detail, controls)
+        let v = row(r.title, r.detail, controls, usageKey: Self.measured.contains(key) ? key : nil)
         flagRowViews[key] = v
         return v
     }
@@ -744,6 +773,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         popups[key] = p
         return p
     }
+    private func musicRow(_ v: NSView, _ c: NSControl) -> NSView { musicRows.append((v, c)); return v }
+
     private func choiceRow(_ key: String, _ title: String, _ detail: String) -> NSView {
         row(title, detail, [choicePopup(key)])
     }
@@ -798,17 +829,25 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     /// Title and a line of detail on the left, the controls on the right.
-    private func row(_ title: String, _ detail: String, _ controls: [NSControl]) -> NSView {
+    private func row(_ title: String, _ detail: String, _ controls: [NSControl], usageKey: String? = nil) -> NSView {
         let r = NSView()
         let t = NSTextField(labelWithString: title)
         t.font = .systemFont(ofSize: 13)
         let d = NSTextField(wrappingLabelWithString: detail)
         d.font = .systemFont(ofSize: 11)
         d.textColor = .secondaryLabelColor
+        // What it costs on this Mac, in a quieter line under the detail.
+        let u: NSTextField? = usageKey.map { k in
+            let l = NSTextField(wrappingLabelWithString: usage(k) ?? "")
+            l.font = .systemFont(ofSize: 10.5)
+            l.textColor = .tertiaryLabelColor
+            usageLabels[k] = l
+            return l
+        }
         let right = NSStackView(views: controls)
         right.orientation = .horizontal
         right.spacing = 10
-        for v in [t, d, right] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; r.addSubview(v) }
+        for v in [t, d, right] + (u.map { [$0] } ?? []) as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; r.addSubview(v) }
         for c in controls { c.setContentCompressionResistancePriority(.required, for: .horizontal) }
         right.setContentCompressionResistancePriority(.required, for: .horizontal)
         NSLayoutConstraint.activate([
@@ -818,10 +857,19 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             d.leadingAnchor.constraint(equalTo: t.leadingAnchor),
             d.topAnchor.constraint(equalTo: t.bottomAnchor, constant: 2),
             d.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -16),
-            d.bottomAnchor.constraint(equalTo: r.bottomAnchor, constant: -7),
             right.trailingAnchor.constraint(equalTo: r.trailingAnchor, constant: -12),
             right.centerYAnchor.constraint(equalTo: r.centerYAnchor),
         ])
+        if let u {
+            NSLayoutConstraint.activate([
+                u.leadingAnchor.constraint(equalTo: t.leadingAnchor),
+                u.topAnchor.constraint(equalTo: d.bottomAnchor, constant: 2),
+                u.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -16),
+                u.bottomAnchor.constraint(equalTo: r.bottomAnchor, constant: -7),
+            ])
+        } else {
+            d.bottomAnchor.constraint(equalTo: r.bottomAnchor, constant: -7).isActive = true
+        }
         return r
     }
 
@@ -840,6 +888,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         keyboardKeys.state = bool("keyboardLightKeys") ? .on : .off
         hideSharing.state = bool("hideFromSharing") ? .on : .off
         hideMirrored.state = d.bool(forKey: "hideWhenMirrored") ? .on : .off      // off unless turned on
+        // Show music off: the switches that only change the music fade (their own choice is kept).
+        for (v, c) in musicRows { c.isEnabled = bool("showMusic"); v.alphaValue = bool("showMusic") ? 1 : 0.4 }
         for (k, sw) in flagSwitches {
             sw.state = bool(k) ? .on : .off
             // All alerts off: the single alerts fade (their own choice is kept, shown as it is).
@@ -979,6 +1029,96 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ask.beginSheetModal(for: w) { [weak self] r in
             if r == .alertFirstButtonReturn { self?.turnOff() }
         }
+    }
+}
+
+// MARK: - Usage (what each feature costs, measured on this Mac)
+
+/// Processor time each feature spends, counted where its work runs: the thread's own CPU time around
+/// that work (cheap: no sampling), plus the helper programs it starts (system_profiler, tmutil, lsof)
+/// and, for Other music apps, the perl helper's own CPU and memory. Settings shows it per switch.
+/// Only Island's side is counted: macOS's sound service and screen drawing do some work too.
+enum Usage {
+    private static let lock = NSLock()
+    private static var ns: [String: UInt64] = [:]
+    struct Token { let key: String; let t0: UInt64 }
+    @inline(__always) static func begin(_ key: String) -> Token { Token(key: key, t0: clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) }
+    @inline(__always) static func end(_ t: Token) { add(t.key, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- t.t0) }
+    static func add(_ key: String, _ d: UInt64) { lock.lock(); ns[key, default: 0] &+= d; lock.unlock() }
+    static func snapshot() -> [String: UInt64] { lock.lock(); defer { lock.unlock() }; return ns }
+
+    private static func nanos(_ t: timeval) -> UInt64 { UInt64(t.tv_sec) * 1_000_000_000 + UInt64(t.tv_usec) * 1000 }
+    /// CPU time of helper programs that have finished, all together (they're counted per feature in runTool).
+    static func childrenNS() -> UInt64 { var r = rusage(); getrusage(RUSAGE_CHILDREN, &r); return nanos(r.ru_utime) + nanos(r.ru_stime) }
+    /// Island's own CPU time, all of it.
+    static func selfNS() -> UInt64 { var r = rusage(); getrusage(RUSAGE_SELF, &r); return nanos(r.ru_utime) + nanos(r.ru_stime) }
+    /// Island's memory as Activity Monitor shows it (physical footprint), in bytes.
+    static func footprint() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let r = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) } }
+        return r == KERN_SUCCESS ? Int(info.phys_footprint) : 0
+    }
+    /// Another process's CPU time (ns) and memory footprint (bytes), e.g. the perl helper.
+    static func process(_ pid: pid_t) -> (cpu: UInt64, mem: Int)? {
+        var info = rusage_info_v2()
+        let r = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+            proc_pid_rusage(pid, RUSAGE_INFO_V2, $0) } }
+        guard r == 0 else { return nil }
+        var tb = mach_timebase_info_data_t(); mach_timebase_info(&tb)      // CPU times come in machine ticks
+        let ticks = info.ri_user_time + info.ri_system_time
+        return (ticks * UInt64(tb.numer) / UInt64(max(tb.denom, 1)), Int(info.ri_phys_footprint))
+    }
+}
+
+/// Turns Usage's running totals into "% of one CPU core" per feature: recent (for the open Settings
+/// window) and a long average while each feature was on (kept across restarts, so a switch that's off
+/// can say what it saves). Samples every 5 s: a dictionary copy, nothing more.
+final class UsageMeter {
+    private var last: [String: UInt64] = [:]
+    private var lastSelf: UInt64 = 0
+    private var lastAt = Date()
+    private(set) var recent: [String: Double] = [:]          // % CPU, smoothed over ~15 s
+    private(set) var island: Double = 0                       // Island's whole CPU %
+    private(set) var averages: [String: Double] = UserDefaults.standard.dictionary(forKey: "usageAverages") as? [String: Double] ?? [:]
+    private var helperLast: (pid: pid_t, cpu: UInt64)?
+    var isOn: (String) -> Bool = { _ in true }
+    var helperPID: () -> pid_t? = { nil }
+    private(set) var helperMem = 0
+    private var timer: Timer?
+    private var samples = 0
+    /// At least one sample taken: a feature with nothing counted yet has simply done no work.
+    var sampled: Bool { samples > 0 }
+
+    func start() {
+        guard timer == nil else { return }
+        last = Usage.snapshot(); lastSelf = Usage.selfNS(); lastAt = Date()
+        let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.sample() }
+        t.tolerance = 1
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func sample() {
+        // The perl helper runs as its own process: its CPU is added to Other music apps here.
+        if let pid = helperPID(), let p = Usage.process(pid) {
+            if let h = helperLast, h.pid == pid, p.cpu >= h.cpu { Usage.add("findMusicApps", p.cpu - h.cpu) }
+            helperLast = (pid, p.cpu); helperMem = p.mem
+        } else { helperLast = nil; helperMem = 0 }
+        let now = Date(), secs = max(now.timeIntervalSince(lastAt), 0.5)
+        let snap = Usage.snapshot(), me = Usage.selfNS()
+        for (k, v) in snap {
+            let pct = Double(v &- (last[k] ?? 0)) / 1e9 / secs * 100
+            recent[k] = recent[k].map { $0 * 0.6 + pct * 0.4 } ?? pct
+            // Long average while on: only windows where the feature was on count.
+            if isOn(k) { averages[k] = averages[k].map { $0 * 0.95 + pct * 0.05 } ?? pct }
+        }
+        let all = Double(me &- lastSelf) / 1e9 / secs * 100
+        island = island == 0 ? all : island * 0.6 + all * 0.4
+        last = snap; lastSelf = me; lastAt = now
+        samples += 1
+        if samples % 12 == 0 { UserDefaults.standard.set(averages, forKey: "usageAverages") }   // once a minute
     }
 }
 
@@ -2732,6 +2872,7 @@ final class SongRingView: NSView, CAAnimationDelegate {
     /// The bass bar's level (0…1), ~30 times a second while the bars are live: the glow under the
     /// filled part swells and brightens with each beat.
     static func beat(_ bass: Float) {
+        let _u = Usage.begin("songRing"); defer { Usage.end(_u) }
         guard !Motion.reduced else { return }
         for ring in rings.allObjects where ring.window != nil && ring.playing { ring.pulse(CGFloat(min(max(bass, 0), 1))) }
     }
@@ -3484,6 +3625,7 @@ final class AudioLevelTap {
 
     /// Mixes any buffer layout (interleaved, or one buffer per channel) down to mono and analyses it.
     private func feed(_ list: UnsafeMutableAudioBufferListPointer) {
+        let _u = Usage.begin("liveBars"); defer { Usage.end(_u) }
         callbacks += 1
         if callbacks % 200 == 1 {
             lastShape = "buffers=\(list.count) " + list.map { "ch\($0.mNumberChannels)/\($0.mDataByteSize)B" }.joined(separator: ",")
@@ -3988,7 +4130,15 @@ final class AutoPlayer {
     private(set) var status = "off"                 // for ./test.sh status
     private let queue = DispatchQueue(label: "island.autoplayer")
     /// Settings → Music → Other music apps (on unless turned off).
-    private var wanted: Bool { UserDefaults.standard.object(forKey: "findMusicApps") as? Bool ?? true }
+    /// Settings: Other music apps, and Show music (no music shown: nothing to find it for).
+    private var wanted: Bool {
+        let d = UserDefaults.standard
+        return (d.object(forKey: "findMusicApps") as? Bool ?? true) && (d.object(forKey: "showMusic") as? Bool ?? true)
+    }
+    private let pidLock = NSLock()
+    private var runningPID: pid_t?
+    /// The helper's process id while it runs (Settings shows its CPU and memory).
+    var helperPID: pid_t? { pidLock.lock(); defer { pidLock.unlock() }; return runningPID }
     private var lastLineAt = Date()
     private var hangCheck: DispatchSourceTimer?
 
@@ -4003,7 +4153,7 @@ final class AutoPlayer {
     /// Settings switch: off stops the reader at once and Island goes back to its own players only.
     func setEnabled(_ on: Bool) {
         queue.async {
-            if on { self.failures = []; if self.process == nil { self.launch() } }
+            if on && self.wanted { self.failures = []; if self.process == nil { self.launch() } }
             else { self.shutDown(); self.status = "off (Settings)"; self.set(nil, addressable: false) }
         }
     }
@@ -4011,6 +4161,7 @@ final class AutoPlayer {
     private func shutDown() {
         let p = process
         process = nil
+        pidLock.lock(); runningPID = nil; pidLock.unlock()
         try? input?.close(); input = nil                 // the helper ends when its input closes
         if let p, p.isRunning { p.terminate() }
     }
@@ -4064,6 +4215,7 @@ final class AutoPlayer {
         }
         do { try p.run() } catch { status = "failed"; return }
         process = p; input = inp.fileHandleForWriting; status = "on"; lastLineAt = Date()
+        pidLock.lock(); runningPID = p.processIdentifier; pidLock.unlock()
         // Commands never wait on the helper: if it stopped reading, a command is dropped instead.
         let fd = inp.fileHandleForWriting.fileDescriptor
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
@@ -4073,6 +4225,7 @@ final class AutoPlayer {
     /// The reader stopped: start it again, unless it keeps failing (5 times in a minute: then it rests).
     private func ended() {
         process = nil; input = nil; buffer.removeAll()
+        pidLock.lock(); runningPID = nil; pidLock.unlock()
         guard wanted else { set(nil, addressable: false); return }      // turned off in Settings: stays off
         failures = failures.filter { Date().timeIntervalSince($0) < 60 } + [Date()]
         set(nil, addressable: false)
@@ -4082,6 +4235,7 @@ final class AutoPlayer {
     }
 
     private func received(_ d: Data) {
+        let _u = Usage.begin("findMusicApps"); defer { Usage.end(_u) }
         guard !d.isEmpty else { return }
         lastLineAt = Date()
         buffer.append(d)
@@ -4382,6 +4536,7 @@ enum ClipSense {
     /// The link without tracking junk (utm_…, fbclid, YouTube/Spotify "si", X "s"/"t"…),
     /// or nil if there was nothing to take out. Everything else in the link stays exactly as it was.
     static func cleanLink(_ raw: String) -> String? {
+        let _u = Usage.begin("clipCleanLinks"); defer { Usage.end(_u) }
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var c = URLComponents(string: t), let items = c.percentEncodedQueryItems, !items.isEmpty,
               let host = c.host?.lowercased() else { return nil }
@@ -4546,6 +4701,7 @@ final class ScreenshotWatcher {
     }
 
     private func scan() {
+        let _u = Usage.begin("clipScreenshots"); defer { Usage.end(_u) }
         guard let dir = folder else { return }
         let now = files(in: dir)
         for url in now where !seen.contains(url.path) {
@@ -4751,6 +4907,7 @@ final class MediaWatcher {
     /// Polls once; calls back on the main queue.
     func poll(_ done: @escaping (NowPlaying?, NSImage??) -> Void) {
         queue.async {
+            let _u = Usage.begin("showMusic"); defer { Usage.end(_u) }
             var found: [NowPlaying] = []
             for (app, bundle) in MusicPlayers.scripted where self.isRunning(bundle) {
                 if let p = self.query(app: app) { found.append(p) }
@@ -5045,6 +5202,7 @@ final class FileCopyWatcher: @unchecked Sendable {   // used on the main queue o
     }
 
     private func update() {
+        let _u = Usage.begin("showCopies"); defer { Usage.end(_u) }
         let shown = copies.values.filter { Date().timeIntervalSince($0.since) > 1 && Self.isCopy($0.p) }   // quick copies: nothing
         guard !copies.isEmpty else { poll?.invalidate(); poll = nil; onChange?(nil); return }
         guard !shown.isEmpty else { onChange?(nil); return }      // downloads and the like are not shown here
@@ -5272,6 +5430,7 @@ final class BackupWatcher {
     func checkNow() { timer?.invalidate(); timer = nil; tick() }
 
     private func tick() {
+        let _u = Usage.begin("showCopies"); defer { Usage.end(_u) }
         queue.async { [weak self] in
             guard let self else { return }
             // Is a backup disk set up? Asked every 10 minutes (nothing else runs while there's none).
@@ -5325,7 +5484,7 @@ final class BackupWatcher {
     }
 
     private static func run(_ args: [String]) -> String? {
-        runTool("/usr/bin/tmutil", args, limit: 20).flatMap { String(data: $0, encoding: .utf8) }
+        runTool("/usr/bin/tmutil", args, limit: 20, usage: "showCopies").flatMap { String(data: $0, encoding: .utf8) }
     }
 }
 
@@ -5547,12 +5706,13 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
 
     /// The process that has a file open (asks lsof once per download).
     private static func pidHolding(_ url: URL) -> pid_t? {
-        guard let data = runTool("/usr/sbin/lsof", ["-t", url.path], limit: 5) else { return nil }
+        guard let data = runTool("/usr/sbin/lsof", ["-t", url.path], limit: 5, usage: "showDownloads") else { return nil }
         let out = String(data: data, encoding: .utf8) ?? ""
         return out.split(separator: "\n").first.flatMap { pid_t($0) }
     }
 
     private func update() {
+        let _u = Usage.begin("showDownloads"); defer { Usage.end(_u) }
         // Paused or abandoned downloads (Safari keeps .download files to resume later; a crashed
         // browser can leave a .crdownload) stop changing — hide anything idle for 30 s.
         let active = inProgress.values.map { ($0, lastChange($0)) }
@@ -5666,7 +5826,11 @@ func isAppleBluetooth(named name: String) -> Bool {
 /// (stuck on a network drive that went away) or a process it started keeps its output open: Island
 /// stops waiting, force-stops it and moves on, so its feature just tries again next time.
 /// Always called off the main thread.
-func runTool(_ path: String, _ args: [String], limit: Double) -> Data? {
+func runTool(_ path: String, _ args: [String], limit: Double, usage: String? = nil) -> Data? {
+    // Its CPU, for Settings: macOS adds a finished child's time to RUSAGE_CHILDREN (two helpers that
+    // finish at the same moment can be counted to either feature).
+    let before = usage == nil ? 0 : Usage.childrenNS()
+    defer { if let usage { let after = Usage.childrenNS(); if after > before { Usage.add(usage, after - before) } } }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
@@ -5695,7 +5859,7 @@ private final class ToolOutput: @unchecked Sendable { var data = Data() }
 
 /// system_profiler's details for a connected Bluetooth device.
 func bluetoothProps(named name: String) -> [String: Any]? {
-    guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15) else { return nil }
+    guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15, usage: "alertsAll") else { return nil }
     guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let sections = json["SPBluetoothDataType"] as? [[String: Any]] else { return nil }
     for section in sections {
@@ -5779,7 +5943,7 @@ func hidBatteryLevels() -> [String: Int] {
 /// Every connected Bluetooth device that reports a battery, lowest first. Runs system_profiler
 /// (~0.2 s): call it off the main thread.
 func connectedDeviceBatteries() -> [DeviceBattery] {
-    guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15),
+    guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15, usage: "showDevices"),
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let sections = json["SPBluetoothDataType"] as? [[String: Any]] else { return [] }
     var out: [DeviceBattery] = []
@@ -5833,7 +5997,7 @@ func ringOrder(_ devices: [DeviceBattery]) -> [DeviceBattery] {
 
 /// "L 84%  R 80%" style battery text for a connected Bluetooth device, or nil.
 func bluetoothBattery(named name: String) -> (text: String, lowest: Int)? {
-    guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15) else { return nil }
+    guard let data = runTool("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"], limit: 15, usage: "alertsAll") else { return nil }
     guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let sections = json["SPBluetoothDataType"] as? [[String: Any]] else { return nil }
     for section in sections {
@@ -6315,6 +6479,7 @@ final class LoudnessProbe {
     }
 
     private func measure(_ list: UnsafeMutableAudioBufferListPointer) {
+        let _u = Usage.begin("pauseForOtherAudio"); defer { Usage.end(_u) }
         var loudest: Float = 0
         var frames = 0
         for buf in list {
@@ -6594,6 +6759,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         updateOutputInfo()
         startMusicWatch()
+        usageMeter.helperPID = { AutoPlayer.shared.helperPID }
+        usageMeter.isOn = { [weak self] k in self?.featureOn(k) ?? false }
+        usageMeter.start()
         registerClipboardKey()
         shotWatcher.onShot = { [weak self] url in self?.addScreenshot(url) }
         clipWatcher.onRemote = { [weak self] item in self?.addRemoteCopy(item) }
@@ -6688,6 +6856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Reads which other screens are connected and how; a short alert in the wings (only there) when one connects,
     /// switches between mirroring and extending, or goes.
     private func updateScreenLinks(announce: Bool) {
+        let _u = Usage.begin("alertsAll"); defer { Usage.end(_u) }
         for s in NSScreen.screens {
             if let id = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
                 screenNames[id] = s.localizedName
@@ -7013,6 +7182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The case going on its charger, and (island open) an AirPod going into its case or out.
     private var partsChecks = 0, partsTime: TimeInterval = 0     // for `./test.sh status`
     private func checkAirPodParts() {
+        let _u = Usage.begin("showDevices"); defer { Usage.end(_u) }
         let started = CFAbsoluteTimeGetCurrent()
         defer { partsChecks += 1; partsTime += CFAbsoluteTimeGetCurrent() - started }
         let parts = airPodParts()
@@ -7152,6 +7322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         devicesRead += 1
         let read = devicesRead
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            let _u = Usage.begin("showDevices"); defer { Usage.end(_u) }
             let d = connectedDeviceBatteries()
             DispatchQueue.main.async {
                 // Several reads can overlap (opening, an output change, an AirPod moving): an older one
@@ -7186,6 +7357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Called twice a second: picks up anything newly copied (a cheap counter check otherwise).
     private func checkClipboard() {
+        let _u = Usage.begin("clipboard"); defer { Usage.end(_u) }
         guard var item = clipWatcher.poll() else { return }
         if let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier,
            Self.passwordApps.contains(where: { id.hasPrefix($0) }) {
@@ -7474,6 +7646,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// True when the key was for the list (the app in front never gets it).
     private func clipKey(_ event: CGEvent) -> Bool {
+        let _u = Usage.begin("clipTypeToFilter"); defer { Usage.end(_u) }
         // clipFilter is nil once the list closes: a list reopened by a click before the tap is switched off takes no keys.
         guard clipKeysOn, model.state == .clipboard, model.clipFilter != nil else { return false }
         let flags = event.flags
@@ -7627,6 +7800,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func watchPasteKey() {
         guard pasteKeyMonitor == nil else { return }
         pasteKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            let _u = Usage.begin("clipPastedAlert"); defer { Usage.end(_u) }
             guard e.keyCode == UInt16(kVK_ANSI_V), !e.isARepeat else { return }
             let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
             guard mods.contains(.command), !mods.contains(.control) else { return }   // ⌘V, ⇧⌘V, ⌥⇧⌘V
@@ -7636,11 +7810,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Settings window
 
+    /// What each feature costs on this Mac, for Settings (see Usage).
+    let usageMeter = UsageMeter()
+
+    /// Is this feature running right now (so its cost counts towards "what it uses while on")?
+    private func featureOn(_ k: String) -> Bool {
+        let music = model.showMusic
+        switch k {
+        case "showMusic": return music
+        case "liveBars": return music && liveBars
+        case "songRing": return music && model.songRing
+        case "findMusicApps": return music && allows("findMusicApps")
+        case "clipboard": return true
+        case "keyboardLightKeys": return keyboardLightKeys
+        default: return allows(k)
+        }
+    }
+
+    /// The line under a switch in Settings: what it costs now, or what it saves while off. nil: no line.
+    private func usageLine(_ k: String) -> String? {
+        func pct(_ v: Double) -> String {
+            v < 0.01 ? "under 0.01% CPU" : v < 0.1 ? String(format: "%.2f%% CPU", v) : String(format: "%.1f%% CPU", v)
+        }
+        func mb(_ bytes: Int) -> String { bytes < 1_000_000 ? "under 1 MB" : String(format: "%.0f MB", Double(bytes) / 1e6) }
+        if k == "island" {
+            return "Right now on this Mac: \(pct(usageMeter.island)) · \(mb(Usage.footprint())) memory, everything included."
+        }
+        var mem: Int?
+        switch k {
+        case "findMusicApps": mem = usageMeter.helperMem > 0 ? usageMeter.helperMem : nil
+        case "clipboard":
+            mem = model.clips.reduce(0) { sum, c in
+                let thumb = c.image.map { img -> Int in
+                    let r = img.representations.first; return (r?.pixelsWide ?? 0) * (r?.pixelsHigh ?? 0) * 4 } ?? 0
+                return sum + (c.data?.count ?? 0) + (c.rtf?.count ?? 0) + c.text.utf8.count + thumb
+            }
+        default: break
+        }
+        // Show music off stops the switches under it too, so its saving includes theirs.
+        let parts = k == "showMusic" ? ["showMusic", "liveBars", "songRing", "findMusicApps"] : [k]
+        guard featureOn(k) else {
+            let avgs = parts.compactMap { usageMeter.averages[$0] }
+            guard !avgs.isEmpty else { return "Off." }
+            return "Off · saves about \(pct(avgs.reduce(0, +))) on this Mac (measured while it was on)."
+        }
+        guard let now = usageMeter.recent[k] ?? (usageMeter.sampled ? 0 : nil) else { return "Measuring on this Mac…" }
+        if k == "showMusic" {
+            let all = parts.filter(featureOn).compactMap { usageMeter.recent[$0] }.reduce(0, +)
+            return "On this Mac: \(pct(now)); \(pct(max(all, now))) with the switches below."
+        }
+        return "On this Mac: \(pct(now))" + (mem.map { " · \(mb($0)) memory" } ?? "") + "."
+    }
+
     private lazy var settingsWindow = SettingsWindow(
         apply: { [weak self] change in self?.applySetting(change) },
         turnOff: { [weak self] in self?.turnOff() },
         clipCount: { [weak self] in self?.model.clips.count ?? 0 },
-        homeScreen: { [weak self] in self?.screen })
+        homeScreen: { [weak self] in self?.screen },
+        usage: { [weak self] k in self?.usageLine(k) })
 
     @objc private func openSettings() {
         closeAfterClick()
@@ -7659,6 +7886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             d.set(value == "1", forKey: "showMusic")
             model.showMusic = value == "1"
             refreshMusic(); updateAudioTap()
+            AutoPlayer.shared.setEnabled(value == "1")         // stays off if Other music apps is off
         case ("liveBars", "1"), ("liveBars", "0"):
             d.set(value == "1", forKey: "liveBars"); updateAudioTap()
         case ("songRing", "1"), ("songRing", "0"):
@@ -7769,6 +7997,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// True when the key was ⌥ + a brightness key (Island handles it and macOS never sees it).
     private func backlightKey(_ event: CGEvent) -> Bool {
+        let _u = Usage.begin("keyboardLightKeys"); defer { Usage.end(_u) }
         guard let e = NSEvent(cgEvent: event), e.subtype.rawValue == 8 else { return false }
         let code = (e.data1 & 0xFFFF0000) >> 16
         guard code == 2 || code == 3 else { return false }          // NX_KEYTYPE_BRIGHTNESS_UP / _DOWN
@@ -7915,6 +8144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var musicRefreshes = 0
     private var fakeMusicUntil = Date.distantPast     // ./test.sh samplemusic holds off the real player for 30 s
     private func refreshMusic() {
+        let _u = Usage.begin("showMusic"); defer { Usage.end(_u) }
         musicRefreshes += 1
         guard model.showMusic else { model.nowPlaying = nil; return }
         guard Date() > fakeMusicUntil else { return }     // ./test.sh samplemusic is showing
@@ -7979,6 +8209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var macSilent = false
 
     private func levelsArrived(_ levels: [Float]) {
+        let _u = Usage.begin("liveBars"); defer { Usage.end(_u) }
         if recording != nil {
             recording!.append(levels)
             if recording!.count >= 360 {                     // 12 s at 30 readings/s
@@ -8395,6 +8626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func appsChanged() {
+        let _u = Usage.begin("alertsAll"); defer { Usage.end(_u) }
         let now = Self.installedApps()
         for gone in knownApps.subtracting(now) { removedApps[gone] = Date() }
         removedApps = removedApps.filter { Date().timeIntervalSince($0.value) < 120 }
@@ -8481,12 +8713,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let diskQueue = DispatchQueue(label: "island.disks", qos: .utility)
 
     private func checkDisks() {
+        let _u = Usage.begin("alertsAll"); defer { Usage.end(_u) }
         var disks: [(path: String, label: String, symbol: String)] = [(Self.macDisk, "Storage", "internaldrive.fill")]
         disks += drives.mounted.filter { !backups.backupMounts.contains($0.path) }.sorted { $0.path < $1.path }
         for path in Array(diskTold.keys) where !disks.contains(where: { $0.path == path }) { diskTold[path] = nil }  // unplugged
         let fake = Date() < fakeDiskUntil ? fakeDisk : nil
         // Measured off the main thread: a sleeping hard drive can take seconds to answer.
         diskQueue.async { [weak self] in
+            let _u = Usage.begin("alertsAll"); defer { Usage.end(_u) }
             let measured = disks.compactMap { d -> ((path: String, label: String, symbol: String), (free: Int64, total: Int64, readOnly: Bool))? in
                 if let f = fake, f.path == d.path { return (d, (f.free, f.total, false)) }
                 return Self.space(at: d.path).map { (d, $0) }
@@ -8549,6 +8783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var fakePowerUntil = Date.distantPast   // ./test.sh power:… holds off the real battery for 30 s
 
     private func batteryChanged() {
+        let _u = Usage.begin("alertsAll"); defer { Usage.end(_u) }
         guard Date() > fakePowerUntil, let b = readBattery() else { return }
         powerChanged(b)
     }
@@ -8948,6 +9183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Pauses the music when headphones disconnect, like iPhone.
     private func pauseForDisconnect(previous: String) {
+        let _u = Usage.begin("pauseOnDisconnect"); defer { Usage.end(_u) }
         guard pauseOnDisconnect, let np = model.nowPlaying, np.isPlaying else { return }
         media.command("pause", app: np.app)
         show(pausedNotice(np.app), for: 3)
@@ -8961,6 +9197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// resumes the music by itself; a video that keeps playing while you press play is left alone
     /// until it goes silent.
     private func checkOtherAudio(now: Date) {
+        let _u = Usage.begin("pauseForOtherAudio"); defer { Usage.end(_u) }
         guard pauseForOtherAudio, !userAway else {
             stopLoudnessProbes()
             // The bare notch over a full-screen video doesn't depend on pausing music for it.
@@ -9404,6 +9641,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "reducemotion:real": Motion.override = nil
         case "settings:end": settingsWindow.show(); settingsWindow.scrollTo(1)
         case "settings:close": settingsWindow.close()
+        case "usage":     // each feature's measured cost (as Settings shows it) into status.txt
+            let keys = SettingsWindow.measured.sorted()
+            let text = keys.map { k in
+                let ns = Usage.snapshot()[k] ?? 0
+                return "\(k) total=\(String(format: "%.3f", Double(ns) / 1e9))s recent=\(usageMeter.recent[k].map { String(format: "%.3f", $0) } ?? "-") avg=\(usageMeter.averages[k].map { String(format: "%.3f", $0) } ?? "-") | \(usageLine(k) ?? "")"
+            }.joined(separator: "\n") + "\n"
+            try? text.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt"),
+                            atomically: true, encoding: .utf8)
         case "settings:mid": settingsWindow.show(); settingsWindow.scrollTo(0.6)
         case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 4 General
         case _ where what.hasPrefix("setting:"): applySetting(String(what.dropFirst(8)))   // setting:<key>=<value>, as the settings window sends it
