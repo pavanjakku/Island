@@ -816,7 +816,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ("clipScreenshots", "Screenshots", "Saved screenshots join the list and go on the clipboard."),
         ("clipCleanLinks", "Clean links", "Trackers (utm_…, fbclid, si…) come off links as you copy them."),
         ("clipPastedAlert", "Pasted alert", "⌘V in any app shows Pasted and where it went."),
-        ("measureCosts", "Measure costs", "While this window is open: Island's CPU and memory in its title, and what each feature costs on this Mac. Off: nothing is measured."),
+        ("measureCosts", "Measure costs", "While this window is open: Island's CPU and memory in its title, and what each feature costs on this Mac. Off: nothing is measured.\nCPU is a share of one core, as in Activity Monitor (this Mac has \(ProcessInfo.processInfo.activeProcessorCount) cores)."),
     ]
     static var flagKeys: Set<String> { Set(flagRows.map(\.key)) }
     /// Switches whose cost is measured (see Usage): each gets a line with what it uses on this Mac.
@@ -1118,9 +1118,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
         let pages = [music, activities, alerts, clipboard, general]
         let room = (NSScreen.main?.visibleFrame.height ?? 800) - 140
-        // The Music page's height (the first page); longer pages scroll.
+        // The tallest page's height (all are close to the Music page's now that Alerts has tabs), so no
+        // page needs to scroll; fitting the screen.
         for p in pages { _ = p.view }
-        let fixed = min(music.natural, room)
+        let fixed = min(pages.map(\.natural).max() ?? music.natural, room)
         for p in pages { p.fix(height: fixed) }
         self.pages = pages
         let barH = PageBar.height
@@ -8308,7 +8309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard allows("measureCosts"), usageMeter.running else { return nil }      // not measuring: no lines at all
         if k == "island" {
             guard usageMeter.islandReady else { return "Measuring…" }
-            return "\(pct(usageMeter.island)) · \(mb(Usage.footprint()))"
+            return "\(pct(usageMeter.island).replacingOccurrences(of: " CPU", with: "")) of one core · \(mb(Usage.footprint()))"
         }
         var mem: Int?
         switch k {
