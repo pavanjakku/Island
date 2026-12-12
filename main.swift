@@ -580,6 +580,14 @@ final class PageBar: NSView {
             CATransaction.commit()
         }
         override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); needsLayout = true }
+        /// Full Keyboard Access: Tab reaches it, Space picks it, with a focus ring.
+        override var acceptsFirstResponder: Bool { NSApp.isFullKeyboardAccessEnabled }
+        override var canBecomeKeyView: Bool { acceptsFirstResponder && !isHiddenOrHasHiddenAncestor }
+        override var focusRingMaskBounds: NSRect { bounds.insetBy(dx: 2, dy: 2) }
+        override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 9, yRadius: 9).fill() }
+        override func keyDown(with event: NSEvent) {
+            if event.charactersIgnoringModifiers == " " { bar?.pick(index) } else { super.keyDown(with: event) }
+        }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) { bar?.pick(index) }
         override func accessibilityPerformPress() -> Bool { bar?.pick(index); return true }
@@ -671,6 +679,14 @@ final class SegmentBar: NSView {
             CATransaction.commit()
         }
         override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); needsLayout = true }
+        /// Full Keyboard Access: Tab reaches it, Space picks it, with a focus ring.
+        override var acceptsFirstResponder: Bool { NSApp.isFullKeyboardAccessEnabled }
+        override var canBecomeKeyView: Bool { acceptsFirstResponder && !isHiddenOrHasHiddenAncestor }
+        override var focusRingMaskBounds: NSRect { bounds.insetBy(dx: 2, dy: 2) }
+        override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 6, yRadius: 6).fill() }
+        override func keyDown(with event: NSEvent) {
+            if event.charactersIgnoringModifiers == " " { bar?.pick(index) } else { super.keyDown(with: event) }
+        }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) { bar?.pick(index) }
         override func accessibilityPerformPress() -> Bool { bar?.pick(index); return true }
