@@ -631,7 +631,15 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         }
         var image: NSImage?
+        /// The page's own height, all rows showing.
+        private(set) var natural: CGFloat = 0
         required init?(coder: NSCoder) { fatalError() }
+        /// Every page gets the same height (the tallest, fitting the screen): the window stays one size, so
+        /// changing page doesn't resize and re-lay-out the window too.
+        func fix(height: CGFloat) {
+            (view.subviews.first as? NSScrollView)?.hasVerticalScroller = natural > height
+            preferredContentSize = NSSize(width: SettingsWindow.width, height: height)
+        }
         override func loadView() {
             let doc = Flipped()
             doc.translatesAutoresizingMaskIntoConstraints = false
@@ -648,6 +656,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             }
             doc.layoutSubtreeIfNeeded(); doc.layoutSubtreeIfNeeded()   // wrapped text knows its height after a pass
             let h = ceil(stack.fittingSize.height)
+            natural = h
             let room = (NSScreen.main?.visibleFrame.height ?? 800) - 140   // title bar and page buttons
             let scroll = NSScrollView()
             scroll.hasVerticalScroller = h > room
@@ -746,8 +755,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
         let tabs = NSTabViewController()
         tabs.tabStyle = .toolbar                     // page buttons in the toolbar, like System Settings' old panes
-        tabs.transitionOptions = [.allowUserInteraction]   // the window resizes to each page, no slide
-        for p in [music, activities, alerts, clipboard, general] {
+        tabs.transitionOptions = [.allowUserInteraction]   // no slide
+        let pages = [music, activities, alerts, clipboard, general]
+        let room = (NSScreen.main?.visibleFrame.height ?? 800) - 140
+        let fixed = min(pages.map { _ = $0.view; return $0.natural }.max() ?? 400, room)
+        for p in pages { p.fix(height: fixed) }
+        for p in pages {
             let item = NSTabViewItem(viewController: p)
             item.label = p.title ?? ""
             item.image = p.image
@@ -1120,8 +1133,7 @@ final class UsageMeter {
     private(set) var recent: [String: Double] = [:]          // % CPU, smoothed over ~15 s
     private(set) var island: Double = 0                       // Island's whole CPU %, over the last 10 s
     private var selfHistory: [(at: Date, ns: UInt64)] = []
-    /// 6 s counted: before that one click's work would read as Island's steady cost.
-    var islandReady: Bool { (selfHistory.last?.at.timeIntervalSince(selfHistory.first?.at ?? .distantFuture) ?? 0) >= 5.9 }
+    var islandReady: Bool { (selfHistory.last?.at.timeIntervalSince(selfHistory.first?.at ?? .distantFuture) ?? 0) >= 1.4 }
     private(set) var averages: [String: Double] = UserDefaults.standard.dictionary(forKey: "usageAverages") as? [String: Double] ?? [:]
     private var helperLast: (pid: pid_t, cpu: UInt64)?
     var isOn: (String) -> Bool = { _ in true }
@@ -1138,7 +1150,13 @@ final class UsageMeter {
         Usage.on = true
         recent = [:]; island = 0; samples = 0; helperLast = nil; helperMem = 0
         last = Usage.snapshot(); lastSelf = Usage.selfNS(); lastAt = Date()
-        selfHistory = [(lastAt, lastSelf)]
+        // Island's own figure starts half a second in: the click that opened the window (or turned
+        // Measure costs on) isn't counted as Island's steady cost, and the first figure shows at 2 s.
+        selfHistory = []
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.running, self.selfHistory.isEmpty else { return }
+            self.selfHistory = [(Date(), Usage.selfNS())]
+        }
         let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.sample() }
         t.tolerance = 0.3
         RunLoop.main.add(t, forMode: .common)
@@ -1168,11 +1186,11 @@ final class UsageMeter {
             // Long average while on: only windows where the feature was on count.
             if isOn(k) { averages[k] = averages[k].map { $0 * 0.9 + pct * 0.1 } ?? pct }
         }
-        selfHistory = (selfHistory + [(now, me)]).filter { now.timeIntervalSince($0.at) <= 10.5 }
-        if let first = selfHistory.first, now.timeIntervalSince(first.at) >= 1.5 {
-            island = Double(me &- first.ns) / 1e9 / now.timeIntervalSince(first.at) * 100
-        } else {
-            island = Double(me &- lastSelf) / 1e9 / secs * 100
+        if !selfHistory.isEmpty {
+            selfHistory = (selfHistory + [(now, me)]).filter { now.timeIntervalSince($0.at) <= 10.5 }
+            if let first = selfHistory.first, now.timeIntervalSince(first.at) >= 1.4 {
+                island = Double(me &- first.ns) / 1e9 / now.timeIntervalSince(first.at) * 100
+            }
         }
         last = snap; lastSelf = me; lastAt = now
         samples += 1
