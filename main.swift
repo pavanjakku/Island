@@ -634,7 +634,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         /// The page's own height, all rows showing.
         private(set) var natural: CGFloat = 0
         required init?(coder: NSCoder) { fatalError() }
-        /// Every page gets the same height (the tallest, fitting the screen): the window stays one size, so
+        /// Every page gets the same height (the Music page's, fitting the screen): the window stays one size, so
         /// changing page doesn't resize and re-lay-out the window too.
         func fix(height: CGFloat) {
             (view.subviews.first as? NSScrollView)?.hasVerticalScroller = natural > height
@@ -758,7 +758,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         tabs.transitionOptions = [.allowUserInteraction]   // no slide
         let pages = [music, activities, alerts, clipboard, general]
         let room = (NSScreen.main?.visibleFrame.height ?? 800) - 140
-        let fixed = min(pages.map { _ = $0.view; return $0.natural }.max() ?? 400, room)
+        // The Music page's height (the first page); longer pages scroll.
+        for p in pages { _ = p.view }
+        let fixed = min(music.natural, room)
         for p in pages { p.fix(height: fixed) }
         for p in pages {
             let item = NSTabViewItem(viewController: p)
@@ -883,10 +885,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             l.font = .systemFont(ofSize: 10.5)
             l.textColor = .tertiaryLabelColor
             usageLabels[k] = l
+            // Measure costs on: the line shows as soon as the window opens, so it's there (with room
+            // for it) when the page measures its height.
+            let shown = UserDefaults.standard.object(forKey: "measureCosts") as? Bool ?? true
+            if shown && l.stringValue.isEmpty { l.stringValue = "Measuring on this Mac…" }
             let collapse = l.heightAnchor.constraint(equalToConstant: 0)
-            collapse.isActive = usage(k) == nil
+            collapse.isActive = !shown
             usageCollapse[k] = collapse
-            l.isHidden = usage(k) == nil
+            l.isHidden = !shown
             return l
         }
         let right = NSStackView(views: controls)
