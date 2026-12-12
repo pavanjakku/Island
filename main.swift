@@ -823,7 +823,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     static let measured: Set<String> = ["showMusic", "findMusicApps", "liveBars", "songRing", "pauseOnDisconnect",
                                         "pauseForOtherAudio", "showDevices", "showDownloads", "showCopies", "alertsAll",
                                         "clipboard", "clipTypeToFilter", "clipScreenshots", "clipCleanLinks",
-                                        "clipPastedAlert", "keyboardLightKeys"]
+                                        "clipPastedAlert", "keyboardLightKeys", "measureCosts"]
     private var flagSwitches: [String: LightSwitch] = [:]
     private var flagRowViews: [String: NSView] = [:]
 
@@ -919,6 +919,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     private func refreshUsage() {
+        let own = Usage.begin("measureCosts"); defer { Usage.end(own) }     // part of measuring's own cost
         for (k, l) in usageLabels {
             guard l.superview?.isHiddenOrHasHiddenAncestor != true else { continue }   // a page not showing
             let text = usage(k)
@@ -929,6 +930,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         // Island overall, in the title on every page.
         let title = usage("island").map { "Island Settings — \($0)" } ?? "Island Settings"
         if window?.title != title { window?.title = title }
+        // Redrawn and sent to the screen now rather than at the end of the run loop, so the new text's
+        // layout, drawing and commit are counted in measuring's own cost (the same work, done a moment sooner).
+        if Usage.on { window?.displayIfNeeded(); CATransaction.flush() }
     }
 
     private final class Window: NSPanel {
@@ -1489,8 +1493,24 @@ enum Usage {
     @inline(__always) static func begin(_ key: String) -> Token { Token(key: key, t0: on ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0) }
     @inline(__always) static func end(_ t: Token) {
         guard t.t0 != 0, on else { return }
-        add(t.key, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- t.t0)
+        let d = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- t.t0
+        lock.lock(); ns[t.key, default: 0] &+= d; timings &+= 1; lock.unlock()
     }
+    /// How many features' begin/end pairs were counted: Measure costs' own cost includes theirs.
+    private static var timings: UInt64 = 0
+    static func timingCount() -> UInt64 { lock.lock(); defer { lock.unlock() }; return timings }
+    /// What one begin/end pair costs on this Mac (two clock reads and the lock), timed once.
+    static let pairNS: Double = {
+        let n = 2000, t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        var sink: UInt64 = 0
+        for _ in 0..<n {
+            let a = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            let b = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            lock.lock(); sink &+= b &- a; lock.unlock()
+        }
+        _ = sink
+        return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- t0) / Double(n)
+    }()
     static func add(_ key: String, _ d: UInt64) { lock.lock(); ns[key, default: 0] &+= d; lock.unlock() }
     static func snapshot() -> [String: UInt64] { lock.lock(); defer { lock.unlock() }; return ns }
 
@@ -1545,7 +1565,8 @@ final class UsageMeter {
         guard timer == nil else { return }
         Usage.on = true
         recent = [:]; island = 0; samples = 0; helperLast = nil; helperMem = 0
-        last = Usage.snapshot(); lastSelf = Usage.selfNS(); lastAt = Date()
+        last = Usage.snapshot(); lastSelf = Usage.selfNS(); lastAt = Date(); lastTimings = Usage.timingCount()
+        _ = Usage.pairNS
         // Island's own figure starts half a second in: the click that opened the window (or turned
         // Measure costs on) isn't counted as Island's steady cost, and the first figure shows at 2 s.
         selfHistory = []
@@ -1568,7 +1589,14 @@ final class UsageMeter {
     }
     var running: Bool { timer != nil }
 
+    private var lastTimings: UInt64 = 0
     func sample() {
+        // Measuring's own work is counted too: this sampling, the cost lines it feeds (counted in
+        // refreshUsage), and every feature's begin/end pair while it's on.
+        let own = Usage.begin("measureCosts"); defer { Usage.end(own) }
+        let timings = Usage.timingCount()
+        if timings >= lastTimings { Usage.add("measureCosts", UInt64(Double(timings - lastTimings) * Usage.pairNS)) }
+        lastTimings = timings
         // The perl helper runs as its own process: its CPU is added to Other music apps here.
         if let pid = helperPID(), let p = Usage.process(pid) {
             if let h = helperLast, h.pid == pid, p.cpu >= h.cpu { Usage.add("findMusicApps", p.cpu - h.cpu) }
