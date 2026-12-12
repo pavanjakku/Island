@@ -2689,6 +2689,10 @@ final class SongRingView: NSView, CAAnimationDelegate {
     /// (a coloured halo alone was hard to see unless the colour was white).
     private let beatFlash = CAShapeLayer()
     private var fraction = 0.0, playing = false, tint = NSColor.white, shown = false, glowLevel: CGFloat = -1
+    /// How light the song's colour is, 0 (a full colour, like red) … 1 (white). A white ring can't flash
+    /// any whiter, so the lighter it is, the more the beat is carried by a dimmer resting ring, a deeper
+    /// swing in the glow and a wider halo instead.
+    private var light: CGFloat = 0
     /// Rings on screen, so the bars' readings can make their glow beat with the bass.
     private static let rings = NSHashTable<SongRingView>.weakObjects()
     /// Rings still alive (for `./test.sh status`): ones thrown away must not linger.
@@ -2732,9 +2736,10 @@ final class SongRingView: NSView, CAAnimationDelegate {
         // Only the glow's opacity changes, set straight (no glide): 30 readings a second already look
         // smooth, and changing the shadow itself each reading cost Island ~0.4–0.6% CPU.
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        glow.opacity = Float(0.25 + 0.75 * level)
+        let rest = 0.25 - 0.17 * light
+        glow.opacity = Float(rest + (1 - rest) * level)
         // Only the strong part of a hit flashes: quiet bass leaves the ring its colour.
-        beatFlash.opacity = Float(max(0, level - 0.35) / 0.65 * 0.5)
+        beatFlash.opacity = Float(max(0, level - 0.35) / 0.65 * (0.5 + 0.5 * light))
         CATransaction.commit()
     }
 
@@ -2816,12 +2821,25 @@ final class SongRingView: NSView, CAAnimationDelegate {
         return NSColor(srgbRed: up(t.redComponent), green: up(t.greenComponent), blue: up(t.blueComponent), alpha: 1)
     }
 
+    /// 0 for colours at or below the glow's brightness target (they flash whiter well), rising to 1 for white.
+    static func lightness(_ c: NSColor) -> CGFloat {
+        guard let t = c.usingColorSpace(.sRGB) else { return 0 }
+        func lin(_ v: CGFloat) -> CGFloat { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        let lum = 0.2126 * lin(t.redComponent) + 0.7152 * lin(t.greenComponent) + 0.0722 * lin(t.blueComponent)
+        return min(max((lum - 0.42) / (0.85 - 0.42), 0), 1)
+    }
+
     private func recolour() {
         let g = Self.glowTint(tint)
+        light = Self.lightness(tint)
         glow.strokeColor = g.cgColor; glow.shadowColor = g.cgColor
+        glow.shadowRadius = 4 + 3 * light            // set once per song, never per beat (that cost CPU)
+        glowLevel = -1                               // the next reading applies the new swing
         // The conic gradient runs anticlockwise here (layers count y upwards): white first, so going
         // clockwise from 6 o'clock it's the artwork's colour flowing into white by the song's end.
-        gradient.colors = [NSColor(white: 1, alpha: 0.95).cgColor, tint.withAlphaComponent(0.85).cgColor]
+        // Light colours rest a little dimmer, so the beat's flash to white shows on them too.
+        gradient.colors = [NSColor(white: 1, alpha: 0.95 - 0.3 * light).cgColor,
+                           tint.withAlphaComponent(0.85 - 0.25 * light).cgColor]
     }
 
     override func layout() {
@@ -9385,6 +9403,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                    isPlaying: playing, loading: loading, position: 120, duration: 200, fetchedAt: Date(),
                                                    artworkURL: "")
             }
+        case _ where what.hasPrefix("artcolor:"):    // artcolor:<r>,<g>,<b> (0–1): the song's colour, as if taken from its artwork
+            let c = what.dropFirst(9).split(separator: ",").compactMap { Double($0) }
+            if c.count == 3 { model.artColor = NSColor(srgbRed: c[0], green: c[1], blue: c[2], alpha: 1) }
+        case _ where what.hasPrefix("ringbeat:"):    // ringbeat:<0–1>: the song ring as at that bass level (use with liveoff, or live readings replace it)
+            if let v = Float(what.dropFirst(9)) { SongRingView.beat(v) }
         case "recordlevels": recording = []
         case "audioapps":
             let text = OtherAudio.playing().map { src -> String in
