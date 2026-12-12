@@ -237,6 +237,23 @@ Claude Code runs two hooks from `~/.claude/settings.json` (user settings, so eve
 
 `claude-hook` (installed by `build.sh`) works out which app Claude runs in (Terminal, iTerm, VS Code, Warp, Ghostty, else the Claude app) and calls `island alert` with the Claude app's icon (an asterisk symbol if the Claude app isn't installed), so the alert always shows Claude's icon while a click opens the app the session runs in. Remove those two entries to stop the alerts.
 
+## Security and privacy
+
+Island is built to be safe to leave running all day. Every point below was checked in the code.
+
+- **Open source, nothing hidden.** The whole app is one Swift file (`main.swift`) you can read, and you build it yourself on your own Mac. It uses only Apple's own frameworks: no third-party code, no analytics, no tracking, no ads, no account.
+- **No admin password, no installer.** It runs as your own user, never as root; nothing it does uses `sudo`. Turning it off, or removing it, is one command (see Install).
+- **Almost nothing goes online.** Only two things ever do:
+  - **Song artwork:** the picture from Spotify's own artwork address, or, for a player that gives no picture, Apple's iTunes Search asked with the song's artist, title and album. It's a private session: no cookies, nothing kept.
+  - **Report a problem:** opens a filled-in GitHub page in your browser. You read it, and nothing is sent unless you send it.
+- **Your clipboard never touches the disk.** The history lives in memory only and is gone when Island quits. Copies that password managers and apps mark as secret or temporary are skipped, and anything copied in a password app (Passwords, Keychain Access, 1Password, Bitwarden…) is never kept or shown.
+- **Nothing is recorded.** For the live bars Island measures how loud the music app is, a few numbers a second, then throws the sound away. It never uses the microphone, camera or screen recording, and never asks for contacts or Full Disk Access.
+- **Only your settings are saved:** the choices in Settings, and numbers like each feature's average CPU cost. No logs, no history of what you played or copied.
+- **Location is used for one thing:** macOS only reveals your Wi-Fi network's name to apps with Location access. Island never looks up where you are.
+- **The Brave extension is limited** to `music.youtube.com` and talks only to Island on your own Mac (`nativeMessaging`); it makes no web requests of its own.
+- **Hidden from screen sharing:** with **Hide from screen sharing** on (Settings → General), people in a call and your screenshots see the plain notch, never your songs or clipboard.
+- **It can't take your Mac down:** if Island ever freezes it restarts itself, and a feature that fails just stops while the rest keeps working.
+
 ## Permissions (asked once)
 
 macOS asks for each one the first time a feature needs it. Saying no is fine: only that part does less, and the rest of Island works the same. You can change any of them later in **System Settings → Privacy & Security**.
