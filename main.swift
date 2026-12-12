@@ -470,8 +470,22 @@ final class LightSwitch: NSControl {
         setAccessibilityElement(true)
         setAccessibilityRole(.checkBox)
         setAccessibilitySubrole(.switch)
+        // The accent colour changed in System Settings: the "on" colour follows.
+        NotificationCenter.default.addObserver(self, selector: #selector(colorsChanged),
+                                               name: NSColor.systemColorsDidChangeNotification, object: nil)
     }
     convenience init() { self.init(frame: .zero) }
+    @objc private func colorsChanged() { update(animated: false) }
+    /// Works on the first click, also while the window isn't the active one (as macOS's switch did).
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    /// Full Keyboard Access: Tab reaches it, Space flips it, with the focus ring round it.
+    override var acceptsFirstResponder: Bool { isEnabled && NSApp.isFullKeyboardAccessEnabled }
+    override var canBecomeKeyView: Bool { acceptsFirstResponder && !isHiddenOrHasHiddenAncestor }
+    override var focusRingMaskBounds: NSRect { bounds }
+    override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill() }
+    override func keyDown(with event: NSEvent) {
+        if event.charactersIgnoringModifiers == " " { _ = accessibilityPerformPress() } else { super.keyDown(with: event) }
+    }
     required init?(coder: NSCoder) { fatalError() }
 
     override var intrinsicContentSize: NSSize { Self.size }
@@ -566,6 +580,7 @@ final class PageBar: NSView {
             CATransaction.commit()
         }
         override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); needsLayout = true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) { bar?.pick(index) }
         override func accessibilityPerformPress() -> Bool { bar?.pick(index); return true }
     }
@@ -581,6 +596,8 @@ final class PageBar: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.tabGroup)
         recolor()
+        NotificationCenter.default.addObserver(self, selector: #selector(colorsChanged),
+                                               name: NSColor.systemColorsDidChangeNotification, object: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
@@ -595,6 +612,7 @@ final class PageBar: NSView {
         }
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); recolor() }
+    @objc private func colorsChanged() { recolor() }
     fileprivate func pick(_ i: Int) {
         guard i != selected else { return }
         selected = i
@@ -816,7 +834,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         /// Every page gets the same height (the Music page's, fitting the screen): the window stays one size, so
         /// changing page doesn't resize and re-lay-out the window too.
         func fix(height: CGFloat) {
-            (view.subviews.first as? NSScrollView)?.hasVerticalScroller = natural > height
+            // Always there (hidden until you scroll): a page can grow later, e.g. Measure costs turned on.
+            (view.subviews.first as? NSScrollView)?.hasVerticalScroller = true
             preferredContentSize = NSSize(width: SettingsWindow.width, height: height)
         }
         override func loadView() {
@@ -6868,6 +6887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMusic(); updateAudioTap(); hideWindowsFromCapture(); updateClipboardKey(); showTasks(); updateMirrorHide()
         forgetOldClips(); refreshDevices(force: true); watchPasteKey()   // every switch back on
         AutoPlayer.shared.setEnabled(true)
+        if settingsWindow.isOpen { usageMeter.start() }                  // Measure costs is back on
     }
 
     /// Settings: Alerts → Low battery levels ("20,10,5" unless changed).
