@@ -3820,7 +3820,9 @@ enum MusicPlayers {
     static let brave = "com.brave.Browser"
     static let bundles = scripted.map(\.bundle)
     static func bundle(_ app: String) -> String {
-        app == youTubeMusic ? brave : scripted.first { $0.app == app }?.bundle ?? "com.apple.Music"
+        if app == youTubeMusic { return brave }
+        if let b = scripted.first(where: { $0.app == app })?.bundle { return b }
+        return AutoPlayer.shared.bundle(for: app) ?? "com.apple.Music"
     }
 }
 
@@ -3948,6 +3950,176 @@ final class BraveLink {
         }
         DistributedNotificationCenter.default().postNotificationName(
             Notification.Name("local.island.ytmusic.command"), object: nil, userInfo: info, deliverImmediately: true)
+    }
+}
+
+/// Any other music app, found by itself: macOS's Now Playing (what Control Center shows) names the
+/// player and says whether it plays audio or video. Only audio counts, so a video in Safari or
+/// QuickTime never becomes "the music"; it stays other sound, which pauses the music as before.
+/// Spotify, Apple Music, Tunes and YouTube Music in Brave keep their own readers; this adds the rest
+/// (Cog, VLC playing a song, Podcasts, Vox…). Since macOS 15.4 only Apple's own programs may read Now
+/// Playing, so a small library (nowplaying-helper.swift) runs inside Apple's perl and talks to Island
+/// over a pipe. If a macOS update stops that, only this goes; everything else works as before.
+final class AutoPlayer {
+    static let shared = AutoPlayer()
+    private struct State {
+        var bundle, name, title, artist, album, artID: String
+        var duration, elapsed, rate: Double
+        var at: Date
+        var playing: Bool { rate > 0 }
+        func positionNow(_ now: Date) -> Double { min(duration > 0 ? duration : .infinity, elapsed + (playing ? now.timeIntervalSince(at) * rate : 0)) }
+    }
+    private let lock = NSLock()
+    private var current: State?
+    private var art: NSImage?
+    /// Now Playing names this player right now, so commands reach it (not while a video has taken over).
+    private var addressable = false
+    /// Called on the main queue when the song, play/pause or picture changes, or the position jumps.
+    var onChange: (() -> Void)?
+    private var process: Process?
+    private var input: FileHandle?
+    private var buffer = Data()
+    private var failures: [Date] = []
+    private(set) var status = "off"                 // for ./test.sh status
+    private let queue = DispatchQueue(label: "island.autoplayer")
+
+    /// Starts the reader (once). It runs as long as Island does and costs next to nothing while idle.
+    func start() {
+        queue.async { if self.process == nil { self.launch() } }
+        guard quitWatch == nil else { return }
+        // The music app quitting takes it off the island at once.
+        quitWatch = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil) { [weak self] n in
+            guard let self, let id = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier,
+                  id == self.musicBundle else { return }
+            self.queue.async { self.set(nil, addressable: false) }
+        }
+    }
+    private var quitWatch: NSObjectProtocol?
+
+    private func launch() {
+        guard let lib = Bundle.main.url(forResource: "libisland-nowplaying", withExtension: "dylib") else { status = "no helper"; return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        p.arguments = ["-e", "use DynaLoader; my $l = DynaLoader::dl_load_file($ARGV[0], 0) or die DynaLoader::dl_error(); "
+                       + "DynaLoader::dl_install_xsub(\"main::island_np\", DynaLoader::dl_find_symbol($l, \"island_np_stream\")); island_np();",
+                       lib.path]
+        let out = Pipe(), inp = Pipe()
+        p.standardOutput = out; p.standardInput = inp; p.standardError = FileHandle.nullDevice
+        out.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            self?.queue.async { self?.received(d) }
+        }
+        p.terminationHandler = { [weak self] _ in
+            out.fileHandleForReading.readabilityHandler = nil
+            self?.queue.async { self?.ended() }
+        }
+        do { try p.run() } catch { status = "failed"; return }
+        process = p; input = inp.fileHandleForWriting; status = "on"
+    }
+
+    /// The reader stopped: start it again, unless it keeps failing (5 times in a minute: then it rests).
+    private func ended() {
+        process = nil; input = nil; buffer.removeAll()
+        failures = failures.filter { Date().timeIntervalSince($0) < 60 } + [Date()]
+        set(nil, addressable: false)
+        guard failures.count < 5 else { status = "stopped (kept failing)"; return }
+        status = "restarting"
+        queue.asyncAfter(deadline: .now() + 2) { if self.process == nil { self.launch() } }
+    }
+
+    private func received(_ d: Data) {
+        guard !d.isEmpty else { return }
+        buffer.append(d)
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let line = buffer.subdata(in: buffer.startIndex..<nl)
+            buffer.removeSubrange(buffer.startIndex...nl)
+            if let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] { handle(obj) }
+        }
+        if buffer.count > 8_000_000 { buffer.removeAll() }           // a broken line: never let it grow
+    }
+
+    private func handle(_ d: [String: Any]) {
+        let bundle = d["bundle"] as? String ?? ""
+        if bundle.isEmpty { set(nil, addressable: false); return }     // nothing in Now Playing
+        let type = d["type"] as? String ?? ""
+        // Players Island reads its own way, Island itself, and YouTube Music while the extension reports it.
+        let known = MusicPlayers.bundles.contains(bundle) || bundle.hasPrefix("local.island")
+            || (bundle == MusicPlayers.brave && BraveLink.shared.nowPlaying() != nil)
+        guard type == "audio", !known else {
+            // A video or a known player took Now Playing. A paused music app goes (nothing left of it to
+            // show). One still playing stays as it was, but commands can't reach it until it's back.
+            lock.lock(); let wasPlaying = current?.playing == true; addressable = false; lock.unlock()
+            if !wasPlaying { set(nil, addressable: false) }
+            return
+        }
+        let s = State(bundle: bundle, name: (d["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? bundle,
+                      title: d["title"] as? String ?? "", artist: d["artist"] as? String ?? "",
+                      album: d["album"] as? String ?? "", artID: d["art"] as? String ?? "",
+                      duration: (d["duration"] as? NSNumber)?.doubleValue ?? 0,
+                      elapsed: (d["elapsed"] as? NSNumber)?.doubleValue ?? 0,
+                      rate: (d["rate"] as? NSNumber)?.doubleValue ?? 0, at: Date())
+        // The picture comes only when it changes; a different picture id without one means none.
+        lock.lock()
+        if let b64 = d["artData"] as? String, let data = Data(base64Encoded: b64) { art = NSImage(data: data) }
+        else if s.artID != current?.artID || s.bundle != current?.bundle { art = nil }
+        lock.unlock()
+        set(s, addressable: true)
+    }
+
+    private func set(_ new: State?, addressable a: Bool) {
+        lock.lock()
+        let old = current
+        current = new; addressable = a
+        if new == nil { art = nil }
+        lock.unlock()
+        var changed = (old == nil) != (new == nil)
+        if let o = old, let n = new {
+            changed = o.bundle != n.bundle || o.playing != n.playing || o.title != n.title || o.artist != n.artist
+                || o.artID != n.artID || abs(n.elapsed - o.positionNow(n.at)) > 2
+        }
+        if changed { DispatchQueue.main.async { self.onChange?() } }
+    }
+
+    /// The player's bundle id, for its icon and to open it; nil if `app` isn't the one found.
+    func bundle(for app: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return current?.name == app ? current?.bundle : nil
+    }
+    /// The bundle of the music app found, while there is one (its sound is then the music, not other sound).
+    var musicBundle: String? { lock.lock(); defer { lock.unlock() }; return current?.bundle }
+    func isAuto(_ app: String) -> Bool { bundle(for: app) != nil }
+    var artwork: NSImage? { lock.lock(); defer { lock.unlock() }; return art }
+    var album: String { lock.lock(); defer { lock.unlock() }; return current?.album ?? "" }
+
+    func nowPlaying() -> NowPlaying? {
+        lock.lock(); defer { lock.unlock() }
+        guard let s = current else { return nil }
+        return NowPlaying(app: s.name, title: s.title, artist: s.artist, isPlaying: s.playing,
+                          position: s.elapsed, duration: s.duration, fetchedAt: s.at, artworkURL: "auto:" + s.artID)
+    }
+
+    /// Island's AppleScript-style verbs, sent to the player through Now Playing (only while it's the one there).
+    func send(_ verb: String) {
+        lock.lock(); let ok = addressable && current != nil; lock.unlock()
+        guard ok else { return }
+        var cmd: String
+        switch verb {
+        case "playpause": cmd = "toggle"
+        case "play", "pause": cmd = verb
+        case "next track": cmd = "next"
+        case "previous track": cmd = "previous"
+        case _ where verb.hasPrefix("set player position to "):
+            guard let v = Double(verb.dropFirst("set player position to ".count)) else { return }
+            cmd = "seek \(v)"
+        default: return
+        }
+        queue.async { try? self.input?.write(contentsOf: Data((cmd + "\n").utf8)) }
+    }
+
+    var statusText: String {
+        lock.lock(); defer { lock.unlock() }
+        return "auto=\(status)|\(current.map { "\($0.bundle)|\($0.playing ? "playing" : "paused")|art=\(art != nil)" } ?? "-")|addr=\(addressable)"
     }
 }
 
@@ -4527,6 +4699,7 @@ final class MediaWatcher {
                 if let p = self.query(app: app) { found.append(p) }
             }
             if let p = BraveLink.shared.nowPlaying() { found.append(p) }
+            if let p = AutoPlayer.shared.nowPlaying() { found.append(p) }
             // Which player the island follows: one you just started (pressed play) first, then the one
             // already followed while it plays, then any playing one; with nothing playing, the one you
             // used last stays (a paused Tunes doesn't fall back to Spotify just because Spotify is open).
@@ -4549,7 +4722,19 @@ final class MediaWatcher {
             let key = current.map { "\($0.app)|\($0.title)|\($0.artist)|\($0.app == "Music" ? "" : $0.artworkURL)" } ?? ""
             if key != self.lastArtKey {
                 self.lastArtKey = key
-                if let c = current {
+                if let c = current, AutoPlayer.shared.isAuto(c.app) {
+                    // Its own picture from Now Playing, or Apple's iTunes search when it gives none.
+                    if let img = AutoPlayer.shared.artwork { art = .some(img) }
+                    else {
+                        art = .some(nil)
+                        Self.lookUpCover(artist: c.artist, album: AutoPlayer.shared.album, title: c.title) { img in
+                            self.queue.async {
+                                guard self.lastArtKey == key, let img else { return }
+                                DispatchQueue.main.async { self.onArtwork?(img) }
+                            }
+                        }
+                    }
+                } else if let c = current {
                     if c.app == "Music",
                        let data = self.run("if application \"Music\" is running then tell application \"Music\" to return raw data of artwork 1 of current track")?.data {
                         art = .some(NSImage(data: data))
@@ -4621,7 +4806,7 @@ final class MediaWatcher {
 
     /// The player's own volume (0–100), or nil if it can't be read. Runs on the player queue.
     func playerVolume(app: String, _ done: @escaping (Int?) -> Void) {
-        if app == MusicPlayers.youTubeMusic { DispatchQueue.main.async { done(nil) }; return }
+        if app == MusicPlayers.youTubeMusic || AutoPlayer.shared.isAuto(app) { DispatchQueue.main.async { done(nil) }; return }
         queue.async {
             let v = self.run("if application \"\(app)\" is running then tell application \"\(app)\" to return sound volume")?.int32Value
             DispatchQueue.main.async { done(v.map(Int.init)) }
@@ -4630,6 +4815,7 @@ final class MediaWatcher {
 
     func command(_ verb: String, app: String) {
         if app == MusicPlayers.youTubeMusic { BraveLink.shared.send(verb); return }
+        if AutoPlayer.shared.isAuto(app) { AutoPlayer.shared.send(verb); return }
         queue.async { _ = self.run("tell application \"\(app)\" to \(verb)") }
     }
 }
@@ -5904,8 +6090,12 @@ enum OtherAudio {
         guard AudioObjectGetPropertyData(sys, &addr, 0, nil, &size, &ids) == noErr else { return [] }
         let present = Set(ids)
         identity = identity.filter { present.contains($0.key) }            // forget apps that quit
+        let autoMusic = AutoPlayer.shared.musicBundle
         return ids.compactMap { id in
             guard let who = identityOf(id), counts(who.bundle) else { return nil }
+            // The music app Now Playing found (and a web page playing for it) is the music, not other sound.
+            if let autoMusic, who.bundle.hasPrefix(autoMusic)
+                || (who.bundle.hasPrefix("com.apple.WebKit") && ResponsibleApp.bundle(of: who.pid) == autoMusic) { return nil }
             var on: UInt32 = 0
             var sz = UInt32(MemoryLayout<UInt32>.size)
             var a = prop(kAudioProcessPropertyIsRunningOutput)
@@ -7647,6 +7837,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startMusicWatch() {
         let dnc = DistributedNotificationCenter.default()
         BraveLink.shared.onChange = { [weak self] in self?.refreshMusic() }
+        AutoPlayer.shared.onChange = { [weak self] in self?.refreshMusic() }
+        AutoPlayer.shared.start()
         for name in ["com.spotify.client.PlaybackStateChanged", "com.apple.Music.playerInfo",
                      "local.tunes.PlaybackStateChanged"] {
             dnc.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
@@ -9320,7 +9512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
             let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) " +   // counts only, never contents
                 "clipKeys=\(clipKeysOn) typed=\(model.clipFilter?.count ?? -1) shown=\(model.shownClips.count) pick=\(model.clipPick) "
-            let text = clipCount + dl + posText + "ringTimer=\(ringTimer != nil) ring=\(model.ringName ?? "-") rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = clipCount + dl + posText + AutoPlayer.shared.statusText + " ringTimer=\(ringTimer != nil) ring=\(model.ringName ?? "-") rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
