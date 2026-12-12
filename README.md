@@ -301,6 +301,7 @@ Claude Code runs two hooks from `~/.claude/settings.json` (user settings, so eve
 Island is built to be safe to leave running all day. Every point below was checked in the code.
 
 - **Open source, nothing hidden.** The whole app is one Swift file (`main.swift`) you can read, and you build it yourself on your own Mac. It uses only Apple's own frameworks: no third-party code, no analytics, no tracking, no ads, no account.
+- **Signed on your own Mac.** The first build makes a code-signing certificate on your Mac ("Claude Projects Code Signing", self-signed, made with the Mac's own `openssl`). Its private key lives only in your login keychain, can be used only by `codesign`, and never leaves the Mac. Nobody else holds it, so nobody else can sign an app as yours. It isn't Apple-issued, which is why Island has no ready-made download: you build it from this source yourself. It's what lets macOS keep Island's permissions across updates. Remove it any time in Keychain Access (see [Signing](#signing)).
 - **No admin password, no installer.** It runs as your own user, never as root; nothing it does uses `sudo`. Turning it off, or removing it, is one command (see Install).
 - **Almost nothing goes online.** Only two things ever do:
   - **Song artwork:** the picture from Spotify's own artwork address, or, for a player that gives no picture, Apple's iTunes Search asked with the song's artist, title and album. It's a private session: no cookies, nothing kept.
