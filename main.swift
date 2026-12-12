@@ -517,7 +517,7 @@ final class LightSwitch: NSControl {
     }
 }
 
-final class SettingsWindow: NSObject, NSWindowDelegate {
+final class SettingsWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
     private let apply: (String) -> Void          // "key=value", see AppDelegate.applySetting
     private let turnOff: () -> Void
     private let clipCount: () -> Int
@@ -533,7 +533,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// Rows that only do something while Show music is on: they fade when it's off.
     private var musicRows: [(view: NSView, control: NSControl)] = []
     private var window: NSWindow?
-    private var tabs: NSTabViewController?
+    /// All five pages stay in the window; a page button only shows one and hides the others. macOS's tab
+    /// view took the old page out and put the new one in on every click (every view detached and attached,
+    /// its layout rebuilt, the Tab-key order worked out again): 100–150 ms of CPU a click.
+    private var pages: [Page] = []
+    private var current = 0
+    private static func pageID(_ i: Int) -> NSToolbarItem.Identifier { .init("page\(i)") }
 
     private let showMusic = LightSwitch()
     private let liveBars = LightSwitch()
@@ -622,9 +627,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// Test hook "settings:tab:<n>": picks a page as its page button does (nothing else), and says how
     /// much CPU that took, including the window's layout and drawing that follow at once.
     func pickTab(_ i: Int) -> String {
-        guard let tabs, i < tabs.tabViewItems.count else { return "no window" }
+        guard i < pages.count else { return "no window" }
         let t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-        tabs.selectedTabViewItemIndex = i
+        select(i)
         window?.layoutIfNeeded(); window?.displayIfNeeded()
         let ms = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0) / 1e6
         return String(format: "page %d: %.1f ms CPU, window %.0f×%.0f", i, ms, window?.frame.width ?? 0, window?.frame.height ?? 0)
@@ -637,7 +642,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     func show(page: Int? = nil) {
         let w = window ?? makeWindow()
         window = w
-        if let page, let tabs, page < tabs.tabViewItems.count { tabs.selectedTabViewItemIndex = page }
+        if let page { select(page) }
         refresh()
         // Opens in the middle of the island's own screen. center() would use the screen you last
         // typed on, which can be an extended display or an iPad.
@@ -669,6 +674,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     private func refreshUsage() {
         for (k, l) in usageLabels {
+            guard l.superview?.isHiddenOrHasHiddenAncestor != true else { continue }   // a page not showing
             let text = usage(k)
             if l.stringValue != (text ?? "") { l.stringValue = text ?? "" }
             usageCollapse[k]?.isActive = text == nil          // not measuring: the line takes no room
@@ -824,23 +830,20 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         report.target = self; report.action = #selector(openReport)
         off.target = self; off.action = #selector(askTurnOff)
 
-        let tabs = NSTabViewController()
-        tabs.tabStyle = .toolbar                     // page buttons in the toolbar, like System Settings' old panes
-        tabs.transitionOptions = [.allowUserInteraction]   // no slide
         let pages = [music, activities, alerts, clipboard, general]
         let room = (NSScreen.main?.visibleFrame.height ?? 800) - 140
         // The Music page's height (the first page); longer pages scroll.
         for p in pages { _ = p.view }
         let fixed = min(music.natural, room)
         for p in pages { p.fix(height: fixed) }
+        self.pages = pages
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: fixed))
         for p in pages {
-            let item = NSTabViewItem(viewController: p)
-            item.label = p.title ?? ""
-            item.image = p.image
-            tabs.addTabViewItem(item)
+            p.view.frame = content.bounds
+            p.view.autoresizingMask = [.width, .height]
+            content.addSubview(p.view)
         }
-        self.tabs = tabs
-        let w = Window(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 400),
+        let w = Window(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: fixed),
                        styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
         w.hidesOnDeactivate = false                   // panels hide when their app isn't in front; this one stays
         w.becomesKeyOnlyIfNeeded = false
@@ -848,14 +851,55 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         // Opens where you are, over a full-screen app too (the island shows there, so Settings… can be chosen there).
         w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         w.delegate = self
-        w.contentViewController = tabs
+        w.contentView = content
         w.title = "Island Settings"
+        // Page buttons in the toolbar, like System Settings' old panes (as the tab view had them).
+        let bar = NSToolbar(identifier: "IslandSettingsPages")
+        bar.delegate = self
+        bar.allowsUserCustomization = false
+        bar.displayMode = .iconAndLabel
+        w.toolbar = bar
+        w.toolbarStyle = .preference
+        window = w
+        current = -1
+        select(0)
         return w
+    }
+
+    /// Shows page i (the others stay in the window, hidden).
+    private func select(_ i: Int) {
+        guard i >= 0, i < pages.count, i != current else { return }
+        for (j, p) in pages.enumerated() where (j == i) == p.view.isHidden { p.view.isHidden = j != i }
+        current = i
+        window?.toolbar?.selectedItemIdentifier = Self.pageID(i)
+        refreshUsage()                        // its cost lines (hidden pages' lines aren't updated)
+    }
+    @objc private func pagePicked(_ item: NSToolbarItem) {
+        if let i = (0..<pages.count).first(where: { Self.pageID($0) == item.itemIdentifier }) { select(i) }
+    }
+
+    private var pageIDs: [NSToolbarItem.Identifier] { (0..<5).map(Self.pageID) }
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace] + pageIDs + [.flexibleSpace]
+    }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace] + pageIDs
+    }
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { pageIDs }
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard let i = pageIDs.firstIndex(of: id), i < pages.count else { return nil }
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.label = pages[i].title ?? ""
+        item.image = pages[i].image
+        item.target = self
+        item.action = #selector(pagePicked(_:))
+        return item
     }
 
     /// Test hooks settings:end / settings:mid: the page scrolled down, if it scrolls.
     func scrollTo(_ part: CGFloat) {
-        (tabs?.tabViewItems[tabs?.selectedTabViewItemIndex ?? 0].viewController as? Page)?.scrollTo(part)
+        if current >= 0, current < pages.count { pages[current].scrollTo(part) }
     }
 
     private func flagRow(_ key: String, preview: Bool = false, extra: NSControl? = nil) -> NSView {
