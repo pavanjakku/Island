@@ -23,13 +23,16 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 
 - **What it is:** a Dynamic Island for the Mac, like the iPhone's: a black island at the top centre of the screen that shows what's going on and opens into controls.
 - **Works on every Mac:** sits in the notch on MacBooks that have one (sized to that model's notch); on Macs without one it draws its own notch at the top centre of the screen with the menu bar, steps aside over full-screen apps, and still shows alerts.
-- **Music:** Spotify, Apple Music, or YouTube Music in Brave: artwork with the song's progress ring and live music bars beside the notch; open it for play/pause, skip, a seek bar and the output device.
+- **Music:** Spotify, Apple Music, YouTube Music in Brave, and any other music app found through macOS's Now Playing (Cog, VLC, Podcasts…; never videos): artwork with the song's progress ring, glowing with the bass, and live music bars beside the notch that follow the song; open it for play/pause, skip, a seek bar and the output device.
+- **Pauses your music for you:** when Bluetooth headphones disconnect (AirPods moving to your iPhone), and when a video or call starts playing sound, with **Resume** offered after.
 - **Clipboard history:** ⌥V anywhere (or 📋 in the open island): your last copies, click to paste again, drag out, pin; passwords from password managers are skipped; kept in memory only.
 - **Live activities:** downloads, file copies and backups, device batteries (AirPods and case, keyboards, controllers), your own activities from the `island` command, and Claude Code's "Done / Needs You".
 - **Alerts:** charging, low battery, headphones, screens and iPads, drives and SD cards (and "Not Ejected"), low storage, Wi-Fi/offline, the Mac running hot, new apps installed.
-- **Settings window:** five pages (Music, Activities, Alerts, Clipboard, General), every alert switchable with a preview button.
-- **Private by design:** hidden from screen sharing and screenshots, stores nothing on disk except your settings, follows Reduce Motion, light/dark and icon style.
-- **Light:** about 0.4% CPU idle and ~2.5% while music plays, ~30 MB of memory. Built only with Apple's frameworks (SwiftUI, AppKit, Core Animation, Core Audio), one source file.
+- **Keyboard light keys:** ⌥ + ☀ set the keyboard backlight on MacBooks without backlight keys.
+- **Settings window:** five pages (Music, Activities, Alerts, Clipboard, General), none of which scrolls. Alerts are sorted into tabs (Power, Connections, System, Apps), each with a preview button. With **Measure costs** on, the window shows what Island and each feature costs your Mac while it's open (see [Settings](#settings)).
+- **Private by design:** hidden from screen sharing and screenshots, the clipboard kept in memory only, nothing recorded, stores nothing on disk except your settings (see [Security and privacy](#security-and-privacy)); follows Reduce Motion, light/dark and icon style.
+- **Looks after itself:** restarts itself if it ever freezes, says so once after a crash, and **Report a problem** opens a filled-in GitHub issue for you to read and send.
+- **Light:** about 0.4% CPU idle and ~2.5% while music plays (of one core, as Activity Monitor shows it), ~55 MB of memory. Built only with Apple's frameworks (SwiftUI, AppKit, Core Animation, Core Audio), one source file.
 
 ## Requirements
 
@@ -115,7 +118,7 @@ Know these before you install.
 
 **Music apps**
 - **Spotify, Apple Music, and YouTube Music in Brave** show on the island (artwork, progress ring, live bars, controls). Since macOS 15.4, Apple no longer lets apps like Island read the Mac's shared "Now Playing" information, so Island asks each player directly: Spotify and Apple Music answer by themselves, and YouTube Music in Brave answers through Island's small Brave extension (see *YouTube Music in Brave* below).
-- **Other players aren't shown:** YouTube Music in Safari or Chrome, YouTube videos, Apollo Stream, VLC, IINA, TIDAL, Deezer, Podcasts and the rest. While your music plays, Island treats them as "other sound" and pauses your music ("Paused · VLC"). If you don't want that, turn off **Pause for other sound** in Settings → Music.
+- **Browsers and videos aren't shown as music:** YouTube Music in Safari or Chrome, YouTube and other videos, Apollo Stream, IINA. One browser plays videos and songs alike, so Island never takes its sound for music. While your music plays, Island treats them as "other sound" and pauses your music ("Paused · IINA"). If you don't want that, turn off **Pause for other sound** in Settings → Music.
 - **Any other music app, found by itself** (Settings → Music → **Other music apps**, on unless turned off): Cog, VLC playing a song, Podcasts, Vox… — no list to keep. It's an extra layer only: everything Island did before works the same with it on, off or broken. macOS's Now Playing (what Control Center shows) names the player and says whether it plays **audio or video**, and only audio counts: a video in Safari, QuickTime or a streaming app never becomes the music; it stays "other sound", which pauses the music as before. The app found shows in the player like Spotify (its icon, the song, a running clock, ⏮ ⏯ ⏭, seeking, live bars from its own sound; its picture from Now Playing, or Apple's iTunes search when it gives none), starting it while another player plays pauses that one, and quitting it takes it off the island. Spotify, Apple Music, Tunes and YouTube Music in Brave keep their own readers. **Browsers are never taken** (Safari, Brave, Chrome, Firefox, Arc, Edge…): one browser process plays videos and songs alike, so counting its sound as music would stop a YouTube video from pausing the music. Since macOS 15.4 only Apple's own programs may read Now Playing, so a small library inside Island (`nowplaying-helper.swift`) runs in Apple's `/usr/bin/perl` and talks to Island over a pipe (~0.03% CPU, ~25 MB; it ends when Island does). **If it breaks, Island just carries on with its own players:** a helper that quits is started again after 2 s and rests after 5 failures in a minute (the switch off and on starts it again), one that hangs while a song plays is stopped after 20 s, commands to it never wait (a helper that stopped reading just misses them) and a dead helper can't take Island down with it; whatever it reported leaves the island the moment it stops. Turning the switch off stops it at once. macOS reports one player at a time: while a video holds Now Playing, the music app stays on the island as it was, but its buttons wait until it's back there (so they can never pause the video instead). If a macOS update blocks this, only this part stops. `./test.sh status` shows it as `auto=`.
 - **YouTube Music in Brave:** the live bars come from the YouTube Music tab alone: the extension measures that tab's sound inside Brave (the music passes through Brave's own audio engine, unchanged, its volume still applies). It starts measuring when a song starts after you've clicked in the page. When a song starts and the tab measured in the last 10 minutes, the bars wait up to 2 s for its readings instead of listening to Brave (so macOS's recording dot doesn't flash at every song change). If no readings come, or they stop mid-song (about 1 s), the bars listen to all of Brave's sound instead, with the recording dot (macOS can't tell Brave's tabs apart, so another tab's video can move them), and go back to the tab as soon as its readings return (`./test.sh tabreadings:off` / `tapstop` test this). Extension 1.7 takes a fresh copy of the tab's sound if it goes silent while a song plays. While YouTube Music plays, a video in another Brave tab doesn't pause it. If YouTube changes its page, skipping and pausing from the island could stop working until the extension is updated; the song, artwork and progress come from the standard information YouTube also gives Control Center, which rarely changes.
 - **The live bars need "System Audio Recording Only" permission.** While they listen, macOS shows its purple recording dot. Nothing is recorded or saved. Turn **Live music bars** off in Settings → Music to avoid it; the bars then loop an idle animation.
@@ -202,6 +205,62 @@ To turn it off from Terminal instead: `./disable.sh` in the same folder (nothing
 
 **Follows macOS changes by itself.** Reduce Motion (System Settings → Accessibility → Display) is followed the moment you change it: the decorative loops stop (the progress bar's sweep and breathing handle, the song ring's sweep and bass glow) and alerts fade in place instead of sliding in; progress, the live bars, spinners and long names scrolling so they can be read keep moving. The Light / Dark / Tinted icon style, app installs and updates (below), screens and the notch (a new or changed display), and waking from sleep are followed too. The settings window follows Light/Dark mode and your accent colour like any Mac window. Island's own colours (green for charging, orange and red for warnings, the artwork's colour for music) stay as they are, as on iPhone. **App icons stay current by themselves.** Every app icon on the island (the player's Spotify/Music icon, the app badges on clipboard rows and notices, download rings) comes from one store that Island empties whenever an app is installed, updated or removed in /Applications or ~/Applications, and when the icon style changes (Light / Dark / Tinted). Everything then redraws with the current icon, about 2 s after an install or update finishes; a newly installed app's icon shows without restarting Island.
 
+## Settings
+
+Open it from ⚙ in the open island, or type `island settings` in Terminal. Every switch is on until you turn it off, and takes effect at once. With **Measure costs** on, a grey line under each feature says what it costs on your Mac.
+
+**Music**
+| Setting | What it does |
+|---|---|
+| Show music | Your music in the island: artwork, bars and the player. Off turns off the switches under it too. |
+| Other music apps | Finds any app playing music (never video) through Now Playing. Off: Spotify, Music, Tunes and YouTube Music only. |
+| Live music bars | The bars follow the song. Off: they bounce on their own. |
+| Song ring | The song's progress round the artwork, glowing with the bass. |
+| Peek after | How long the pointer rests before the song's name shows. |
+| Pause when headphones go | Pauses when Bluetooth headphones disconnect, e.g. AirPods moving to your iPhone. |
+| Pause for other sound | Pauses when a video or call starts playing sound; Resume is offered after. |
+
+**Activities**
+| Setting | What it does |
+|---|---|
+| Downloads | Browser downloads as a ring beside the notch, then Saved. |
+| Copies and backups | Finder copies and Time Machine backups as a ring, then Done. |
+| Device batteries | The battery ring beside Siri: AirPods, their case, mouse, keyboard. |
+
+**Alerts:** **All alerts** (off: no alert shows) and **Alert time** stay at the top; below, one tab at a time. Each alert has its own switch and a ▶ button that shows it once.
+| Tab | Alerts |
+|---|---|
+| Power | Charging (charger in or out, Charged, Full In, Paused, Low Power Mode), Low battery (at levels you pick) |
+| Connections | Headphones, Screens and iPads, Drives (free space, Ejected, Not Ejected), Network (Offline, Online, a different Wi-Fi, your iPhone's hotspot) |
+| System | Storage (under a limit you pick), Mac running hot (with the app working it hardest) |
+| Apps | New apps installed, Claude Code (Done or Waiting, and alerts from the `island` command) |
+
+**Clipboard**
+| Setting | What it does |
+|---|---|
+| Keep | How many copies the list holds. Pinned ones are extra. |
+| Shortcut | Opens the list from any app (⌥V unless you change it). |
+| Forget copies after | Pinned copies are always kept. Never saved to disk. |
+| Type to filter | In the list the shortcut opens, typing finds copies; Return pastes. |
+| Screenshots | Saved screenshots join the list and go on the clipboard. |
+| Clean links | Trackers (utm_…, fbclid, si…) come off links as you copy them. |
+| Pasted alert | ⌘V in any app shows Pasted and where it went. |
+| Clipboard history | Clear: removes every copy, pinned ones too. |
+
+**General**
+| Setting | What it does |
+|---|---|
+| Close the open island | How long after the pointer leaves. A click outside always closes it. |
+| Keyboard light keys | ⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings. |
+| Hide from screen sharing | Others in a call, and your screenshots, see the plain notch. |
+| Hide while mirrored | Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too. |
+| Measure costs | While Settings is open: Island's CPU and memory in the window's title (e.g. "3.0% of one core · 57 MB"), and what each feature costs; Measure costs shows its own cost too (about 0.3%). CPU is a share of one core, as in Activity Monitor. Off: nothing is measured. |
+| Report a problem | Opens a filled-in report on Island's GitHub page. You read it and send it. |
+| Reset settings | Every setting back to how Island started. Copies are kept. |
+| Turn off Island | Stops it now and at every login. To turn it on again, type `island on` in Terminal. |
+
+The window is built for being left open: its switches and page buttons are drawn by Island itself (cheaper than macOS's own, which animate on every page change), all pages stay loaded so changing page costs only a few milliseconds, and measuring stops the moment you close it. Full Keyboard Access works too: Tab reaches every switch, page button and alert tab, and Space flips it.
+
 ## Your own Live Activities
 
 Any script or Shortcut can put an activity on the island with the `island` command
@@ -275,7 +334,7 @@ Thanks to the fixed signing certificate, permissions survive rebuilds. If a perm
 
 ## Notes
 
-- Music: Spotify, Apple Music, and YouTube Music in Brave through the extension (recent macOS blocks reading other browser/YouTube playback). Updates come from the players' own announcements (the extension reports once a second and at every play, pause and seek), not constant polling.
+- Music: Spotify, Apple Music, YouTube Music in Brave through the extension, and other music apps through Now Playing (Settings → Music → Other music apps). Browsers are never taken as music. Updates come from the players' own announcements (the extension reports once a second and at every play, pause and seek), not constant polling.
 - CPU (measured 2026-11-30): ~0.3% idle, ~0.4% with the island open, ~2.4% with music and Live Music Bars on, ~2.8% with the player open while music plays, ~1% during a download. ~30–40 MB memory. The elapsed time ticks in its own Core Animation text layer and the player is polled every 4 s while open, so SwiftUI doesn't re-lay out the island every second. Everything that moves (bars, progress bar sweep and playhead, download rings, spinners) is Core Animation, so the GPU animates it without redrawing the island.
 - **AirPods automatic switching works:** Island's listener keeps time from the built-in speakers (nothing is played there), so it doesn't hold the AirPods, and they move to the iPhone by themselves while Mac music plays with the live bars on (seen 2026-12-06 on macOS 27.2). On 2026-11-28 they didn't, and an earlier version of this note said so.
 - Bars: decibel scale in a moving 24 dB window per band plus a beat kick; every set of bars on screen is driven, so quick hovers/open-close can't freeze them. The audio listener reconnects itself after 6 s of silence while music plays (Spotify restart, sleep/wake).
