@@ -9035,8 +9035,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         for src in sources {
-            if keptApps[src.bundle] != nil {           // started the music over it: never measured, never paused for
-                if let p = loudnessProbes[src.id] { p.stop(); loudnessProbes[src.id] = nil }
+            if keptApps[src.bundle] != nil {
+                // Started the music over it: never paused for while it keeps playing. It's still listened
+                // to (only while the bars listen anyway, so no extra recording dot), and once it's been
+                // quiet 3 s (the video paused) it's no longer kept: playing it again pauses the music, as
+                // for any video. Browsers keep their sound channel open while paused, so going by the
+                // channel alone kept them for good.
+                guard liveBars, !probeFailed.contains(src.id) else {
+                    if let p = loudnessProbes[src.id] { p.stop(); loudnessProbes[src.id] = nil }
+                    continue
+                }
+                if loudnessProbes[src.id] == nil {
+                    if let p = LoudnessProbe(process: src.id) { p.armed = false; loudnessProbes[src.id] = p }
+                    else { probeFailed.insert(src.id); continue }
+                }
+                guard let p = loudnessProbes[src.id] else { continue }
+                if let share = p.takeLoudShare(), now.timeIntervalSince(p.started) >= 0.6 {
+                    if share < 0.05 { p.lastSilentAt = now }
+                    p.recent = Array((p.recent + [share]).suffix(5))
+                    p.quietTicks = share < 0.05 ? p.quietTicks + 1 : 0
+                }
+                p.sounding = p.recent.count >= 4 && p.recent.reduce(0, +) / Double(p.recent.count) >= 0.4
+                if p.quietTicks >= 6 {
+                    keptApps[src.bundle] = nil
+                    p.armed = true; p.sounding = false; p.keepMusic = false
+                    pauseLog("\(src.bundle) kept app quiet 3 s · no longer kept · armed")
+                }
                 continue
             }
             let isNew = otherAudioSince[src.id] == nil
@@ -9667,8 +9691,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let p = loudnessProbes[src.id] {
                     line += " recent=\(p.recent.map { String(format: "%.2f", $0) }.joined(separator: ",")) sounding=\(p.sounding) armed=\(p.armed) silentAgo=\(min(999, Int(Date().timeIntervalSince(p.lastSilentAt))))"
                 }
+                // Why an app isn't measured: kept (music started over it), handled, probe failed/done.
+                line += " kept=\(keptApps[src.bundle].map { "\(Int(Date().timeIntervalSince($0)))s" } ?? "no") handled=\(otherAudioHandled.contains(src.id)) failed=\(probeFailed.contains(src.id)) done=\(probeDone.contains(src.id))"
                 return line
-            }.joined(separator: "\n") + "\n"
+            }.joined(separator: "\n") + "\n" + "ytMusicPlaying=\(BraveLink.shared.isPlaying) musicPlaying=\(model.nowPlaying?.isPlaying == true) app=\(model.nowPlaying?.app ?? "-")\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
         case "reset": model.expanded = false

@@ -293,6 +293,10 @@ Service: `~/Library/LaunchAgents/local.island.notch.plist`
 
 How each part was checked while it was built, on a 14" MacBook Pro (M4). Not needed to install or use Island.
 
+### Video started over the music, paused and played again (2026-12-12)
+
+"A YouTube video doesn't pause the music", still after the browser change. `./test.sh audioapps` (now also showing why an app isn't measured: kept, handled, probe failed/done) and the pause log showed Brave **kept**: music had started while Brave already made sound (here: Island starting with Spotify playing), and a kept app was never measured again; its entry was refreshed every second while its sound channel stayed open, and Brave keeps the channel open while a video is paused, so it stayed kept for good. Now a kept app is still listened to (only while Live Music Bars listen anyway) and is let go after 3 s of real quiet. Checked with your YouTube tab in Brave: kept at start → quiet 3 s → "no longer kept · armed" → played → Spotify paused (log: `sounding · PAUSE music`). With Live Music Bars off a kept app is still left alone until its sound channel closes, as before.
+
 ### Music apps found by Now Playing (2026-12-12)
 
 Second pass, after "a YouTube video doesn't pause the music": Brave was on Island's existing "you started the music over it" list (no loudness probe for it). That came from the test before, which started Spotify by command while the video played, and Island also adds every app already making sound when it starts with music playing (each rebuild). Not the new reader: it had ignored the video (Brave sends Now Playing no media type). Still, browsers are now never taken as the music. Checked: switch off → helper gone, `auto=off`; on → back; helper killed → back in 2 s; killed 6 times in 14 s → rests (`auto=stopped`), Island at its usual 1.7% CPU; off and on again → back; helper frozen (SIGSTOP) → Island answers; Reset… in Settings → back on. Spotify kept playing on its own reader throughout.
