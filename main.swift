@@ -550,6 +550,18 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     /// Test hook "settings:close": closes the window, as its close button does.
     func close() { window?.performClose(nil) }
+    /// Test hook "settings:tab:<n>": picks a page as its page button does (nothing else), and says how
+    /// much CPU that took, including the window's layout and drawing that follow at once.
+    func pickTab(_ i: Int) -> String {
+        guard let tabs, i < tabs.tabViewItems.count else { return "no window" }
+        let t0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        tabs.selectedTabViewItemIndex = i
+        window?.layoutIfNeeded(); window?.displayIfNeeded()
+        let ms = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0) / 1e6
+        return String(format: "page %d: %.1f ms CPU, window %.0f×%.0f", i, ms, window?.frame.width ?? 0, window?.frame.height ?? 0)
+    }
+    /// Whether the window still exists (test hook "settings:alive").
+    var exists: Bool { window != nil }
 
     func show(page: Int? = nil) {
         let w = window ?? makeWindow()
@@ -607,6 +619,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// One page: sections of grouped rows, sized to fit (scrolls only if taller than the screen).
     private final class Page: NSViewController {
         let stack = NSStackView()
+
         init(title: String, symbol: String) {
             super.init(nibName: nil, bundle: nil)
             self.title = title
@@ -1105,7 +1118,10 @@ final class UsageMeter {
     private var lastSelf: UInt64 = 0
     private var lastAt = Date()
     private(set) var recent: [String: Double] = [:]          // % CPU, smoothed over ~15 s
-    private(set) var island: Double = 0                       // Island's whole CPU %
+    private(set) var island: Double = 0                       // Island's whole CPU %, over the last 10 s
+    private var selfHistory: [(at: Date, ns: UInt64)] = []
+    /// 6 s counted: before that one click's work would read as Island's steady cost.
+    var islandReady: Bool { (selfHistory.last?.at.timeIntervalSince(selfHistory.first?.at ?? .distantFuture) ?? 0) >= 5.9 }
     private(set) var averages: [String: Double] = UserDefaults.standard.dictionary(forKey: "usageAverages") as? [String: Double] ?? [:]
     private var helperLast: (pid: pid_t, cpu: UInt64)?
     var isOn: (String) -> Bool = { _ in true }
@@ -1122,6 +1138,7 @@ final class UsageMeter {
         Usage.on = true
         recent = [:]; island = 0; samples = 0; helperLast = nil; helperMem = 0
         last = Usage.snapshot(); lastSelf = Usage.selfNS(); lastAt = Date()
+        selfHistory = [(lastAt, lastSelf)]
         let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.sample() }
         t.tolerance = 0.3
         RunLoop.main.add(t, forMode: .common)
@@ -1151,8 +1168,12 @@ final class UsageMeter {
             // Long average while on: only windows where the feature was on count.
             if isOn(k) { averages[k] = averages[k].map { $0 * 0.9 + pct * 0.1 } ?? pct }
         }
-        let all = Double(me &- lastSelf) / 1e9 / secs * 100
-        island = island == 0 ? all : island * 0.6 + all * 0.4
+        selfHistory = (selfHistory + [(now, me)]).filter { now.timeIntervalSince($0.at) <= 10.5 }
+        if let first = selfHistory.first, now.timeIntervalSince(first.at) >= 1.5 {
+            island = Double(me &- first.ns) / 1e9 / now.timeIntervalSince(first.at) * 100
+        } else {
+            island = Double(me &- lastSelf) / 1e9 / secs * 100
+        }
         last = snap; lastSelf = me; lastAt = now
         samples += 1
         if samples % 30 == 0 { UserDefaults.standard.set(averages, forKey: "usageAverages") }   // once a minute
@@ -7872,7 +7893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         func mb(_ bytes: Int) -> String { bytes < 1_000_000 ? "under 1 MB" : String(format: "%.0f MB", Double(bytes) / 1e6) }
         guard allows("measureCosts"), usageMeter.running else { return nil }      // not measuring: no lines at all
         if k == "island" {
-            guard usageMeter.sampled else { return "measuring…" }
+            guard usageMeter.islandReady else { return "measuring…" }
             return "\(pct(usageMeter.island)) · \(mb(Usage.footprint()))"
         }
         var mem: Int?
@@ -9686,8 +9707,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "reducemotion:real": Motion.override = nil
         case "settings:end": settingsWindow.show(); settingsWindow.scrollTo(1)
         case "settings:close": settingsWindow.close()
+        case _ where what.hasPrefix("settings:tab:"):
+            let line = settingsWindow.pickTab(Int(what.dropFirst(13)) ?? 0) + " windows=\(NSApp.windows.count)\n"
+            let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
+            let old = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            try? (old + line).write(to: url, atomically: true, encoding: .utf8)
         case "usage":     // each feature's measured cost (as Settings shows it) into status.txt
-            let keys = SettingsWindow.measured.sorted()
+            let keys = ["island"] + SettingsWindow.measured.sorted()
             let text = keys.map { k in
                 let ns = Usage.snapshot()[k] ?? 0
                 return "\(k) total=\(String(format: "%.3f", Double(ns) / 1e9))s recent=\(usageMeter.recent[k].map { String(format: "%.3f", $0) } ?? "-") avg=\(usageMeter.averages[k].map { String(format: "%.3f", $0) } ?? "-") | \(usageLine(k) ?? "")"
