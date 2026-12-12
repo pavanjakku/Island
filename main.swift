@@ -448,6 +448,75 @@ enum Motion {
 /// place these options are changed. Every change is used at once. Its close button closes it;
 /// Island keeps running. (No Esc/⌘W: Island never becomes the front app, so keys go to the app
 /// you're in.)
+/// The on/off switch in Settings, drawn by Island with two layers. macOS 26's own switch has SwiftUI
+/// inside (Liquid Glass): each one ran its effects every frame when its page first showed and as the
+/// pointer passed, about 0.3–0.6 s of CPU per page. This one's slide is a Core Animation move, done by
+/// the window server; Island draws nothing per frame. Looks like the system switch: accent when on.
+final class LightSwitch: NSControl {
+    private static let size: NSSize = {
+        let s = NSSwitch().intrinsicContentSize              // the system switch's size, measured once, never shown
+        return NSSize(width: max(s.width, 40), height: max(s.height, 22))
+    }()
+    private let track = CALayer(), knob = CALayer()
+    var state: NSControl.StateValue = .off { didSet { if state != oldValue { update(animated: window != nil) } } }
+
+    override init(frame: NSRect) {
+        super.init(frame: NSRect(origin: frame.origin, size: Self.size))
+        wantsLayer = true
+        layer?.addSublayer(track); layer?.addSublayer(knob)
+        knob.backgroundColor = NSColor.white.cgColor
+        knob.shadowColor = NSColor.black.cgColor
+        knob.shadowOpacity = 0.25; knob.shadowRadius = 1.5; knob.shadowOffset = CGSize(width: 0, height: -0.5)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.checkBox)
+        setAccessibilitySubrole(.switch)
+    }
+    convenience init() { self.init(frame: .zero) }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { Self.size }
+    override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+    override var isEnabled: Bool { didSet { alphaValue = isEnabled ? 1 : 0.5 } }
+    override func updateLayer() { update(animated: false) }
+    override func layout() { super.layout(); update(animated: false) }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+
+    private func update(animated: Bool) {
+        let b = bounds, h = b.height, inset: CGFloat = 2
+        let on = state == .on
+        var tint = NSColor.controlAccentColor.cgColor, offTint = NSColor.quaternaryLabelColor.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            tint = NSColor.controlAccentColor.cgColor
+            offTint = NSColor.tertiaryLabelColor.withAlphaComponent(0.35).cgColor
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        CATransaction.setAnimationDuration(0.18)
+        track.frame = b
+        track.cornerRadius = h / 2
+        track.backgroundColor = on ? tint : offTint
+        let k = h - inset * 2
+        let kw = k * 1.55                                   // the system's knob is a short capsule
+        knob.frame = CGRect(x: on ? b.width - inset - kw : inset, y: inset, width: kw, height: k)
+        knob.cornerRadius = k / 2
+        CATransaction.commit()
+        setAccessibilityValue(on ? 1 : 0)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        state = state == .on ? .off : .on
+        sendAction(action, to: target)
+    }
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        state = state == .on ? .off : .on
+        sendAction(action, to: target)
+        return true
+    }
+}
+
 final class SettingsWindow: NSObject, NSWindowDelegate {
     private let apply: (String) -> Void          // "key=value", see AppDelegate.applySetting
     private let turnOff: () -> Void
@@ -466,13 +535,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var tabs: NSTabViewController?
 
-    private let showMusic = NSSwitch()
-    private let liveBars = NSSwitch()
-    private let songRing = NSSwitch()
+    private let showMusic = LightSwitch()
+    private let liveBars = LightSwitch()
+    private let songRing = LightSwitch()
     private let clear = NSButton(title: "Clear History", target: nil, action: nil)
-    private let keyboardKeys = NSSwitch()
-    private let hideSharing = NSSwitch()
-    private let hideMirrored = NSSwitch()
+    private let keyboardKeys = LightSwitch()
+    private let hideSharing = LightSwitch()
+    private let hideMirrored = LightSwitch()
     private let reset = NSButton(title: "Reset…", target: nil, action: nil)
     private let report = NSButton(title: "Report…", target: nil, action: nil)
     private let off = NSButton(title: "Turn Off…", target: nil, action: nil)
@@ -509,7 +578,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
                                         "pauseForOtherAudio", "showDevices", "showDownloads", "showCopies", "alertsAll",
                                         "clipboard", "clipTypeToFilter", "clipScreenshots", "clipCleanLinks",
                                         "clipPastedAlert", "keyboardLightKeys"]
-    private var flagSwitches: [String: NSSwitch] = [:]
+    private var flagSwitches: [String: LightSwitch] = [:]
     private var flagRowViews: [String: NSView] = [:]
 
     /// Pop-up choices: key → (title, saved value), in the order shown. `defaultChoice` is what Island
@@ -560,6 +629,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         let ms = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t0) / 1e6
         return String(format: "page %d: %.1f ms CPU, window %.0f×%.0f", i, ms, window?.frame.width ?? 0, window?.frame.height ?? 0)
     }
+    /// Test hook "settings:press:<key>": presses a switch as a click (or VoiceOver) does.
+    func press(_ key: String) -> Bool { flagSwitches[key]?.accessibilityPerformPress() ?? false }
     /// Whether the window still exists (test hook "settings:alive").
     var exists: Bool { window != nil }
 
@@ -789,7 +860,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     private func flagRow(_ key: String, preview: Bool = false, extra: NSControl? = nil) -> NSView {
         let r = Self.flagRows.first { $0.key == key }!
-        let sw = NSSwitch()
+        let sw = LightSwitch()
         sw.target = self; sw.action = #selector(changed(_:))
         flagSwitches[key] = sw
         var controls: [NSControl] = []
@@ -988,7 +1059,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     @objc private func changed(_ sender: NSControl) {
-        func flag(_ s: NSSwitch) -> String { s.state == .on ? "1" : "0" }
+        func flag(_ s: LightSwitch) -> String { s.state == .on ? "1" : "0" }
         switch sender {
         case showMusic: apply("showMusic=\(flag(showMusic))")
         case liveBars: apply("liveBars=\(flag(liveBars))")
@@ -997,7 +1068,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         case hideSharing: apply("hideFromSharing=\(flag(hideSharing))")
         case hideMirrored: apply("hideWhenMirrored=\(flag(hideMirrored))")
         default:
-            if let k = flagSwitches.first(where: { $0.value === sender })?.key, let sw = sender as? NSSwitch {
+            if let k = flagSwitches.first(where: { $0.value === sender })?.key, let sw = sender as? LightSwitch {
                 apply("\(k)=\(flag(sw))")
             } else if let k = popups.first(where: { $0.value === sender })?.key, let p = sender as? NSPopUpButton {
                 let list = Self.choices[k] ?? []
@@ -9731,6 +9802,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "reducemotion:real": Motion.override = nil
         case "settings:end": settingsWindow.show(); settingsWindow.scrollTo(1)
         case "settings:close": settingsWindow.close()
+        case _ where what.hasPrefix("settings:press:"): _ = settingsWindow.press(String(what.dropFirst(15)))
         case _ where what.hasPrefix("settings:tab:"):
             let line = settingsWindow.pickTab(Int(what.dropFirst(13)) ?? 0) + " windows=\(NSApp.windows.count)\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
