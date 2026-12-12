@@ -635,6 +635,97 @@ final class PageBar: NSView {
     }
 }
 
+/// The category tabs inside the Alerts page (Power, Connections, System, Apps), drawn with layers like
+/// the page bar: a click only moves the highlight and recolours two names.
+final class SegmentBar: NSView {
+    static let height: CGFloat = 28
+    var onPick: ((Int) -> Void)?
+    var selected = 0 { didSet { if selected != oldValue { recolor() } } }
+    private let track = CALayer()
+    private final class Item: NSView {
+        let highlight = CALayer(), label = CATextLayer()
+        let index: Int; weak var bar: SegmentBar?
+        init(index: Int, title: String, bar: SegmentBar) {
+            self.index = index; self.bar = bar
+            super.init(frame: .zero)
+            wantsLayer = true
+            layer?.addSublayer(highlight); layer?.addSublayer(label)
+            highlight.cornerRadius = 6
+            label.string = title
+            label.font = NSFont.systemFont(ofSize: 12, weight: .medium) as CTFont
+            label.fontSize = 12
+            label.alignmentMode = .center
+            setAccessibilityElement(true)
+            setAccessibilityRole(.radioButton)
+            setAccessibilityLabel(title)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override var isFlipped: Bool { true }
+        var labelWidth: CGFloat { ceil((label.string as? String ?? "").size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width) }
+        override func layout() {
+            super.layout()
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            highlight.frame = bounds.insetBy(dx: 2, dy: 2)
+            label.frame = CGRect(x: 0, y: (bounds.height - 15) / 2, width: bounds.width, height: 15)
+            label.contentsScale = window?.backingScaleFactor ?? 2
+            CATransaction.commit()
+        }
+        override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); needsLayout = true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) { bar?.pick(index) }
+        override func accessibilityPerformPress() -> Bool { bar?.pick(index); return true }
+    }
+    private var items: [Item] = []
+    init(titles: [String]) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 300, height: Self.height))
+        wantsLayer = true
+        layer?.addSublayer(track)
+        track.cornerRadius = 8
+        for (i, t) in titles.enumerated() { let it = Item(index: i, title: t, bar: self); items.append(it); addSubview(it) }
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: Self.height).isActive = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.tabGroup)
+        recolor()
+        NotificationCenter.default.addObserver(self, selector: #selector(colorsChanged),
+                                               name: NSColor.systemColorsDidChangeNotification, object: nil)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+    override func layout() {
+        super.layout()
+        let widths = items.map { $0.labelWidth + 28 }
+        let total = widths.reduce(0, +)
+        var x = ((bounds.width - total) / 2).rounded()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        track.frame = CGRect(x: x, y: 0, width: total, height: bounds.height)
+        CATransaction.commit()
+        for (it, w) in zip(items, widths) { it.frame = NSRect(x: x, y: 0, width: w, height: bounds.height); x += w }
+    }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); recolor() }
+    @objc private func colorsChanged() { recolor() }
+    fileprivate func pick(_ i: Int) {
+        guard i != selected else { return }
+        selected = i
+        onPick?(i)
+    }
+    private func recolor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let on = NSColor.labelColor.cgColor, off = NSColor.secondaryLabelColor.cgColor
+            let fill = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            track.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
+            for it in items {
+                let sel = it.index == selected
+                it.highlight.backgroundColor = sel ? fill : NSColor.clear.cgColor
+                it.label.foregroundColor = sel ? on : off
+                it.setAccessibilityValue(sel ? 1 : 0)
+            }
+            CATransaction.commit()
+        }
+    }
+}
+
 final class SettingsWindow: NSObject, NSWindowDelegate {
     private let apply: (String) -> Void          // "key=value", see AppDelegate.applySetting
     private let turnOff: () -> Void
@@ -657,6 +748,22 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var pages: [Page] = []
     private var current = 0
     private var pageBar: PageBar?
+    /// The Alerts page's kinds: a tab each, one group of switches showing at a time.
+    static let alertCategories: [(title: String, keys: [String])] = [
+        ("Power", ["alertPower", "alertLowBattery"]),
+        ("Connections", ["alertHeadphones", "alertScreens", "alertDrives", "alertNetwork"]),
+        ("System", ["alertStorage", "alertHot"]),
+        ("Apps", ["alertApps", "alertClaude"]),
+    ]
+    private var alertGroups: [NSView] = []
+    private var alertTabs: SegmentBar?
+    /// Shows the Alerts page's tab i (test hook "settings:alerts:<0-3>").
+    func showAlerts(_ i: Int) {
+        guard i >= 0, i < alertGroups.count else { return }
+        alertTabs?.selected = i
+        for (j, g) in alertGroups.enumerated() where (j == i) == g.isHidden { g.isHidden = j != i }
+        refreshUsage()
+    }
 
     private let showMusic = LightSwitch()
     private let liveBars = LightSwitch()
@@ -678,7 +785,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ("showDevices", "Device batteries", "The battery ring beside Siri: AirPods, their case, mouse, keyboard."),
         ("showDownloads", "Downloads", "Browser downloads as a ring beside the notch, then Saved."),
         ("showCopies", "Copies and backups", "Finder copies and Time Machine backups as a ring, then Done."),
-        ("alertsAll", "All alerts", "Off: no alert shows, here or on Connections. Each keeps its own switch."),
+        ("alertsAll", "All alerts", "Off: no alert shows, in any of the tabs below. Each keeps its own switch."),
         ("alertPower", "Charging", "Charger in or out, Charged, Full In, Paused, Low Power Mode."),
         ("alertLowBattery", "Low battery", "A red warning at these levels."),
         ("alertHeadphones", "Headphones", "Other headphones connecting (AirPods use macOS's own popup)."),
@@ -946,14 +1053,19 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
                 : k == "alertStorage" ? choicePopup("storageLimit") : nil
             return flagRow(k, preview: true, extra: extra)
         }
-        // Two pages, so neither has to scroll: the Mac itself here, things plugged in or joined on the next.
-        section(alerts, nil, ["alertPower", "alertLowBattery", "alertStorage", "alertHot", "alertApps", "alertClaude"].map(alertRow))
-        let connections = Page(title: "Connections", symbol: "cable.connector")
-        section(connections, nil, ["alertHeadphones", "alertScreens", "alertDrives", "alertNetwork"].map(alertRow))
-        let note = NSTextField(wrappingLabelWithString: "All alerts, on the Alerts page, turns these off too.")
-        note.font = .systemFont(ofSize: 11); note.textColor = .secondaryLabelColor
-        connections.stack.setCustomSpacing(10, after: connections.stack.arrangedSubviews.last!)
-        connections.stack.addArrangedSubview(indent(note, by: 4))
+        // The alerts by kind, one tab showing at a time (so the page never needs to scroll).
+        let tabs = SegmentBar(titles: Self.alertCategories.map(\.title))
+        if let last = alerts.stack.arrangedSubviews.last { alerts.stack.setCustomSpacing(18, after: last) }
+        alerts.stack.addArrangedSubview(tabs)
+        tabs.widthAnchor.constraint(equalToConstant: Self.width - 40).isActive = true
+        alertGroups = Self.alertCategories.map { cat in
+            section(alerts, nil, cat.keys.map(alertRow))
+            if let last = alerts.stack.arrangedSubviews.dropLast().last { alerts.stack.setCustomSpacing(12, after: last) }
+            return alerts.stack.arrangedSubviews.last!
+        }
+        for (j, g) in alertGroups.enumerated() { g.isHidden = j != 0 }
+        tabs.onPick = { [weak self] i in self?.showAlerts(i) }
+        alertTabs = tabs
 
         let clipboard = Page(title: "Clipboard", symbol: "doc.on.clipboard")
         section(clipboard, nil, [
@@ -988,7 +1100,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         report.target = self; report.action = #selector(openReport)
         off.target = self; off.action = #selector(askTurnOff)
 
-        let pages = [music, activities, alerts, connections, clipboard, general]
+        let pages = [music, activities, alerts, clipboard, general]
         let room = (NSScreen.main?.visibleFrame.height ?? 800) - 140
         // The Music page's height (the first page); longer pages scroll.
         for p in pages { _ = p.view }
@@ -8179,7 +8291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         func mb(_ bytes: Int) -> String { bytes < 1_000_000 ? "under 1 MB" : String(format: "%.0f MB", Double(bytes) / 1e6) }
         guard allows("measureCosts"), usageMeter.running else { return nil }      // not measuring: no lines at all
         if k == "island" {
-            guard usageMeter.islandReady else { return "measuring…" }
+            guard usageMeter.islandReady else { return "Measuring…" }
             return "\(pct(usageMeter.island)) · \(mb(Usage.footprint()))"
         }
         var mem: Int?
@@ -10015,7 +10127,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? text.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt"),
                             atomically: true, encoding: .utf8)
         case "settings:mid": settingsWindow.show(); settingsWindow.scrollTo(0.6)
-        case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 5 General
+        case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 4 General
+        case _ where what.hasPrefix("settings:alerts:"): settingsWindow.show(page: 2); settingsWindow.showAlerts(Int(what.dropFirst(16)) ?? 0)
         case _ where what.hasPrefix("setting:"): applySetting(String(what.dropFirst(8)))   // setting:<key>=<value>, as the settings window sends it
         case "freeze": Thread.sleep(forTimeInterval: 25)    // tests the watchdog: Island restarts itself
         case "reporturl":    // writes Island.noindex/report.txt: the Report a problem page's address
