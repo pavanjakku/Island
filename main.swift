@@ -454,6 +454,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let clipCount: () -> Int
     private let homeScreen: () -> NSScreen?
     private let usage: (String) -> String?
+    private let measuring: (Bool) -> Void
+    /// Each cost line's "no height" constraint, on while nothing is measured (the row closes up).
+    private var usageCollapse: [String: NSLayoutConstraint] = [:]
+    var isOpen: Bool { window?.isVisible == true }
     /// The cost line under each measured switch (key → label), refreshed every 2 s while the window shows.
     private var usageLabels: [String: NSTextField] = [:]
     private var usageTimer: Timer?
@@ -497,13 +501,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ("clipScreenshots", "Screenshots", "Saved screenshots join the list and go on the clipboard."),
         ("clipCleanLinks", "Clean links", "Trackers (utm_…, fbclid, si…) come off links as you copy them."),
         ("clipPastedAlert", "Pasted alert", "⌘V in any app shows Pasted and where it went."),
+        ("measureCosts", "Measure costs", "While this window is open: Island's CPU and memory in its title, and what each feature costs on this Mac. Off: nothing is measured."),
     ]
     static var flagKeys: Set<String> { Set(flagRows.map(\.key)) }
     /// Switches whose cost is measured (see Usage): each gets a line with what it uses on this Mac.
     static let measured: Set<String> = ["showMusic", "findMusicApps", "liveBars", "songRing", "pauseOnDisconnect",
                                         "pauseForOtherAudio", "showDevices", "showDownloads", "showCopies", "alertsAll",
                                         "clipboard", "clipTypeToFilter", "clipScreenshots", "clipCleanLinks",
-                                        "clipPastedAlert", "keyboardLightKeys", "island"]
+                                        "clipPastedAlert", "keyboardLightKeys"]
     private var flagSwitches: [String: NSSwitch] = [:]
     private var flagRowViews: [String: NSView] = [:]
 
@@ -530,9 +535,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var popups: [String: NSPopUpButton] = [:]
 
     init(apply: @escaping (String) -> Void, turnOff: @escaping () -> Void, clipCount: @escaping () -> Int,
-         homeScreen: @escaping () -> NSScreen?, usage: @escaping (String) -> String?) {
+         homeScreen: @escaping () -> NSScreen?, usage: @escaping (String) -> String?, measuring: @escaping (Bool) -> Void) {
         self.apply = apply; self.turnOff = turnOff; self.clipCount = clipCount; self.homeScreen = homeScreen
-        self.usage = usage
+        self.usage = usage; self.measuring = measuring
         super.init()
         // Changed some other way (Terminal, a test hook, Reset): the open window follows.
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -563,6 +568,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         // the active window without taking the front from the app you're in (like the island itself).
         w.orderFrontRegardless()
         w.makeKey()
+        measuring(true)                  // counting starts now (if Measure costs is on), and stops on close
         refreshUsage()
         if usageTimer == nil {
             let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refreshUsage() }
@@ -572,13 +578,22 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     /// Closed: the cost lines stop updating (nothing runs for a window nobody sees).
-    func windowWillClose(_ notification: Notification) { usageTimer?.invalidate(); usageTimer = nil }
+    func windowWillClose(_ notification: Notification) {
+        usageTimer?.invalidate(); usageTimer = nil
+        measuring(false)
+        window?.title = "Island Settings"
+    }
 
     private func refreshUsage() {
         for (k, l) in usageLabels {
-            let text = usage(k) ?? ""
-            if l.stringValue != text { l.stringValue = text }
+            let text = usage(k)
+            if l.stringValue != (text ?? "") { l.stringValue = text ?? "" }
+            usageCollapse[k]?.isActive = text == nil          // not measuring: the line takes no room
+            l.isHidden = text == nil
         }
+        // Island overall, in the title on every page.
+        let title = usage("island").map { "Island Settings — \($0)" } ?? "Island Settings"
+        if window?.title != title { window?.title = title }
     }
 
     private final class Window: NSPanel {
@@ -701,8 +716,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             row("Hide from screen sharing", "Others in a call, and your screenshots, see the plain notch.", [hideSharing]),
             row("Hide while mirrored", "Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too.", [hideMirrored]),
         ])
+        section(general, nil, [flagRow("measureCosts")])
         section(general, nil, [
-            row("Island's own cost", "CPU is a share of one processor core; memory as Activity Monitor shows it.", [], usageKey: "island"),
             row("Report a problem", "Opens a filled-in report on Island's GitHub page. You read it and send it.", [report]),
             row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
             row("Turn off Island", "Stops it now and at every login. To turn it on, type island on in Terminal.", [off]),
@@ -842,6 +857,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             l.font = .systemFont(ofSize: 10.5)
             l.textColor = .tertiaryLabelColor
             usageLabels[k] = l
+            let collapse = l.heightAnchor.constraint(equalToConstant: 0)
+            collapse.isActive = usage(k) == nil
+            usageCollapse[k] = collapse
+            l.isHidden = usage(k) == nil
             return l
         }
         let right = NSStackView(views: controls)
@@ -863,7 +882,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         if let u {
             NSLayoutConstraint.activate([
                 u.leadingAnchor.constraint(equalTo: t.leadingAnchor),
-                u.topAnchor.constraint(equalTo: d.bottomAnchor, constant: 2),
+                u.topAnchor.constraint(equalTo: d.bottomAnchor, constant: 1),
                 u.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -16),
                 u.bottomAnchor.constraint(equalTo: r.bottomAnchor, constant: -7),
             ])
@@ -1041,9 +1060,15 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 enum Usage {
     private static let lock = NSLock()
     private static var ns: [String: UInt64] = [:]
+    /// Counting at all: only while the Settings window is open and Measure costs is on. Otherwise each
+    /// feature's begin/end is one check of this flag and nothing more.
+    nonisolated(unsafe) static var on = false
     struct Token { let key: String; let t0: UInt64 }
-    @inline(__always) static func begin(_ key: String) -> Token { Token(key: key, t0: clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) }
-    @inline(__always) static func end(_ t: Token) { add(t.key, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- t.t0) }
+    @inline(__always) static func begin(_ key: String) -> Token { Token(key: key, t0: on ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0) }
+    @inline(__always) static func end(_ t: Token) {
+        guard t.t0 != 0, on else { return }
+        add(t.key, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- t.t0)
+    }
     static func add(_ key: String, _ d: UInt64) { lock.lock(); ns[key, default: 0] &+= d; lock.unlock() }
     static func snapshot() -> [String: UInt64] { lock.lock(); defer { lock.unlock() }; return ns }
 
@@ -1073,8 +1098,8 @@ enum Usage {
 }
 
 /// Turns Usage's running totals into "% of one CPU core" per feature: recent (for the open Settings
-/// window) and a long average while each feature was on (kept across restarts, so a switch that's off
-/// can say what it saves). Samples every 5 s: a dictionary copy, nothing more.
+/// window) and an average while each feature was on (kept across restarts, so a switch that's off can
+/// say what it saves). Runs only while Settings is open, sampling every 2 s: a dictionary copy.
 final class UsageMeter {
     private var last: [String: UInt64] = [:]
     private var lastSelf: UInt64 = 0
@@ -1091,14 +1116,26 @@ final class UsageMeter {
     /// At least one sample taken: a feature with nothing counted yet has simply done no work.
     var sampled: Bool { samples > 0 }
 
+    /// Settings opened (with Measure costs on): counting starts now, fresh.
     func start() {
         guard timer == nil else { return }
+        Usage.on = true
+        recent = [:]; island = 0; samples = 0; helperLast = nil; helperMem = 0
         last = Usage.snapshot(); lastSelf = Usage.selfNS(); lastAt = Date()
-        let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.sample() }
-        t.tolerance = 1
+        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.sample() }
+        t.tolerance = 0.3
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
+    /// Settings closed, or Measure costs off: nothing is counted or read any more.
+    func stop() {
+        guard timer != nil || Usage.on else { return }
+        Usage.on = false
+        timer?.invalidate(); timer = nil
+        recent = [:]; island = 0; helperLast = nil; helperMem = 0
+        UserDefaults.standard.set(averages, forKey: "usageAverages")
+    }
+    var running: Bool { timer != nil }
 
     func sample() {
         // The perl helper runs as its own process: its CPU is added to Other music apps here.
@@ -1112,13 +1149,13 @@ final class UsageMeter {
             let pct = Double(v &- (last[k] ?? 0)) / 1e9 / secs * 100
             recent[k] = recent[k].map { $0 * 0.6 + pct * 0.4 } ?? pct
             // Long average while on: only windows where the feature was on count.
-            if isOn(k) { averages[k] = averages[k].map { $0 * 0.95 + pct * 0.05 } ?? pct }
+            if isOn(k) { averages[k] = averages[k].map { $0 * 0.9 + pct * 0.1 } ?? pct }
         }
         let all = Double(me &- lastSelf) / 1e9 / secs * 100
         island = island == 0 ? all : island * 0.6 + all * 0.4
         last = snap; lastSelf = me; lastAt = now
         samples += 1
-        if samples % 12 == 0 { UserDefaults.standard.set(averages, forKey: "usageAverages") }   // once a minute
+        if samples % 30 == 0 { UserDefaults.standard.set(averages, forKey: "usageAverages") }   // once a minute
     }
 }
 
@@ -5829,8 +5866,9 @@ func isAppleBluetooth(named name: String) -> Bool {
 func runTool(_ path: String, _ args: [String], limit: Double, usage: String? = nil) -> Data? {
     // Its CPU, for Settings: macOS adds a finished child's time to RUSAGE_CHILDREN (two helpers that
     // finish at the same moment can be counted to either feature).
-    let before = usage == nil ? 0 : Usage.childrenNS()
-    defer { if let usage { let after = Usage.childrenNS(); if after > before { Usage.add(usage, after - before) } } }
+    let counting = usage != nil && Usage.on
+    let before = counting ? Usage.childrenNS() : 0
+    defer { if counting, let usage, Usage.on { let after = Usage.childrenNS(); if after > before { Usage.add(usage, after - before) } } }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
@@ -6761,7 +6799,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startMusicWatch()
         usageMeter.helperPID = { AutoPlayer.shared.helperPID }
         usageMeter.isOn = { [weak self] k in self?.featureOn(k) ?? false }
-        usageMeter.start()
         registerClipboardKey()
         shotWatcher.onShot = { [weak self] url in self?.addScreenshot(url) }
         clipWatcher.onRemote = { [weak self] item in self?.addRemoteCopy(item) }
@@ -7833,8 +7870,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             v < 0.01 ? "under 0.01% CPU" : v < 0.1 ? String(format: "%.2f%% CPU", v) : String(format: "%.1f%% CPU", v)
         }
         func mb(_ bytes: Int) -> String { bytes < 1_000_000 ? "under 1 MB" : String(format: "%.0f MB", Double(bytes) / 1e6) }
+        guard allows("measureCosts"), usageMeter.running else { return nil }      // not measuring: no lines at all
         if k == "island" {
-            return "Right now on this Mac: \(pct(usageMeter.island)) · \(mb(Usage.footprint())) memory, everything included."
+            guard usageMeter.sampled else { return "measuring…" }
+            return "\(pct(usageMeter.island)) · \(mb(Usage.footprint()))"
         }
         var mem: Int?
         switch k {
@@ -7867,7 +7906,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         turnOff: { [weak self] in self?.turnOff() },
         clipCount: { [weak self] in self?.model.clips.count ?? 0 },
         homeScreen: { [weak self] in self?.screen },
-        usage: { [weak self] k in self?.usageLine(k) })
+        usage: { [weak self] k in self?.usageLine(k) },
+        measuring: { [weak self] on in
+            guard let self else { return }
+            if on && self.allows("measureCosts") { self.usageMeter.start() } else { self.usageMeter.stop() }
+        })
 
     @objc private func openSettings() {
         closeAfterClick()
@@ -7922,6 +7965,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "showCopies": showTasks()
             case "pauseForOtherAudio": if value == "0" { stopLoudnessProbes() }
             case "findMusicApps": AutoPlayer.shared.setEnabled(value == "1")
+            case "measureCosts":
+                if value == "1", settingsWindow.isOpen { usageMeter.start() } else if value == "0" { usageMeter.stop() }
             case "clipTypeToFilter": if value == "0" { stopClipKeys() }        // an open ⌥V list stops taking keys
             case "clipPastedAlert":
                 if value == "1" { watchPasteKey() }
