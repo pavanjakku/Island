@@ -22,6 +22,7 @@ import Network
 import CoreLocation
 import CoreWLAN
 import DiskArbitration
+import SystemConfiguration
 
 /// Island text white. Pure white text on the island's true black blooms on the mini-LED screen.
 let islandWhiteLevel: CGFloat = 246.0 / 255   // a little brighter than menu bar text (237), softer than pure white
@@ -808,7 +809,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ("alertScreens", "Screens", "Another screen or iPad connected, switched or gone."),
         ("alertDrives", "Drives", "Plugged in with its free space, Ejected, Not Ejected."),
         ("alertStorage", "Storage", "Your Mac or a drive filling up."),
-        ("alertNetwork", "Network", "Offline, Online, a different Wi-Fi, your iPhone's hotspot."),
+        ("alertNetwork", "Network", "Offline, Online, a different Wi-Fi, your iPhone's hotspot (Wi-Fi or cable)."),
         ("alertHot", "Mac running hot", "Throttling or Hot, with the app working it hardest."),
         ("alertApps", "New apps", "Installed, when an app arrives in Applications."),
         ("alertClaude", "Claude Code", "Done or Waiting, and alerts from the island command."),
@@ -7284,6 +7285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (name, flag, on) in [("com.apple.screensaver.didstart", 0, true), ("com.apple.screensaver.didstop", 0, false),
                                  ("com.apple.screenIsLocked", 1, true), ("com.apple.screenIsUnlocked", 1, false)] {
             dnc.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                if flag == 1, on { self?.lockedAt = Date() }
                 self?.setAway(flag, on)
             }
         }
@@ -9433,8 +9435,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         backups.start()
         netMonitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied
-            let hotspot = online && path.isExpensive && path.usesInterfaceType(.wifi)
-            let kind = path.usesInterfaceType(.wiredEthernet) ? "Ethernet" : hotspot ? "Hotspot" : "Wi-Fi"
+            // Your iPhone's hotspot over Wi-Fi, or over its cable ("iPhone USB": macOS marks both as costly).
+            let usb = online && path.isExpensive && path.usesInterfaceType(.wiredEthernet)
+            let hotspot = online && path.isExpensive && path.usesInterfaceType(.wifi) || usb
+            let kind = usb ? Self.interfaceName(path.availableInterfaces.first { $0.type == .wiredEthernet }?.name) ?? "USB"
+                : path.usesInterfaceType(.wiredEthernet) ? "Ethernet" : hotspot ? "Hotspot" : "Wi-Fi"
             DispatchQueue.main.async {
                 guard let self, Date() > self.fakeNetUntil else { return }   // ./test.sh net:… is running
                 self.networkChanged(online: online, hotspot: hotspot, kind: kind)
@@ -9521,17 +9526,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // "Online · Home Wi-Fi": the network's name goes on the right, where a typical name fits
                 // the normal wing. Without Location access macOS hides the name: "Online · Wi-Fi".
                 if allows("alertNetwork") { showWhenFree(Notice(symbol: hotspot ? "personalhotspot" : "wifi", tint: .green, title: "Online",
-                            subtitle: "", trailing: shortName(Self.wifiName() ?? kind, room: wingValueRoom, medium: true),
+                            subtitle: "", trailing: shortName((["Wi-Fi", "Hotspot"].contains(kind) ? Self.wifiName() : nil) ?? kind, room: wingValueRoom, medium: true),
                             trailingTint: islandWhite, scrollsLong: true), for: 3) }
                 return
             }
         }
         if online, hotspot, !netHotspot, allows("alertNetwork") {
-            let name = Self.wifiName()           // the iPhone's hotspot name ("Pavan's iPhone")
+            // The iPhone's hotspot name ("Pavan's iPhone"), or the cable's ("iPhone USB").
+            let name = kind == "Hotspot" ? Self.wifiName() : kind
             showWhenFree(Notice(symbol: "personalhotspot", tint: .green, title: "Hotspot", subtitle: "",
                         trailing: shortName(name ?? "Connected", room: wingValueRoom, medium: true),
                         trailingTint: islandWhite, scrollsLong: true), for: 3)
         }
+    }
+
+    /// What macOS calls a network connection in Network settings ("iPhone USB" for en7), or nil.
+    static func interfaceName(_ bsd: String?) -> String? {
+        guard let bsd, let all = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return nil }
+        let i = all.first { SCNetworkInterfaceGetBSDName($0) as String? == bsd }
+        return i.flatMap { SCNetworkInterfaceGetLocalizedDisplayName($0) as String? }
     }
 
     /// The Wi-Fi network's name; nil unless Island has Location access (macOS hides it otherwise).
@@ -10063,6 +10076,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Away for real (screen saver, locked, asleep), not just hidden while mirrored: you're still using the Mac.
     private var userAway: Bool { !awayReasons.subtracting([3]).isEmpty }
 
+    private var lockedAt = Date.distantPast       // when macOS last said the screen locked
+
     /// macOS doesn't always announce the end (a screen saver that quits or crashes, a missed
     /// unlock): while "away", check once a second whether it's really still so.
     private func recheckAway() {
@@ -10072,7 +10087,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            !NSWorkspace.shared.runningApplications.contains(where: { $0.localizedName == "ScreenSaverEngine" }) {
             setAway(0, false)
         }
-        if awayReasons.contains(1) {
+        // macOS sets the session's "locked" flag up to a second after it says the screen locked: checked
+        // straight away, the flag still said unlocked and the island came back over the lock screen.
+        if awayReasons.contains(1), Date().timeIntervalSince(lockedAt) > 5 {
             let session = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
             if (session["CGSSessionScreenIsLocked"] as? Bool) != true { setAway(1, false) }
         }
@@ -10290,16 +10307,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "driveyank": drives.onGone?("T7", false)
         case _ where what.hasPrefix("net:"):     // net:<online 0/1>:<hotspot 0/1>  (runs the real rules)
             let f = what.split(separator: ":").map(String.init)
-            if f.count == 3 {
+            if f.count == 3 || f.count == 4 {     // net:1:1:usb — the iPhone's hotspot over its cable
                 fakeNetUntil = Date().addingTimeInterval(30)
-                networkChanged(online: f[1] == "1", hotspot: f[2] == "1", kind: f[2] == "1" ? "Hotspot" : "Wi-Fi")
+                let usb = f.count == 4 && f[3] == "usb"
+                networkChanged(online: f[1] == "1", hotspot: f[2] == "1",
+                               kind: usb ? "iPhone USB" : f[2] == "1" ? "Hotspot" : "Wi-Fi")
                 // Afterwards, quietly take the real state back (no notice), so a test never leaves it wrong.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 31) { [weak self] in
                     guard let self, Date() > self.fakeNetUntil else { return }
                     let path = self.netMonitor.currentPath
                     self.offlineCheck?.cancel(); self.toldOffline = false
                     self.netOnline = path.status == .satisfied
-                    self.netHotspot = self.netOnline == true && path.isExpensive && path.usesInterfaceType(.wifi)
+                    self.netHotspot = self.netOnline == true && path.isExpensive
+                        && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
                 }
             }
         case _ where what.hasPrefix("joinwifi:"):   // joinwifi:<name>: as if the Mac joined that network (runs the real rules)
@@ -10364,7 +10384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
             let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) " +   // counts only, never contents
                 "clipKeys=\(clipKeysOn) typed=\(model.clipFilter?.count ?? -1) shown=\(model.shownClips.count) pick=\(model.clipPick) "
-            let text = clipCount + dl + posText + AutoPlayer.shared.statusText + " ringTimer=\(ringTimer != nil) ring=\(model.ringName ?? "-") rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            let text = clipCount + dl + posText + AutoPlayer.shared.statusText + " away=\(awayReasons.sorted().map(String.init).joined(separator: ",")) alpha=\(String(format: "%.2f", panel.alphaValue)) ringTimer=\(ringTimer != nil) ring=\(model.ringName ?? "-") rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
