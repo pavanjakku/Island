@@ -76,6 +76,11 @@ struct Notice: Equatable {
     var isAppAlert = false               // an `island alert` ("Claude · Done"): the next one may take its place at once
     var scrollsLong = false              // a name you gave (drive, screen, network): scrolls when too long, never "…"
     var level: Double? = nil             // Keyboard backlight: 0…1, a slim bar in the right wing instead of text
+    /// The Mac's network and battery alerts (Online, Offline, Hotspot, Charging, Battery, Low Power…):
+    /// the ones Settings → Alerts on the lock screen lets through while the Mac is locked.
+    var forLockScreen: Bool {
+        !isAppAlert && (symbol.hasPrefix("battery.") || ["bolt.fill", "wifi", "wifi.slash", "personalhotspot"].contains(symbol))
+    }
 }
 
 struct BatteryInfo: Equatable {
@@ -789,6 +794,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let keyboardKeys = LightSwitch()
     private let hideSharing = LightSwitch()
     private let hideMirrored = LightSwitch()
+    private let lockAlerts = LightSwitch()
     private let reset = NSButton(title: "Reset…", target: nil, action: nil)
     private let report = NSButton(title: "Report…", target: nil, action: nil)
     private let off = NSButton(title: "Turn Off…", target: nil, action: nil)
@@ -1105,6 +1111,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             row("Keyboard light keys", "⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings.", [keyboardKeys], usageKey: "keyboardLightKeys"),
             row("Hide from screen sharing", "Others in a call, and your screenshots, see the plain notch.", [hideSharing]),
             row("Hide while mirrored", "Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too.", [hideMirrored]),
+            row("Alerts on the lock screen", "Network and battery alerts show while the Mac is locked. Nothing else does.", [lockAlerts]),
         ])
         section(general, nil, [flagRow("measureCosts")])
         section(general, nil, [
@@ -1113,7 +1120,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             row("Turn off Island", "Stops it now and at every login. To turn it on, type island on in Terminal.", [off]),
         ])
 
-        for c in [showMusic, liveBars, songRing, keyboardKeys, hideSharing, hideMirrored] as [NSControl] {
+        for c in [showMusic, liveBars, songRing, keyboardKeys, hideSharing, hideMirrored, lockAlerts] as [NSControl] {
             c.target = self; c.action = #selector(changed(_:))
         }
         clear.target = self; clear.action = #selector(clearHistory)
@@ -1334,6 +1341,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         keyboardKeys.state = bool("keyboardLightKeys") ? .on : .off
         hideSharing.state = bool("hideFromSharing") ? .on : .off
         hideMirrored.state = d.bool(forKey: "hideWhenMirrored") ? .on : .off      // off unless turned on
+        lockAlerts.state = d.bool(forKey: "alertsOnLockScreen") ? .on : .off      // off unless turned on
         // Show music off: the switches that only change the music fade (their own choice is kept).
         for (v, c) in musicRows { c.isEnabled = bool("showMusic"); v.alphaValue = bool("showMusic") ? 1 : 0.4 }
         for (k, sw) in flagSwitches {
@@ -1391,6 +1399,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         case keyboardKeys: apply("keyboardLightKeys=\(flag(keyboardKeys))")
         case hideSharing: apply("hideFromSharing=\(flag(hideSharing))")
         case hideMirrored: apply("hideWhenMirrored=\(flag(hideMirrored))")
+        case lockAlerts: apply("alertsOnLockScreen=\(flag(lockAlerts))")
         default:
             if let k = flagSwitches.first(where: { $0.value === sender })?.key, let sw = sender as? LightSwitch {
                 apply("\(k)=\(flag(sw))")
@@ -7080,7 +7089,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Settings: Reset… — every setting back to how Island started. Clipboard copies are kept.
     private func resetSettings() {
         let d = UserDefaults.standard
-        let keys = ["showMusic", "liveBars", "songRing", "keyboardLightKeys", "hideFromSharing", "hideWhenMirrored"]
+        let keys = ["showMusic", "liveBars", "songRing", "keyboardLightKeys", "hideFromSharing", "hideWhenMirrored", "alertsOnLockScreen"]
             + Array(SettingsWindow.flagKeys) + Array(SettingsWindow.choices.keys)
         keys.forEach { d.removeObject(forKey: $0) }
         model.showMusic = true; model.songRing = true; model.showDevices = true
@@ -8450,6 +8459,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case ("hideFromSharing", "1"), ("hideFromSharing", "0"):
             d.set(value == "1", forKey: "hideFromSharing")
             hideWindowsFromCapture()
+        case ("alertsOnLockScreen", "1"), ("alertsOnLockScreen", "0"):
+            d.set(value == "1", forKey: "alertsOnLockScreen")
         case ("hideWhenMirrored", "1"), ("hideWhenMirrored", "0"):
             d.set(value == "1", forKey: "hideWhenMirrored")
             updateMirrorHide()
@@ -8862,6 +8873,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         noticeUntil = Date().addingTimeInterval(seconds)
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.hideNotice(n.id) }
+        showOnLockScreen(n, for: seconds)
+    }
+
+    /// Settings: Alerts on the lock screen. While the Mac is locked (and only locked: not the screen
+    /// saver, a sleeping display or a mirror), a network or battery alert shows over the lock screen
+    /// for its time, then the island hides again. It stays closed and takes no clicks (trackPointer
+    /// ignores the pointer while away), so nothing can be played or opened without unlocking.
+    private var lockShowUntil = Date.distantPast
+    private func showOnLockScreen(_ n: Notice, for seconds: Double) {
+        guard screenAway else { return }
+        // Anything else that comes next (news that waited behind it, a drive, a copy) is never seen:
+        // the island goes at once.
+        guard awayReasons == [1], n.forLockScreen, UserDefaults.standard.bool(forKey: "alertsOnLockScreen") else {
+            if panel.alphaValue > 0 { lockShowUntil = .distantPast; panel.alphaValue = 0; freezeAnimations(true) }
+            return
+        }
+        lockShowUntil = Date().addingTimeInterval(seconds)
+        freezeAnimations(false)
+        panel.animator().alphaValue = 1
+        // Fades as the alert closes, so the song the island would close to never shows.
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, self.screenAway, Date() >= self.lockShowUntil else { return }   // unlocked, or a newer alert
+            NSAnimationContext.runAnimationGroup({ _ in self.panel.animator().alphaValue = 0 },
+                                                 completionHandler: { [weak self] in
+                guard let self, self.screenAway, Date() >= self.lockShowUntil else { return }
+                self.freezeAnimations(true)
+            })
+        }
     }
 
     /// When the showing notice goes. Only the keyboard level pushes it back (each press keeps it 1.5 s more).
@@ -10450,6 +10489,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? text.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt"),
                             atomically: true, encoding: .utf8)
         case "away": setAway(0, true)           // simulate the screen saver starting
+        case "lock:on": lockedAt = .distantFuture; setAway(1, true)    // as if locked, until "lock:off" (not rechecked)
+        case "lock:off": lockedAt = .distantPast; setAway(1, false)
         case "away:on": setAway(9, true)        // away until "away:off" (not rechecked like the screen saver)
         case "away:off": setAway(9, false)
         case "back": setAway(0, false)          // …and stopping
