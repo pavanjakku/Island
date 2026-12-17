@@ -919,7 +919,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         measuring(true)                  // counting starts now (if Measure costs is on), and stops on close
         refreshUsage()
         if usageTimer == nil {
-            let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refreshUsage() }
+            let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refreshUsage(); self?.refreshPermissions() }
             RunLoop.main.add(t, forMode: .common)
             usageTimer = t
         }
@@ -1136,7 +1136,22 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         report.target = self; report.action = #selector(openReport)
         off.target = self; off.action = #selector(askTurnOff)
 
-        let pages = [music, activities, alerts, clipboard, general]
+        // Permissions: what macOS lets Island do, each with a way to fix it. Checked while the page shows.
+        let permissions = Page(title: "Permissions", symbol: "lock.shield")
+        section(permissions, nil, [
+            permissionRow("accessibility", "Accessibility", "Typing in the ⌥V list, click to paste, the Pasted alert and keyboard light keys.",
+                          "Privacy_Accessibility"),
+            permissionRow("location", "Location", "Wi-Fi names in network alerts. Without it they say Wi-Fi.",
+                          "Privacy_LocationServices"),
+            permissionRow("audio", "System audio", "Live music bars. Without it the bars bounce on their own.",
+                          "Privacy_ScreenCapture"),
+        ])
+        section(permissions, "Automation", [
+            permissionRow("auto:com.spotify.client", "Spotify", "The song, artwork and controls for Spotify.", "Privacy_Automation"),
+            permissionRow("auto:com.apple.Music", "Music", "The song, artwork and controls for Apple Music.", "Privacy_Automation"),
+        ])
+
+        let pages = [music, activities, alerts, clipboard, general, permissions]
         let room = (NSScreen.main?.visibleFrame.height ?? 800) - 140
         // The tallest page's height (all are close to the Music page's now that Alerts has tabs), so no
         // page needs to scroll; fitting the screen.
@@ -1189,6 +1204,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         current = i
         pageBar?.selected = i
         refreshUsage()                        // its cost lines (hidden pages' lines aren't updated)
+        refreshPermissions()                  // the Permissions page: checked as it shows
     }
 
 
@@ -1282,6 +1298,98 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     /// Title and a line of detail on the left, the controls on the right.
+    // MARK: Permissions page
+
+    /// key → its status text and Fix button.
+    private var permissionViews: [String: (status: NSTextField, fix: NSButton)] = [:]
+    private let permissionQueue = DispatchQueue(label: "island.permissions")
+    private lazy var locator = CLLocationManager()
+
+    private func permissionRow(_ key: String, _ title: String, _ detail: String, _ pane: String) -> NSView {
+        let status = NSTextField(labelWithString: "…")
+        status.font = .systemFont(ofSize: 12, weight: .medium)
+        status.alignment = .right
+        let fix = NSButton(title: "Fix", target: self, action: #selector(fixPermission(_:)))
+        fix.bezelStyle = .rounded
+        fix.controlSize = .small
+        fix.identifier = NSUserInterfaceItemIdentifier("x-apple.systempreferences:com.apple.preference.security?" + pane)
+        fix.isHidden = true
+        permissionViews[key] = (status, fix)
+        return row(title, detail, [status, fix])
+    }
+
+    @objc private func fixPermission(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        // Location never answered: macOS's own question again (Island isn't in that list until it's answered).
+        if id == "ask-location" { locator.requestWhenInUseAuthorization(); return }
+        if let url = URL(string: id) { NSWorkspace.shared.open(url) }
+    }
+
+    enum PermissionState { case on, off, notAsked, notRunning, notInstalled, unknown }
+
+    /// Each permission's state, worked out off the main thread (asking about an app can take a moment).
+    private func refreshPermissions() {
+        guard current == pages.count - 1, window?.isVisible == true else { return }   // only while the page shows
+        let location = locator.authorizationStatus
+        let liveBars = UserDefaults.standard.object(forKey: "liveBars") as? Bool ?? true
+        permissionQueue.async { [weak self] in
+            var states: [String: PermissionState] = [:]
+            states["accessibility"] = AXIsProcessTrusted() ? .on : .off
+            switch location {
+            case .authorizedAlways: states["location"] = .on
+            case .denied, .restricted: states["location"] = .off
+            case .notDetermined: states["location"] = .notAsked
+            @unknown default: states["location"] = .unknown
+            }
+            states["audio"] = AudioLevelTap.heardSound ? .on : (liveBars ? .unknown : .notAsked)
+            for bundle in ["com.spotify.client", "com.apple.Music"] { states["auto:" + bundle] = Self.automation(bundle) }
+            DispatchQueue.main.async { self?.showPermissions(states, liveBars: liveBars) }
+        }
+    }
+
+    private func showPermissions(_ states: [String: PermissionState], liveBars: Bool) {
+        for (key, state) in states {
+            guard let v = permissionViews[key] else { continue }
+            let (text, color): (String, NSColor)
+            switch state {
+            case .on: (text, color) = ("On", .systemGreen)
+            case .off: (text, color) = ("Off", .systemOrange)
+            case .notAsked: (text, color) = (key == "audio" ? "Not used" : key == "location" ? "Not answered" : "Asks when used",
+                                             .secondaryLabelColor)
+            case .notRunning: (text, color) = ("Checked when it's open", .secondaryLabelColor)
+            case .notInstalled: (text, color) = ("Not installed", .tertiaryLabelColor)
+            case .unknown: (text, color) = ("Not confirmed yet", .secondaryLabelColor)
+            }
+            if v.status.stringValue != text { v.status.stringValue = text }
+            v.status.textColor = color
+            // Fix where something can be done: off, never asked, or (audio) bars on but no sound has come through.
+            // An app never asked about isn't in System Settings' list yet: macOS asks the first time it's used.
+            v.fix.isHidden = !(state == .off || (state == .notAsked && key == "location") || (state == .unknown && key == "audio"))
+            if key == "location" {
+                let ask = state == .notAsked
+                v.fix.title = ask ? "Ask" : "Fix"
+                v.fix.identifier = NSUserInterfaceItemIdentifier(ask ? "ask-location"
+                    : "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")
+            }
+        }
+    }
+
+    /// Whether Island may control an app with Apple events, without asking (nothing pops up).
+    static func automation(_ bundle: String) -> PermissionState {
+        guard NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) != nil else { return .notInstalled }
+        var addr = AEAddressDesc()
+        let bytes = Array(bundle.utf8)
+        guard AECreateDesc(DescType(typeApplicationBundleID), bytes, bytes.count, &addr) == noErr else { return .unknown }
+        defer { AEDisposeDesc(&addr) }
+        switch AEDeterminePermissionToAutomateTarget(&addr, AEEventClass(typeWildCard), AEEventID(typeWildCard), false) {
+        case noErr: return .on
+        case OSStatus(errAEEventNotPermitted): return .off
+        case OSStatus(errAEEventWouldRequireUserConsent): return .notAsked
+        case OSStatus(procNotFound): return .notRunning
+        default: return .unknown
+        }
+    }
+
     private func row(_ title: String, _ detail: String, _ controls: [NSControl], usageKey: String? = nil) -> NSView {
         let r = NSView()
         let t = NSTextField(labelWithString: title)
@@ -3972,6 +4080,8 @@ final class WaveformDriver {
 /// splits it into 6 frequency bands with an FFT, and reports smoothed levels. Nothing is recorded:
 /// each block of samples is measured and thrown away.
 final class AudioLevelTap {
+    /// Real sound has come through since Island started: System Audio Recording is allowed (Settings → Permissions).
+    static var heardSound = false
     var onLevels: (([Float]) -> Void)?
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
@@ -9019,7 +9129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if macSilent { WaveformDriver.shared.setLive(true); WaveformDriver.shared.show([0, 0, 0, 0, 0]); return }
         if levels.contains(where: { $0 > 0.02 }) {
             silentSince = nil
-            heardMusic = true
+            heardMusic = true; AudioLevelTap.heardSound = true
             WaveformDriver.shared.setLive(true)
             // Settings: Lighter bars on battery: every other reading, each glide twice as long.
             let light = lightBars
