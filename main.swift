@@ -23,6 +23,7 @@ import CoreLocation
 import CoreWLAN
 import DiskArbitration
 import SystemConfiguration
+import Vision
 
 /// Island text white. Pure white text on the island's true black blooms on the mini-LED screen.
 let islandWhiteLevel: CGFloat = 246.0 / 255   // a little brighter than menu bar text (237), softer than pure white
@@ -772,10 +773,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var pageBar: PageBar?
     /// The Alerts page's kinds: a tab each, one group of switches showing at a time.
     static let alertCategories: [(title: String, keys: [String])] = [
-        ("Power", ["alertPower", "alertLowBattery"]),
+        ("Power", ["alertPower", "chargerWatts", "alertLowBattery"]),
         ("Connections", ["alertHeadphones", "alertScreens", "alertDrives", "alertNetwork"]),
-        ("System", ["alertStorage", "alertHot"]),
-        ("Apps", ["alertApps", "alertClaude"]),
+        ("System", ["alertStorage", "alertHot", "alertAccessibility"]),
+        ("Apps", ["alertApps", "alertClaude", "alertUpdate"]),
     ]
     private var alertGroups: [NSView] = []
     private var alertTabs: SegmentBar?
@@ -809,6 +810,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ("showDownloads", "Downloads", "Browser downloads as a ring beside the notch, then Saved."),
         ("showCopies", "Copies and backups", "Finder copies and Time Machine backups as a ring, then Done."),
         ("alertsAll", "All alerts", "Off: no alert shows, in any of the tabs below. Each keeps its own switch."),
+        ("lighterBars", "Lighter bars on battery", "In Low Power Mode or under 20% on battery, the bars use half the readings. They still follow the music."),
+        ("chargerWatts", "Charger power", "Charging also says how strong the charger is: 62% · 96 W."),
+        ("alertAccessibility", "Accessibility off", "When Island loses its Accessibility permission (⌥V typing, paste, keyboard light stop). Click to fix it."),
+        ("alertUpdate", "Island updates", "Once a day, asks GitHub whether a newer Island is out. Click to open its page."),
+        ("clipCopyText", "Copy text from pictures", "Pictures in the list get a Copy Text button. macOS reads the text on your Mac."),
+        ("selfCheck", "Self-check", "Every 6 hours and after waking, Island restarts its shortcut, key watchers and background work if any stopped."),
         ("alertPower", "Charging", "Charger in or out, Charged, Full In, Paused, Low Power Mode."),
         ("alertLowBattery", "Low battery", "A red warning at these levels."),
         ("alertHeadphones", "Headphones", "Other headphones connecting (AirPods use macOS's own popup)."),
@@ -1064,6 +1071,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             musicRow(row("Live music bars", "The bars follow the song. Off: they bounce on their own.", [liveBars], usageKey: "liveBars"), liveBars),
             musicRow(row("Song ring", "The song's progress round the artwork, glowing with the bass.", [songRing], usageKey: "songRing"), songRing),
             choiceRow("hoverDelay", "Peek after", "How long the pointer rests before the song's name shows."),
+            musicRow(flagRow("lighterBars"), flagSwitches["lighterBars"]!),
         ])
         section(music, "Pause the music", [flagRow("pauseOnDisconnect"), flagRow("pauseForOtherAudio")])
 
@@ -1101,7 +1109,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             choiceRow("clipForget", "Forget copies after", "Pinned copies are always kept. Never saved to disk."),
             row("Clipboard history", "Removes every copy from the list, pinned ones too.", [clear], usageKey: "clipboard"),
         ])
-        section(clipboard, nil, ["clipTypeToFilter", "clipScreenshots", "clipCleanLinks", "clipPastedAlert"].map { flagRow($0) })
+        section(clipboard, nil, ["clipTypeToFilter", "clipScreenshots", "clipCleanLinks", "clipPastedAlert", "clipCopyText"].map { flagRow($0) })
 
         let general = Page(title: "General", symbol: "gearshape")
         section(general, nil, [
@@ -1113,7 +1121,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             row("Hide while mirrored", "Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too.", [hideMirrored]),
             row("Alerts on the lock screen", "Network and battery alerts show while the Mac is locked. Nothing else does.", [lockAlerts]),
         ])
-        section(general, nil, [flagRow("measureCosts")])
+        section(general, nil, [flagRow("measureCosts"), flagRow("selfCheck")])
         section(general, nil, [
             row("Report a problem", "Opens a filled-in report on Island's GitHub page. You read it and send it.", [report]),
             row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
@@ -1868,6 +1876,7 @@ struct IslandActions {
     var openClipboard: () -> Void
     var pinClip: (ClipItem) -> Void
     var openClip: (ClipItem) -> Void
+    var copyText: (ClipItem) -> Void = { _ in }
     var dragClip: (ClipItem) -> Void = { _ in }
     var undoPause: () -> Void
     var openPlayer: () -> Void
@@ -2384,7 +2393,9 @@ struct IslandView: View {
                                     match: match, matchAt: m.matchAt[c.id],
                                     onDelete: { actions.deleteClip(c) },
                                     onPin: { actions.pinClip(c) },
-                                    onOpen: { actions.openClip(c) })
+                                    onOpen: { actions.openClip(c) },
+                                    onCopyText: c.kind == .image && UserDefaults.standard.bool(forKey: "clipCopyText")
+                                        ? { actions.copyText(c) } : nil)
                                 .contentShape(Rectangle())
                                 // Typing in ⌥V's list: rows come and go at once (fading, the old ones would sit over
                                 // the ones sliding into their place). Otherwise a new copy or a removed row fades.
@@ -2443,6 +2454,7 @@ struct ClipRow: View {
     var onDelete: () -> Void = {}
     var onPin: () -> Void = {}
     var onOpen: () -> Void = {}
+    var onCopyText: (() -> Void)? = nil      // pictures, with Settings → Copy text from pictures on
     /// The picture under the pointer while dragging: just the icon and text (no time, no buttons).
     var dragging = false
 
@@ -2502,6 +2514,11 @@ struct ClipRow: View {
                         IconButton(symbol: item.pinned ? "pin.slash" : "pin", size: 12, action: onPin)
                             .foregroundColor(item.pinned ? .orange : .gray)
                             .help(item.pinned ? "Unpin" : "Pin to the top")
+                        if let onCopyText {
+                            IconButton(symbol: "text.viewfinder", size: 12, action: onCopyText)
+                                .foregroundColor(.gray)
+                                .help("Copy the text in this picture")
+                        }
                         if item.canOpen {
                             IconButton(symbol: "arrow.up.forward.square", size: 12, action: onOpen)
                                 .foregroundColor(.gray)
@@ -3843,6 +3860,7 @@ final class WaveformDriver {
     private(set) var silent = false
     /// How long a bar glides to a new reading: a little longer than the 33 ms between readings.
     static let glideTime = 0.07
+    var light = false            // Settings: Lighter bars on battery (half the readings)
     /// Each bar's last glide (start height, end height, when it began), to know where it is on screen.
     private var glides: [ObjectIdentifier: (from: CGFloat, to: CGFloat, start: CFTimeInterval)] = [:]
 
@@ -3936,9 +3954,10 @@ final class WaveformDriver {
                 let glide = CABasicAnimation(keyPath: "transform")
                 glide.fromValue = NSValue(caTransform3D: CATransform3DMakeScale(1, from, 1))
                 glide.toValue = NSValue(caTransform3D: to)
-                glide.duration = Self.glideTime
+                glide.duration = light ? Self.glideTime * 2 : Self.glideTime
                 glide.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                glide.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                glide.preferredFrameRateRange = light ? CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+                    : CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
                 bar.add(glide, forKey: "glide")
             }
         }
@@ -5174,6 +5193,9 @@ final class ScreenshotWatcher {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
     }
 
+    /// Settings: Screenshots off: the folder isn't watched.
+    func stop() { source?.cancel(); source = nil; folder = nil }
+
     /// Starts watching (or moves to a new folder if the setting changed). Cheap to call again.
     func refresh() {
         let dir = Self.currentFolder()
@@ -5659,21 +5681,37 @@ final class FileCopyWatcher: @unchecked Sendable {   // used on the main queue o
     private var tokens: [String: Any] = [:]       // one subscription per place a copy can land
     private var poll: Timer?
 
+    private var observers: [NSObjectProtocol] = []
+    private(set) var isRunning = false
+
     func start() {
+        guard !isRunning else { return }
+        isRunning = true
         // Finder publishes a progress on each copy's destination, but a subscription only hears its own
         // volume ("/" hears nothing), so: the home folder and every mounted volume, as they come and go.
         watch(FileManager.default.homeDirectoryForCurrentUser)
         for v in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
         where v.path != "/" { watch(v) }
         let nc = NSWorkspace.shared.notificationCenter
-        nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] n in
+        observers.append(nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] n in
             if let v = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL { self?.watch(v) }
-        }
-        nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] n in
+        })
+        observers.append(nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] n in
             if let v = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL, let t = self?.tokens.removeValue(forKey: v.path) {
                 Progress.removeSubscriber(t)
             }
-        }
+        })
+    }
+
+    /// Settings: Copies and backups off: nothing is listened to.
+    func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }; observers = []
+        tokens.values.forEach { Progress.removeSubscriber($0) }; tokens = [:]
+        poll?.invalidate(); poll = nil
+        copies = [:]
+        onChange?(nil)
     }
 
     private func watch(_ url: URL) {
@@ -5916,7 +5954,17 @@ final class BackupWatcher {
     var fakeUntil = Date.distantPast       // ./test.sh backup:… holds off the real tmutil for 30 s
     private(set) var backupMounts: Set<String> = []   // where Time Machine's backup disks are mounted
 
-    func start() { tick() }
+    private var stopped = true
+    var isRunning: Bool { !stopped }
+    func start() { guard stopped else { return }; stopped = false; tick() }
+    /// Settings: Copies and backups off: Time Machine isn't asked any more (a plugged-in drive still
+    /// asks once whether it's the backup disk, for Storage alerts).
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        timer?.invalidate(); timer = nil
+        if running { running = false; onChange?(nil) }        // gone, without a "Backup · Done"
+    }
 
     /// Time Machine fills its disk on purpose (it clears old backups itself): no almost-full alert there.
     /// Its disk's mount point, from `tmutil destinationinfo` (listed only while it's plugged in).
@@ -5937,7 +5985,7 @@ final class BackupWatcher {
     }
 
     /// Look at Time Machine now instead of at the next scheduled check (after a test's fake backup).
-    func checkNow() { timer?.invalidate(); timer = nil; tick() }
+    func checkNow() { guard !stopped else { return }; timer?.invalidate(); timer = nil; tick() }
 
     private func tick() {
         let _u = Usage.begin("showCopies"); defer { Usage.end(_u) }
@@ -5957,6 +6005,7 @@ final class BackupWatcher {
             // "not running" said "Backup · Done" mid-backup, then brought the ring back.
             let unread = configured && status == nil
             DispatchQueue.main.async {
+                guard !self.stopped else { return }            // switched off while asking
                 if Date() > self.fakeUntil, !unread { self.apply(status) }
                 self.schedule(configured: configured)
             }
@@ -5964,6 +6013,7 @@ final class BackupWatcher {
     }
 
     private func schedule(configured: Bool) {
+        guard !stopped else { return }
         let wait: TimeInterval = running ? 5 : (configured ? 30 : 600)
         timer?.invalidate()      // checkNow() during a check would otherwise leave two loops running
         timer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in self?.tick() }
@@ -6017,7 +6067,18 @@ final class DownloadWatcher: @unchecked Sendable {   // used on the main queue o
     private var published: [Progress] = []
     private var progressToken: Any?
 
+    /// Settings: Downloads off: the folder isn't watched.
+    func stop() {
+        guard source != nil || progressToken != nil else { return }
+        source?.cancel(); source = nil
+        if let t = progressToken { Progress.removeSubscriber(t); progressToken = nil }
+        poll?.invalidate(); poll = nil
+        published = []; inProgress = [:]
+        onChange?(nil)
+    }
+
     func start() {
+        guard source == nil, progressToken == nil else { return }
         progressToken = Progress.addSubscriber(forFileURL: folder) { [weak self] p in
             DispatchQueue.main.async { self?.published.append(p) }
             return { [weak self] in DispatchQueue.main.async { self?.published.removeAll { $0 === p } } }
@@ -7078,6 +7139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let icon = appIcon(atPath: "/Applications/Safari.app")
             n = Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Installed", subtitle: "", trailing: "Safari",
                        trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon)
+        case "alertAccessibility":
+            n = Notice(symbol: "hand.raised.fill", tint: .orange, title: "Accessibility", subtitle: "", trailing: "Off", trailingTint: .orange, scrollsLong: true)
+        case "alertUpdate":
+            n = Notice(symbol: "arrow.down.circle.fill", tint: .blue, title: "Island", subtitle: "", trailing: "Update", trailingTint: .blue)
         case "alertClaude":
             let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop").map { appIcon(atPath: $0.path) }
             n = Notice(symbol: "asterisk", tint: islandWhite, title: "Claude", subtitle: "", trailing: "Done", leadingIcon: icon, isAppAlert: true)
@@ -7095,7 +7160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.showMusic = true; model.songRing = true; model.showDevices = true
         refreshMusic(); updateAudioTap(); hideWindowsFromCapture(); updateClipboardKey(); showTasks(); updateMirrorHide()
         forgetOldClips(); refreshDevices(force: true); watchPasteKey()   // every switch back on
-        AutoPlayer.shared.setEnabled(true)
+        AutoPlayer.shared.setEnabled(true); updateBackgroundWork()
         if settingsWindow.isOpen { usageMeter.start() }                  // Measure costs is back on
     }
 
@@ -7109,6 +7174,156 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         func on(_ k: String) -> Bool { UserDefaults.standard.object(forKey: k) as? Bool ?? true }
         return on(key) && (!key.hasPrefix("alert") || on("alertsAll"))      // All alerts off: every alert
     }
+    // MARK: Extras (each behind its own Settings switch)
+
+    /// Settings: Lighter bars on battery: in Low Power Mode, or on battery under 20%.
+    private var lightSkip = false
+    private var lightBars: Bool {
+        guard allows("lighterBars") else { return false }
+        if ProcessInfo.processInfo.isLowPowerModeEnabled { return true }
+        if let b = lastBattery, !b.onAC, b.percent < 20 { return true }
+        return false
+    }
+
+    /// Settings: Charger power: "62% · 68 W", the watts macOS reports the moment it's plugged in
+    /// (what the charger and the Mac agreed on); just "62%" when off or not known.
+    private func chargingValue(_ percent: Int) -> String {
+        guard allows("chargerWatts"),
+              let d = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any],
+              let w = d[kIOPSPowerAdapterWattsKey] as? Int, w > 0 else { return "\(percent)%" }
+        return "\(percent)% · \(w) W"
+    }
+
+    /// Settings: Accessibility off. Looked at every 10 s (a quick question to macOS): when Island
+    /// loses the permission, it says so once, in orange; a click opens the page to switch it back on.
+    /// When it comes back, the key watchers start again.
+    static let accessibilitySettings = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    private var axWasTrusted: Bool?
+    private func checkAccessibility() {
+        let now = AXIsProcessTrusted()
+        defer { axWasTrusted = now }
+        guard let was = axWasTrusted, was != now else {
+            // Started without it (and not a fresh install asking right now): say so once.
+            if axWasTrusted == nil, !now, allows("alertAccessibility") { DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self, !AXIsProcessTrusted(), self.allows("alertAccessibility") else { return }
+                self.showAccessibilityOff() } }
+            return
+        }
+        if !now { if allows("alertAccessibility") { showAccessibilityOff() } }
+        else { restartKeyWatchers() }
+    }
+    private func showAccessibilityOff() {
+        showWhenFree(Notice(symbol: "hand.raised.fill", tint: .orange, title: "Accessibility", subtitle: "",
+                            trailing: "Off", trailingTint: .orange, opensApp: Self.accessibilitySettings, urgent: true,
+                            scrollsLong: true), for: 6)
+    }
+
+    /// The ⌥V shortcut, the keyboard light keys and the ⌘V watcher, each as its setting says.
+    private func restartKeyWatchers() {
+        if hotKeyStatus != noErr { updateClipboardKey() }
+        guard AXIsProcessTrusted() else { return }
+        if keyboardLightKeys {
+            if let t = backlightTap { if !CGEvent.tapIsEnabled(tap: t) { CGEvent.tapEnable(tap: t, enable: true) } }
+            else { watchBacklightKeys() }
+        }
+        if allows("clipPastedAlert"), pasteKeyMonitor == nil { watchPasteKey() }
+    }
+
+    /// Settings: Self-check. Every 6 hours and after waking: the shortcut, key watchers, background
+    /// watchers and the music listener are put back if any stopped. Only restores what the settings
+    /// already say; changes nothing else.
+    private var lastSelfCheck = Date()
+    private func selfCheck(force: Bool = false) {
+        guard allows("selfCheck"), force || Date().timeIntervalSince(lastSelfCheck) > 6 * 3600 else { return }
+        lastSelfCheck = Date()
+        restartKeyWatchers()
+        updateBackgroundWork()
+        updateAudioTap()
+    }
+
+    /// Settings: Island updates. Once a day GitHub is asked how many commits Island's page has
+    /// beyond the one this copy was built from (only that commit's id is sent). A copy built from
+    /// code GitHub doesn't have (not pushed yet) says nothing.
+    private func checkForUpdate() {
+        guard allows("alertUpdate") else { return }
+        let d = UserDefaults.standard
+        guard Date().timeIntervalSince1970 - d.double(forKey: "updateCheckedAt") > 24 * 3600 else { return }
+        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "").replacingOccurrences(of: "-changes", with: "")
+        guard build.count >= 7, build.allSatisfy(\.isHexDigit),
+              let url = URL(string: "https://api.github.com/repos/\(ProblemReport.repo)/compare/\(build)...main") else { return }
+        d.set(Date().timeIntervalSince1970, forKey: "updateCheckedAt")
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Island", forHTTPHeaderField: "User-Agent")
+        URLSession(configuration: .ephemeral).dataTask(with: req) { [weak self] data, _, _ in
+            let ahead = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["ahead_by"] as? Int ?? 0
+            guard ahead > 0 else { return }
+            DispatchQueue.main.async {
+                guard let self, self.allows("alertUpdate") else { return }
+                self.showWhenFree(Notice(symbol: "arrow.down.circle.fill", tint: .blue, title: "Island", subtitle: "",
+                                         trailing: "Update", trailingTint: .blue,
+                                         opensApp: "https://github.com/\(ProblemReport.repo)"), for: 5)
+            }
+        }.resume()
+    }
+
+    /// Settings: Copy text from pictures. macOS's own text recognition (Vision), on this Mac;
+    /// the words go on the clipboard (and into the list) as text.
+    private func copyText(from c: ClipItem) {
+        guard let data = c.data ?? c.image?.tiffRepresentation else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            try? VNImageRequestHandler(data: data).perform([request])
+            let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if text.isEmpty {
+                    self.show(Notice(symbol: "text.viewfinder", tint: islandWhite, title: "Text", subtitle: "",
+                                     trailing: "None Found", trailingTint: .gray), for: 2)
+                    return
+                }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                self.show(Notice(symbol: "text.viewfinder", tint: islandWhite, title: "Text", subtitle: "",
+                                 trailing: "Copied", trailingTint: .green), for: 2)
+            }
+        }
+    }
+
+    /// Watchers that run only while their setting is on: switched off, they stop listening and
+    /// reading altogether (not just hide what they find). Called at launch and on every change.
+    private func updateBackgroundWork() {
+        if allows("showDownloads") { downloads.start() } else { downloads.stop() }
+        if allows("showCopies") { copies.start(); backups.start() } else {
+            let was = backups.isRunning
+            copies.stop(); backups.stop()
+            if was || !backupMountsKnown {      // once: Storage alerts still leave the backup disk out
+                backupMountsKnown = true
+                backups.refreshBackupMounts {}
+            }
+        }
+        if allows("clipScreenshots") { shotWatcher.refresh() } else { shotWatcher.stop() }
+        // New apps back on: what's in Applications now is the starting point, so an app that arrived
+        // while it was off isn't news, and the next install is.
+        if allows("alertApps"), appsStale {
+            appsStale = false; knownApps = Self.installedApps(); pendingApps = []; removedApps = [:]
+        }
+        // Network back on (not at launch: the first update does that): learn where things stand now,
+        // quietly, so the next change is told.
+        let netOn = allows("alertNetwork")
+        defer { netWasOn = netOn }
+        if netOn, netWasOn == false, Date() > fakeNetUntil {
+            let path = netMonitor.currentPath
+            netOnline = path.status == .satisfied
+            netHotspot = netOnline == true && path.isExpensive
+                && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
+        }
+    }
+    private var backupMountsKnown = false
+    private var netWasOn: Bool?
+
     private var pauseOnDisconnect: Bool { UserDefaults.standard.object(forKey: "pauseOnDisconnect") as? Bool ?? true }
     private var pauseForOtherAudio: Bool { UserDefaults.standard.object(forKey: "pauseForOtherAudio") as? Bool ?? true }
     /// When each other app's sound started, and which starts were already handled.
@@ -7148,6 +7363,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Extras added later start off; turned on in Settings. (Every other switch starts on.)
+        UserDefaults.standard.register(defaults: ["lighterBars": false, "chargerWatts": false, "alertUpdate": false,
+                                                  "clipCopyText": false, "selfCheck": false])
         Motion.follow()
         clipsWatch = model.$clips.map(\.isEmpty).removeDuplicates().sink { [weak self] empty in
             self?.settingsWindow.clipsChanged(empty: empty)
@@ -7191,6 +7409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openClipboard: { [weak self] in self?.openClipboard() },
             pinClip: { [weak self] c in self?.togglePin(c) },
             openClip: { [weak self] c in self?.openClip(c) },
+            copyText: { [weak self] c in self?.copyText(from: c) },
             dragClip: { [weak self] c in self?.startDrag(c) },
             undoPause: { [weak self] in self?.undoPause() },
             openPlayer: { [weak self] in self?.openPlayer() },
@@ -7278,7 +7497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clipWatcher.onRemote = { [weak self] item in self?.addRemoteCopy(item) }
         if allows("clipPastedAlert") { watchPasteKey() }   // Settings: Pasted alert off: ⌘V isn't watched at all
         backlight.prepare { [weak self] ok in if ok { self?.watchBacklightKeys() } }
-        shotWatcher.refresh()
+        if allows("clipScreenshots") { shotWatcher.refresh() }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.audioTap.isRunning else { return }
@@ -7306,6 +7525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.closeForAway() }
         // Woken up: back on the notch, even if the screens changed while asleep without telling us.
         wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.selfCheck(force: true) }   // Settings: Self-check
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.placeOnNotchScreen() }
         }
 
@@ -8434,6 +8654,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // (A `where` covers only the pattern just before it: both need one, or every "…=1" stops here.)
         case (let k, "1") where SettingsWindow.flagKeys.contains(k), (let k, "0") where SettingsWindow.flagKeys.contains(k):
             d.set(value == "1", forKey: k)
+            updateBackgroundWork()
+            if value == "1", k == "selfCheck" { selfCheck(force: true) }
+            if value == "1", k == "alertUpdate" { UserDefaults.standard.removeObject(forKey: "updateCheckedAt"); checkForUpdate() }
             switch k {
             case "showDevices":
                 model.showDevices = value == "1"
@@ -8606,7 +8829,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ticks += 1
         recheckAway()
         updateFrontFullScreen()
-        if ticks % 10 == 0 { forgetOldClips(); shotWatcher.refresh() }   // follows a changed screenshot folder
+        if ticks % 10 == 0 { forgetOldClips(); if allows("clipScreenshots") { shotWatcher.refresh() } }   // follows a changed screenshot folder
+        if ticks % 10 == 5 { checkAccessibility() }                   // Settings: Accessibility off
+        if ticks % 600 == 60 { selfCheck(); checkForUpdate() }        // each only as often as it says
 
         let now = Date()
         // The elapsed time and progress bar tick by themselves (Core Animation), so the island is
@@ -8757,6 +8982,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             silentSince = nil
             heardMusic = true
             WaveformDriver.shared.setLive(true)
+            // Settings: Lighter bars on battery: every other reading, each glide twice as long.
+            let light = lightBars
+            WaveformDriver.shared.light = light
+            if light { lightSkip.toggle(); if lightSkip { return } }
             WaveformDriver.shared.show(levels)
         } else {
             if silentSince == nil { silentSince = Date() }
@@ -8966,7 +9195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  trailing: name, trailingTint: islandWhite), for: 3)
             }
         }
-        downloads.start()
+        updateBackgroundWork()      // downloads, copies, backups, screenshots: only the ones switched on
     }
 
     // MARK: Your own activities (`island` command, Shortcuts)
@@ -9070,6 +9299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func thermalChanged(_ state: ProcessInfo.ThermalState, fakeApp: String? = nil) {
+        guard allows("alertHot") else { return }       // off: the busiest app isn't looked for either
         guard state == .serious || state == .critical else { return }
         let worse = state.rawValue > toldHotLevel.rawValue
         guard worse || Date().timeIntervalSince(toldHotAt) > 600 else { return }
@@ -9129,9 +9359,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingApps: Set<String> = []               // new, still being copied or downloaded
     private var removedApps: [String: Date] = [:]           // path → when it went (an update puts it back)
     private var pendingAppCheck: Timer?
+    private var appsStale = false                            // New apps was off: learn the folder again first
 
     private func startAppInstallWatch() {
-        knownApps = Self.installedApps()
+        if allows("alertApps") { knownApps = Self.installedApps() } else { appsStale = true }
         // AppIcons already watches both folders (and waits for 2 s of quiet after an install's burst).
         NotificationCenter.default.addObserver(forName: AppIcons.changed, object: nil, queue: .main) { [weak self] _ in
             self?.appsChanged()
@@ -9178,6 +9409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func appsChanged() {
+        guard allows("alertApps") else { appsStale = true; return }     // off: /Applications isn't read
         let _u = Usage.begin("alertsAll"); defer { Usage.end(_u) }
         let now = Self.installedApps()
         for gone in knownApps.subtracting(now) { removedApps[gone] = Date() }
@@ -9265,6 +9497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let diskQueue = DispatchQueue(label: "island.disks", qos: .utility)
 
     private func checkDisks() {
+        guard allows("alertStorage") else { return }      // off: no disk is measured
         let _u = Usage.begin("alertsAll"); defer { Usage.end(_u) }
         var disks: [(path: String, label: String, symbol: String)] = [(Self.macDisk, "Storage", "internaldrive.fill")]
         disks += drives.mounted.filter { !backups.backupMounts.contains($0.path) }.sorted { $0.path < $1.path }
@@ -9348,7 +9581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pluggedAt = Date(); toldFullIn = false; toldPaused = false; toldCharged = false; notChargingSince = nil
             // Right after plugging in macOS often still says "not charging", so don't guess.
             if allows("alertPower") { show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
-                        trailing: "\(b.percent)%", trailingTint: .green), for: 3) }
+                        trailing: chargingValue(b.percent), trailingTint: .green), for: 3) }
         } else if !b.onAC && old.onAC {
             forgetCharging()
             if allows("alertPower") { show(Notice(symbol: batterySymbol(b), tint: islandWhite, title: "On Battery", subtitle: "",
@@ -9370,7 +9603,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Brings an app forward (clicking "Claude · Done").
     private func openApp(_ id: String) {
         model.notice = nil
-        if id == Self.storageSettings, let url = URL(string: id) { NSWorkspace.shared.open(url); return }
+        if id.hasPrefix("x-apple.systempreferences:") || id.hasPrefix("https://"), let url = URL(string: id) {
+            NSWorkspace.shared.open(url); return       // Storage, Accessibility, Island's GitHub page
+        }
         if id == "report" { NSWorkspace.shared.open(ProblemReport.url()); return }       // "Island restarted · Report"
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
@@ -9429,7 +9664,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                               trailing: shortName(dest, room: wingValueRoom, medium: true), trailingTint: islandWhite,
                               scrollsLong: true), for: 3)
         }
-        copies.start()
         drives.onMount = { [weak self] label, free, symbol, path in
             guard let self else { return }
             let announce = { (free: Int64?, level: Int) in
@@ -9471,7 +9705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.showWhenFree(Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Backup", subtitle: "",
                               trailing: "Done", trailingTint: islandWhite), for: 3)
         }
-        backups.start()
+        updateBackgroundWork()      // now that copies and backups report somewhere
         netMonitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied
             // Your iPhone's hotspot over Wi-Fi, or over its cable ("iPhone USB": macOS marks both as costly).
@@ -9481,6 +9715,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 : path.usesInterfaceType(.wiredEthernet) ? "Ethernet" : hotspot ? "Hotspot" : "Wi-Fi"
             DispatchQueue.main.async {
                 guard let self, Date() > self.fakeNetUntil else { return }   // ./test.sh net:… is running
+                // Off: nothing is worked out (no Wi-Fi name asked); back on, the state is learnt quietly.
+                guard self.allows("alertNetwork") else { self.netOnline = nil; self.lastWifi = nil; return }
                 self.networkChanged(online: online, hotspot: hotspot, kind: kind)
                 self.wifiMaybeChanged(onWifi: online && path.usesInterfaceType(.wifi))
             }
@@ -9489,7 +9725,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
                                                           queue: .main) { [weak self] _ in self?.wokeAt = Date() }
         let power = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
-            guard let self, self.lastBattery?.onAC == true, Date() > self.fakePowerUntil, let b = readBattery() else { return }
+            guard let self, self.allows("alertPower"), self.lastBattery?.onAC == true, Date() > self.fakePowerUntil,
+                  let b = readBattery() else { return }
             self.powerChanged(b)                  // macOS's charge estimate and holds don't always notify
         }
         RunLoop.main.add(power, forMode: .common)
@@ -10246,11 +10483,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "clipboard": holdOpenUntil = Date().addingTimeInterval(4); expand(); model.showingClipboard = true
         case _ where what.hasPrefix("cliptype:"):                // cliptype:<text>: typed into ⌥V's list (not into any app)
             for ch in what.dropFirst(9) { _ = typeInClipList(code: -1, text: String(ch)) }
+        case _ where what.hasPrefix("testimageclip:"):   // testimageclip:<png path>: a picture in the list (not on the clipboard)
+            let path = String(what.dropFirst(14))
+            if let data = FileManager.default.contents(atPath: path), let img = NSImage(data: data) {
+                model.clips.insert(ClipItem(kind: .image, text: "Image", image: img, data: data, dataType: .png, date: Date()), at: 0)
+            }
+        case _ where what.hasPrefix("hoverclip:"):       // hoverclip:<n>: as if the pointer rests on row n (its buttons show)
+            if let i = Int(what.dropFirst(10)), i < model.clips.count { model.hoverClip = model.clips[i].id }
         case "clipclear": clearClipsButton()                     // as a click on 🗑 (twice clears the list)
         case "clipkey:esc": _ = typeInClipList(code: kVK_Escape, text: nil)
         case "clipkey:delete": _ = typeInClipList(code: kVK_Delete, text: nil)
         case "clipkey:up": _ = typeInClipList(code: kVK_UpArrow, text: nil)
         case "clipkey:down": _ = typeInClipList(code: kVK_DownArrow, text: nil)
+        case "charging:watts": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
+                                           trailing: chargingValue(62), trailingTint: .green), for: 3)
         case "charging": show(Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "",
                                      trailing: "\(b.percent)%", trailingTint: .green), for: 3)
         case "unplug": show(Notice(symbol: "battery.75percent", tint: islandWhite, title: "On Battery", subtitle: "",
