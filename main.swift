@@ -798,6 +798,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let lockAlerts = LightSwitch()
     private let reset = NSButton(title: "Reset…", target: nil, action: nil)
     private let report = NSButton(title: "Report…", target: nil, action: nil)
+    private let runTests = NSButton(title: "Run…", target: nil, action: nil)
     private let off = NSButton(title: "Turn Off…", target: nil, action: nil)
 
     /// On/off switches that are simply saved under their key (on unless turned off), read where each
@@ -894,7 +895,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         pages[current].scrollTest(done: done)
     }
     /// Test hook "settings:press:<key>": presses a switch as a click (or VoiceOver) does.
-    func press(_ key: String) -> Bool { flagSwitches[key]?.accessibilityPerformPress() ?? false }
+    func press(_ key: String) -> Bool {
+        if key == "runTests" { return runTests.accessibilityPerformPress() }    // the Run tests button
+        return flagSwitches[key]?.accessibilityPerformPress() ?? false
+    }
     /// Whether the window still exists (test hook "settings:alive").
     var exists: Bool { window != nil }
 
@@ -1117,13 +1121,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ])
         section(general, nil, [
             row("Keyboard light keys", "⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings.", [keyboardKeys], usageKey: "keyboardLightKeys"),
-            row("Hide from screen sharing", "Others in a call, and your screenshots, see the plain notch.", [hideSharing]),
-            row("Hide while mirrored", "Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too.", [hideMirrored]),
-            row("Alerts on the lock screen", "Network and battery alerts show while the Mac is locked. Nothing else does.", [lockAlerts]),
         ])
         section(general, nil, [flagRow("measureCosts"), flagRow("selfCheck")])
         section(general, nil, [
             row("Report a problem", "Opens a filled-in report on Island's GitHub page. You read it and send it.", [report]),
+            row("Run tests", "Checks Island in Terminal, about 2 minutes. Your settings are put back.", [runTests]),
             row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
             row("Turn off Island", "Stops it now and at every login. It says how to turn it on again.", [off]),
         ])
@@ -1134,7 +1136,16 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         clear.target = self; clear.action = #selector(clearHistory)
         reset.target = self; reset.action = #selector(askReset)
         report.target = self; report.action = #selector(openReport)
+        runTests.target = self; runTests.action = #selector(openTests)
         off.target = self; off.action = #selector(askTurnOff)
+
+        // Who else can see the island: calls and screenshots, a mirrored screen, the lock screen.
+        let privacy = Page(title: "Privacy", symbol: "hand.raised")
+        section(privacy, nil, [
+            row("Hide from screen sharing", "Others in a call, and your screenshots, see the plain notch.", [hideSharing]),
+            row("Hide while mirrored", "Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too.", [hideMirrored]),
+            row("Alerts on the lock screen", "Network and battery alerts show while the Mac is locked. Nothing else does.", [lockAlerts]),
+        ])
 
         // Permissions: what macOS lets Island do, each with a way to fix it. Checked while the page shows.
         let permissions = Page(title: "Permissions", symbol: "lock.shield")
@@ -1151,7 +1162,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             permissionRow("auto:com.apple.Music", "Music", "The song, artwork and controls for Apple Music.", "Privacy_Automation"),
         ])
 
-        let pages = [music, activities, alerts, clipboard, general, permissions]
+        let pages = [music, activities, alerts, clipboard, general, privacy, permissions]
         let room = (NSScreen.main?.visibleFrame.height ?? 800) - 140
         // The tallest page's height (all are close to the Music page's now that Alerts has tabs), so no
         // page needs to scroll; fitting the screen.
@@ -1341,7 +1352,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             case .notDetermined: states["location"] = .notAsked
             @unknown default: states["location"] = .unknown
             }
-            states["audio"] = AudioLevelTap.heardSound ? .on : (liveBars ? .unknown : .notAsked)
+            // macOS can't be asked about System audio: On once real sound has come through (remembered,
+            // so a restart before the next song doesn't show it as unconfirmed again).
+            let heard = AudioLevelTap.heardSound || UserDefaults.standard.bool(forKey: "audioHeard")
+            states["audio"] = heard ? .on : (liveBars ? .unknown : .notAsked)
             for bundle in ["com.spotify.client", "com.apple.Music"] { states["auto:" + bundle] = Self.automation(bundle) }
             DispatchQueue.main.async { self?.showPermissions(states, liveBars: liveBars) }
         }
@@ -1575,6 +1589,27 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     @objc private func openReport() { NSWorkspace.shared.open(ProblemReport.url()) }
+
+    /// Settings: Run tests. tests/check.sh from the folder Island was built in (build.sh notes it),
+    /// in a Terminal window: a small .command file that Terminal opens and runs. No folder: says so.
+    @objc private func openTests() {
+        let folder = Bundle.main.infoDictionary?["IslandProjectFolder"] as? String ?? ""
+        guard !folder.isEmpty, FileManager.default.isExecutableFile(atPath: folder + "/tests/check.sh") else {
+            let say = NSAlert()
+            say.messageText = "Can't find Island's tests"
+            say.informativeText = "They're in the folder Island was built from (tests/check.sh), which isn't there any more. Build Island again with ./build.sh from its folder."
+            if let w = window { say.beginSheetModal(for: w) } else { say.runModal() }
+            return
+        }
+        let quoted = "'" + folder.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Island Tests.command")
+        let script = "#!/bin/zsh\ncd \(quoted) && tests/check.sh\n"
+        do {
+            try script.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            NSWorkspace.shared.open(url)
+        } catch { NSSound.beep() }
+    }
 
     @objc private func askReset() {
         guard let w = window else { return }
@@ -9133,7 +9168,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if macSilent { WaveformDriver.shared.setLive(true); WaveformDriver.shared.show([0, 0, 0, 0, 0]); return }
         if levels.contains(where: { $0 > 0.02 }) {
             silentSince = nil
-            heardMusic = true; AudioLevelTap.heardSound = true
+            heardMusic = true
+            if !AudioLevelTap.heardSound { UserDefaults.standard.set(true, forKey: "audioHeard") }   // Permissions: remembered across restarts
+            AudioLevelTap.heardSound = true
             WaveformDriver.shared.setLive(true)
             // Settings: Lighter bars on battery: every other reading, each glide twice as long.
             let light = lightBars
@@ -9148,6 +9185,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // permission to listen): after 2 s fall back to the idle animation.
             if heardMusic || quietFor <= 2 { WaveformDriver.shared.setLive(true); WaveformDriver.shared.show(levels) }
             else { WaveformDriver.shared.setLive(false) }
+            // Nothing at all since Island started, 15 s into a song playing out loud: the permission may
+            // have been taken away, so Permissions stops showing it as On (it's set again at the first sound).
+            if !AudioLevelTap.heardSound, quietFor > 15, model.nowPlaying?.isPlaying == true,
+               UserDefaults.standard.bool(forKey: "audioHeard") { UserDefaults.standard.removeObject(forKey: "audioHeard") }
             restartTapIfStuck(quietFor: quietFor)
         }
     }
@@ -10618,7 +10659,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? text.write(to: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt"),
                             atomically: true, encoding: .utf8)
         case "settings:mid": settingsWindow.show(); settingsWindow.scrollTo(0.6)
-        case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 4 General
+        case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 4 General, 5 Privacy, 6 Permissions
         case _ where what.hasPrefix("settings:alerts:"): settingsWindow.show(page: 2); settingsWindow.showAlerts(Int(what.dropFirst(16)) ?? 0)
         case _ where what.hasPrefix("setting:"): applySetting(String(what.dropFirst(8)))   // setting:<key>=<value>, as the settings window sends it
         case "freeze": Thread.sleep(forTimeInterval: 25)    // tests the watchdog: Island restarts itself
@@ -10822,7 +10863,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let posText = np.map { String(format: "pos=%.1f/%.1f ", $0.livePosition(at: Date()), $0.duration) } ?? ""
             let clipCount = "clips=\(model.clips.count) pinned=\(model.clips.filter(\.pinned).count) " +   // counts only, never contents
                 "clipKeys=\(clipKeysOn) typed=\(model.clipFilter?.count ?? -1) shown=\(model.shownClips.count) pick=\(model.clipPick) "
-            let text = clipCount + dl + posText + AutoPlayer.shared.statusText + " away=\(awayReasons.sorted().map(String.init).joined(separator: ",")) alpha=\(String(format: "%.2f", panel.alphaValue)) ringTimer=\(ringTimer != nil) ring=\(model.ringName ?? "-") rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
+            // The island's state and the alert it shows (its label and value; never clipboard contents).
+            let shownNotice = model.liveNotice.map { n in
+                "\(n.title)|\(n.opensClipboard ? "(copy)" : n.trailing)".replacingOccurrences(of: " ", with: "_") } ?? "-"
+            let text = "state=\(model.state) notice=\(shownNotice) " + clipCount + dl + posText + AutoPlayer.shared.statusText + " away=\(awayReasons.sorted().map(String.init).joined(separator: ",")) alpha=\(String(format: "%.2f", panel.alphaValue)) ringTimer=\(ringTimer != nil) ring=\(model.ringName ?? "-") rings=\(SongRingView.alive) frozen=\(frozen) " + "resting=\(WaveformDriver.shared.resting) live=\(WaveformDriver.shared.live) videoFullScreen=\(model.videoFullScreen) ax=\(AXIsProcessTrusted()) hotkey=\(hotKeyStatus) refreshes=\(musicRefreshes) tap=\(audioTap.isRunning) source=\(audioTap.bundleID ?? "-") [\(audioTap.startLog)] wait=\(Int((audioTap.waitNow * 1000).rounded()))ms analyses=\(audioTap.analyses) sent=\(audioTap.sent) delivered=\(audioTap.delivered) dropped=\(audioTap.dropped) partsChecks=\(partsChecks) partsMs=\(String(format: "%.3f", partsChecks == 0 ? 0 : partsTime / Double(partsChecks) * 1000)) callbacks=\(audioTap.callbacks) \(audioTap.lastShape) live=\(WaveformDriver.shared.live) " +
                 "levels=\(lastLevels.map { String(format: "%.2f", $0) }.joined(separator: ","))\n"
             let url = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Island.noindex/status.txt")
             try? text.write(to: url, atomically: true, encoding: .utf8)
@@ -10931,6 +10975,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// ── App start. tests/rules.sh builds everything above this line with its own tests in place of what follows.
 // Who asked Island to quit: the signal's sender is noted by a tiny handler (it may only store a
 // number), then written to quit.log by the normal quit below. A rebuild or ./disable.sh shows as launchd.
 var termSender: pid_t = 0

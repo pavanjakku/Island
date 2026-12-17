@@ -17,6 +17,8 @@ if BUILD=$(git rev-parse --short HEAD 2>/dev/null); then
   git diff --quiet HEAD -- main.swift nowplaying-helper.swift 2>/dev/null || BUILD="$BUILD-changes"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" build/Island.app/Contents/Info.plist
 fi
+# Where this project is, for Settings → Run tests (it runs tests/check.sh from here).
+/usr/libexec/PlistBuddy -c "Add :IslandProjectFolder string $PWD" build/Island.app/Contents/Info.plist || true
 mkdir -p build/Island.app/Contents/Resources
 cp AppIcon.icns build/Island.app/Contents/Resources/AppIcon.icns
 # One app for every Mac: built for Apple chips and Intel, joined into a universal binary.
