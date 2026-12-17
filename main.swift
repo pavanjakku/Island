@@ -1903,6 +1903,9 @@ struct IslandView: View {
                                        style: .continuous)
                     .fill(Color.black)
                 content(state)
+                    // Its own width: the closing alert's words beside it are wider, and the song's wings
+                    // spread out to that width, past the island's edges, until the alert was gone.
+                    .frame(width: size.width, alignment: .top)
                     .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
                     // The two open pages are one view (openPage): 📋 swaps only what's under the top row,
                     // instead of the whole island being thrown away and drawn again.
@@ -4662,7 +4665,8 @@ final class AutoPlayer {
     /// Settings: Other music apps, and Show music (no music shown: nothing to find it for).
     private var wanted: Bool {
         let d = UserDefaults.standard
-        return (d.object(forKey: "findMusicApps") as? Bool ?? true) && (d.object(forKey: "showMusic") as? Bool ?? true)
+        let on = { (k: String) in d.object(forKey: k) as? Bool ?? true }
+        return on("findMusicApps") && (on("showMusic") || on("pauseOnDisconnect") || on("pauseForOtherAudio"))
     }
     private let pidLock = NSLock()
     private var runningPID: pid_t?
@@ -5437,6 +5441,7 @@ final class MediaWatcher {
     }
 
     /// Polls once; calls back on the main queue.
+    var wantsArtwork = true      // Settings: Show music off: the song is read for pausing, its cover isn't
     func poll(_ done: @escaping (NowPlaying?, NSImage??) -> Void) {
         queue.async {
             let _u = Usage.begin("showMusic"); defer { Usage.end(_u) }
@@ -5466,7 +5471,8 @@ final class MediaWatcher {
             var art: NSImage?? = nil
             // The picture's address counts too: a web player can name the song a moment before its picture.
             let key = current.map { "\($0.app)|\($0.title)|\($0.artist)|\($0.app == "Music" ? "" : $0.artworkURL)" } ?? ""
-            if key != self.lastArtKey {
+            if !self.wantsArtwork { self.lastArtKey = "" }      // music not shown: no covers (asked again once it is)
+            else if key != self.lastArtKey {
                 self.lastArtKey = key
                 if let c = current, AutoPlayer.shared.isAuto(c.app) {
                     // Its own picture from Now Playing, or Apple's iTunes search when it gives none.
@@ -7121,6 +7127,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let n: Notice
         switch key {
         case "alertPower": n = Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "", trailing: "\(pct)%", trailingTint: .green)
+        case "chargerWatts":     // your charger's watts while one is plugged in, else an example
+            let d = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any]
+            let w = (d?[kIOPSPowerAdapterWattsKey] as? Int).flatMap { $0 > 0 ? $0 : nil } ?? 96
+            n = Notice(symbol: "bolt.fill", tint: .green, title: "Charging", subtitle: "", trailing: "\(pct)% · \(w) W", trailingTint: .green)
         case "alertLowBattery":
             n = Notice(symbol: "battery.25percent", tint: .red, title: "Battery", subtitle: "",
                        trailing: "\(lowBatteryLevels.first ?? 20)%", trailingTint: .red)
@@ -7222,7 +7232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func restartKeyWatchers() {
         if hotKeyStatus != noErr { updateClipboardKey() }
         guard AXIsProcessTrusted() else { return }
-        if keyboardLightKeys {
+        if keyboardLightKeys, backlightReady {
             if let t = backlightTap { if !CGEvent.tapIsEnabled(tap: t) { CGEvent.tapEnable(tap: t, enable: true) } }
             else { watchBacklightKeys() }
         }
@@ -7255,8 +7265,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
         req.setValue("Island", forHTTPHeaderField: "User-Agent")
-        URLSession(configuration: .ephemeral).dataTask(with: req) { [weak self] data, _, _ in
-            let ahead = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["ahead_by"] as? Int ?? 0
+        URLSession(configuration: .ephemeral).dataTask(with: req) { [weak self] data, response, _ in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard let json = data.flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any],
+                  let ahead = json["ahead_by"] as? Int else {
+                // Offline, or GitHub busy / limiting: asked again in an hour, not a day later. A build GitHub
+                // doesn't have (404: built from code not pushed) is an answer: the next day, as before.
+                if code != 404 && code != 422 { d.set(Date().timeIntervalSince1970 - 23 * 3600, forKey: "updateCheckedAt") }
+                return
+            }
             guard ahead > 0 else { return }
             DispatchQueue.main.async {
                 guard let self, self.allows("alertUpdate") else { return }
@@ -7270,7 +7287,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Settings: Copy text from pictures. macOS's own text recognition (Vision), on this Mac;
     /// the words go on the clipboard (and into the list) as text.
     private func copyText(from c: ClipItem) {
-        guard let data = c.data ?? c.image?.tiffRepresentation else { return }
+        guard let data = c.data ?? c.image?.tiffRepresentation else {      // the picture can't be read: say so
+            show(Notice(symbol: "text.viewfinder", tint: islandWhite, title: "Text", subtitle: "",
+                        trailing: "None Found", trailingTint: .gray), for: 2); return
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
@@ -7496,7 +7516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shotWatcher.onShot = { [weak self] url in self?.addScreenshot(url) }
         clipWatcher.onRemote = { [weak self] item in self?.addRemoteCopy(item) }
         if allows("clipPastedAlert") { watchPasteKey() }   // Settings: Pasted alert off: ⌘V isn't watched at all
-        backlight.prepare { [weak self] ok in if ok { self?.watchBacklightKeys() } }
+        backlight.prepare { [weak self] ok in self?.backlightReady = ok; if ok { self?.watchBacklightKeys() } }
         if allows("clipScreenshots") { shotWatcher.refresh() }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -8321,7 +8341,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let id = EventHotKeyID(signature: OSType(0x49534C44), id: 2)   // 'ISLD'
         hotKeyStatus = RegisterEventHotKey(UInt32(kVK_ANSI_V), UInt32(mods), id, GetApplicationEventTarget(), 0, &hotKey)
+        // macOS refused it (a shortcut the system keeps): said once; 📋 in the island still opens the list.
+        if hotKeyStatus != noErr, !toldKeyTaken {
+            toldKeyTaken = true
+            let name = ["ctrlOptV": "⌃⌥V", "optShiftV": "⌥⇧V", "ctrlCmdV": "⌃⌘V"][UserDefaults.standard.string(forKey: "clipShortcut") ?? ""] ?? "⌥V"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.hotKeyStatus != noErr else { return }
+                self.showWhenFree(Notice(symbol: "keyboard", tint: .orange, title: name, subtitle: "",
+                                         trailing: "In Use", trailingTint: .orange), for: 5)
+            }
+        }
+        if hotKeyStatus == noErr { toldKeyTaken = false }
     }
+    private var toldKeyTaken = false
 
     /// ⌥V: opens the list (it stays a few seconds without the pointer on it), or closes it.
     private func toggleClipboardFromKey() {
@@ -8626,7 +8658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             d.set(value == "1", forKey: "showMusic")
             model.showMusic = value == "1"
             refreshMusic(); updateAudioTap()
-            AutoPlayer.shared.setEnabled(value == "1")         // stays off if Other music apps is off
+            AutoPlayer.shared.setEnabled(allows("findMusicApps"))   // runs while music shows or a pause feature needs it
         case ("liveBars", "1"), ("liveBars", "0"):
             d.set(value == "1", forKey: "liveBars"); updateAudioTap()
         case ("songRing", "1"), ("songRing", "0"):
@@ -8663,7 +8695,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if value == "1" { refreshDevices(force: true) } else { model.devices = [] }
             case "showDownloads": if value == "0" { model.download = nil }    // back with the next change
             case "showCopies": showTasks()
-            case "pauseForOtherAudio": if value == "0" { stopLoudnessProbes() }
+            case "pauseForOtherAudio", "pauseOnDisconnect":
+                if k == "pauseForOtherAudio", value == "0" { stopLoudnessProbes() }
+                AutoPlayer.shared.setEnabled(allows("findMusicApps")); refreshMusic()   // with Show music off, they read the song alone
             case "findMusicApps": AutoPlayer.shared.setEnabled(value == "1")
             case "measureCosts":
                 if value == "1", settingsWindow.isOpen { usageMeter.start() } else if value == "0" { usageMeter.stop() }
@@ -8714,6 +8748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Keyboard backlight
 
     private let backlight = KeyboardBacklight()
+    private var backlightReady = false     // no keyboard light (or not reachable): ⌥ + ☀ stays macOS's
     private var backlightTap: CFMachPort?
 
     /// ⌥ + the ☀ brightness keys (F1/F2) set the keyboard backlight in 1/32 steps (⌥⇧ is left to macOS: fine screen brightness). This Mac has
@@ -8751,7 +8786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
         // ⌥⇧ + ☀ is macOS's own fine screen-brightness step: left alone.
         guard mods.contains(.option), !mods.contains(.command), !mods.contains(.control), !mods.contains(.shift),
-              keyboardLightKeys else { return false }
+              keyboardLightKeys, backlightReady else { return false }
         if (e.data1 & 0xFF00) >> 8 == 0xA {                          // key down (and its repeats)
             let step = 1.0 / 32
             changeBacklight(by: code == 2 ? step : -step)
@@ -8895,7 +8930,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshMusic() {
         let _u = Usage.begin("showMusic"); defer { Usage.end(_u) }
         musicRefreshes += 1
-        guard model.showMusic else { model.nowPlaying = nil; return }
+        // Show music off: the song is still read (no artwork) while a pause feature needs to know it.
+        guard model.showMusic || pauseOnDisconnect || pauseForOtherAudio else { model.nowPlaying = nil; return }
+        media.wantsArtwork = model.showMusic
         guard Date() > fakeMusicUntil else { return }     // ./test.sh samplemusic is showing
         if media.onSwitched == nil {
             media.onSwitched = { [weak self] started, others in
@@ -8915,6 +8952,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         media.poll { [weak self] np, art in
             guard let self else { return }
+            // Switched off while this was being asked: the answer is dropped, not shown or kept.
+            guard self.model.showMusic || self.pauseOnDisconnect || self.pauseForOtherAudio else { self.model.nowPlaying = nil; return }
             if self.model.nowPlaying != np, !Self.sameShown(self.model.nowPlaying, np) { self.model.nowPlaying = np }
             self.updateAudioTap()
             if let art {
@@ -10248,7 +10287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// bars wind down in the last 2.5 s of a song and start again as soon as the next one begins
     /// (checked twice a second, so within half a second).
     private func updateResting() {
-        if !liveBars, let np = model.nowPlaying, np.isPlaying, np.duration > 0 {
+        if !liveBars, model.showMusic, let np = model.nowPlaying, np.isPlaying, np.duration > 0 {
             let pos = np.livePosition(at: Date())
             // Silent on purpose too: the Mac muted / at 0, or the player's own volume at 0.
             restTick += 1
