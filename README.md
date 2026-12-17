@@ -169,18 +169,13 @@ A right-click on the island does nothing: Clear History is 🗑 beside 📋 on t
 
 ### Turned it off? Turn it back on
 
-**Turn Off…** in the settings window keeps it off, even after restarting the Mac, until you turn it on again in **Terminal**, from the Island folder you downloaded:
+**Turn Off…** in the settings window keeps it off, even after restarting the Mac, until you turn it on again. In **Terminal**:
 
 ```bash
-./enable.sh
+~/Library/Application\ Support/Island.noindex/island on
 ```
 
-It appears straight away and starts at every login again. If the project folder is ever gone, these two commands do the same:
-
-```bash
-launchctl enable gui/$(id -u)/local.island.notch
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.island.notch.plist
-```
+(or `./enable.sh` in the Island folder, or `island on` with the alias from Install). It appears straight away and starts at every login again.
 
 To turn it off from Terminal instead: `./disable.sh` in the same folder (nothing is deleted).
 

@@ -7385,7 +7385,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if code != 404 && code != 422 { d.set(Date().timeIntervalSince1970 - 23 * 3600, forKey: "updateCheckedAt") }
                 return
             }
-            guard ahead > 0 else { return }
+            // Only a change to the app's own code is an update: a README or test-script commit isn't.
+            let changed = (json["files"] as? [[String: Any]] ?? []).compactMap { $0["filename"] as? String }
+            let appFiles: Set<String> = ["main.swift", "nowplaying-helper.swift", "brave-host.swift", "Info.plist"]
+            guard ahead > 0, changed.contains(where: appFiles.contains) else { return }
             DispatchQueue.main.async {
                 guard let self, self.allows("alertUpdate") else { return }
                 self.showWhenFree(Notice(symbol: "arrow.down.circle.fill", tint: .blue, title: "Island", subtitle: "",
