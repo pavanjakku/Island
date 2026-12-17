@@ -40,6 +40,8 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 - Apple's free **Command Line Tools**, to build it (no full Xcode needed). Check with `xcode-select -p`; if that prints an error, install them with `xcode-select --install` and click Install.
 - Nothing else: no Homebrew, no third-party code. Everything is built from the source in this repository on your own Mac.
 
+**Why you build it instead of downloading an app:** macOS checks every app downloaded from the internet (this check is called Gatekeeper). An app passes only if it's signed with a certificate from Apple and Apple has scanned it for malware (notarized), which needs a paid Apple Developer account (US$99 a year). Island has neither, so a downloaded `Island.app` would get *"Island" can't be opened because Apple cannot check it for malicious software*. An app you build on your own Mac was never downloaded, so macOS doesn't check it and there's no warning. That's also true if you get this project with **Download ZIP**: only the source files are marked as downloaded, never the app `build.sh` makes from them.
+
 ## Install, step by step
 
 1. Open **Terminal** (Applications → Utilities → Terminal).
@@ -52,7 +54,7 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
    git clone https://github.com/pavanjakku/Island.git
    cd Island
    ```
-   (No git? On this repository's GitHub page click **Code → Download ZIP**, double-click the zip, then `cd` into the unzipped folder.)
+   (No git? On this repository's GitHub page click **Code → Download ZIP**, double-click the zip, then `cd` into the unzipped folder, for example `cd ~/Downloads/Island-main`.)
 4. Build and install it:
    ```bash
    ./build.sh
