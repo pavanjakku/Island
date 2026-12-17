@@ -1,6 +1,5 @@
 #!/bin/zsh
-# Builds Island from main.swift and installs it as a background service (LaunchAgent), like NetSpeed.
-# (A downloaded copy is installed by install.sh alone; ./release.sh makes that download.)
+# Builds Island and installs it as a background service (LaunchAgent), like NetSpeed.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -45,9 +44,58 @@ sign_app build/Island.app/Contents/Resources/libisland-nowplaying.dylib
 sign_app build/Island.app
 sign_app build/island-brave-host
 
-cp island claude-hook uninstall.sh build/
-# NO_INSTALL=1 ./build.sh: built in build/ only (./release.sh packs it). Otherwise installed, with the
-# same steps a downloaded copy uses: see install.sh.
-if [[ -n ${NO_INSTALL:-} ]]; then echo "Built in build/ (not installed)"; exit 0; fi
-./install.sh build
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+mkdir -p "$DEST" "$HOME/Library/LaunchAgents"
+rm -rf "$APP"
+cp -R build/Island.app "$APP"
+cp island "$DEST/island"   # the island command for Shortcuts/Terminal
+cp claude-hook "$DEST/claude-hook"   # Claude Code hooks call this (see README)
+cp build/island-brave-host "$DEST/island-brave-host"
+# Tell Brave where that link is, and that only the Island for YouTube Music extension may start it
+# (only if Brave has been used on this Mac). Brave 1.85 on macOS looks in Google Chrome's folder for
+# these files, older Brave versions in its own folder, so the file goes in both.
+if [[ -d "$HOME/Library/Application Support/BraveSoftware/Brave-Browser" ]]; then
+for hosts in "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts" \
+             "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"; do
+mkdir -p "$hosts"
+cat > "$hosts/local.island.ytmusic.json" <<HOST
+{
+  "name": "local.island.ytmusic",
+  "description": "Island for YouTube Music",
+  "path": "$DEST/island-brave-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://pkanaccebgnbikelfonphfdbabmnkfci/"]
+}
+HOST
+done
+fi
 rm -rf build
+
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$APP/Contents/MacOS/Island</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>      <!-- if it ever crashes at launch, retry every 30 s, not every 10 -->
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+EOF
+
+launchctl enable "$DOMAIN/$LABEL"
+launchctl bootstrap "$DOMAIN" "$PLIST"
+echo "Installed and started $LABEL"

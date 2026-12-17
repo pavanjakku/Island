@@ -34,49 +34,13 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 - **Looks after itself:** restarts itself if it ever freezes, says so once after a crash, and **Report a problem** opens a filled-in GitHub issue for you to read and send.
 - **Light:** about 0.4% CPU idle and ~2.5% while music plays (of one core, as Activity Monitor shows it), ~55 MB of memory. Built only with Apple's frameworks (SwiftUI, AppKit, Core Animation, Core Audio), one source file.
 
-## Install
-
-On a Mac with **macOS 26 Tahoe or later** (Apple chip or Intel). Both ways install the ready-made app kept in this repository (`app/`), as you, with no admin password. Island starts at once and at every login. Nothing to build.
-
-**In one line:** open **Terminal** and paste:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/pavanjakku/Island/main/get.sh | zsh
-```
-
-[get.sh](get.sh) is a few lines you can read first: it downloads this repository as a ZIP and runs its `install.sh`.
-
-**Or download the ZIP yourself:**
-1. On this page click **Code → Download ZIP**, then double-click the downloaded `Island-main.zip`.
-2. Open **Terminal**, type `zsh ` (with a space), drag `install.sh` from the `Island-main` folder onto the Terminal window, and press Return.
-
-Island isn't signed by Apple (that needs a paid Apple Developer account), so double-clicking `Island.app` itself would get macOS's "can't be checked" warning. Installing with `install.sh` avoids that: it clears the download mark on the copy it installs.
-
-When you first play music, macOS asks to let Island read Spotify or Music and the sound for the bars. **Settings → Permissions** shows each permission, with a **Fix** button for anything that's off.
-
-To turn Island off or on again, or remove it completely:
-
-```bash
-~/Library/Application\ Support/Island.noindex/island off
-```
-
-```bash
-~/Library/Application\ Support/Island.noindex/island on
-```
-
-```bash
-zsh ~/Library/Application\ Support/Island.noindex/uninstall.sh
-```
-
-## Build it yourself
-
-### Requirements
+## Requirements
 
 - A Mac with **macOS 26 Tahoe or later**: Apple chip (M1 and newer) or Intel. One universal app runs on both.
 - Apple's free **Command Line Tools**, to build it (no full Xcode needed). Check with `xcode-select -p`; if that prints an error, install them with `xcode-select --install` and click Install.
 - Nothing else: no Homebrew, no third-party code. Everything is built from the source in this repository on your own Mac.
 
-### Build and install, step by step
+## Install, step by step
 
 1. Open **Terminal** (Applications → Utilities → Terminal).
 2. Make sure the Command Line Tools are there (see Requirements):
@@ -394,7 +358,6 @@ You need a GitHub account to send it.
 
 ```bash
 ./build.sh      # rebuild + restart after editing main.swift
-./release.sh    # rebuild app/, the ready-made copy that Download ZIP and get.sh install (after committing code)
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely
