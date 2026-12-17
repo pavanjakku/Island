@@ -29,18 +29,54 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 - **Live activities:** downloads, file copies and backups, device batteries (AirPods and case, keyboards, controllers), your own activities from the `island` command, and Claude Code's "Done / Needs You".
 - **Alerts:** charging, low battery, headphones, screens and iPads, drives and SD cards (and "Not Ejected"), low storage, Wi-Fi/offline, the Mac running hot, new apps installed.
 - **Keyboard light keys:** ⌥ + ☀ set the keyboard backlight on MacBooks without backlight keys.
-- **Settings window:** five pages (Music, Activities, Alerts, Clipboard, General), none of which scrolls. Alerts are sorted into tabs (Power, Connections, System, Apps), each with a preview button. With **Measure costs** on, the window shows what Island and each feature costs your Mac while it's open (see [Settings](#settings)).
+- **Settings window:** six pages (Music, Activities, Alerts, Clipboard, General, Permissions), none of which scrolls. **Permissions** shows what macOS lets Island do, with a Fix button for anything that's off. Alerts are sorted into tabs (Power, Connections, System, Apps), each with a preview button. With **Measure costs** on, the window shows what Island and each feature costs your Mac while it's open (see [Settings](#settings)).
 - **Private by design:** hidden from screen sharing and screenshots, the clipboard kept in memory only, nothing recorded, stores nothing on disk except your settings (see [Security and privacy](#security-and-privacy)); follows Reduce Motion, light/dark and icon style.
 - **Looks after itself:** restarts itself if it ever freezes, says so once after a crash, and **Report a problem** opens a filled-in GitHub issue for you to read and send.
 - **Light:** about 0.4% CPU idle and ~2.5% while music plays (of one core, as Activity Monitor shows it), ~55 MB of memory. Built only with Apple's frameworks (SwiftUI, AppKit, Core Animation, Core Audio), one source file.
 
-## Requirements
+## Install
+
+On a Mac with **macOS 26 Tahoe or later** (Apple chip or Intel). Both ways install the ready-made app kept in this repository (`app/`), as you, with no admin password. Island starts at once and at every login. Nothing to build.
+
+**In one line:** open **Terminal** and paste:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pavanjakku/Island/main/get.sh | zsh
+```
+
+[get.sh](get.sh) is a few lines you can read first: it downloads this repository as a ZIP and runs its `install.sh`.
+
+**Or download the ZIP yourself:**
+1. On this page click **Code → Download ZIP**, then double-click the downloaded `Island-main.zip`.
+2. Open **Terminal**, type `zsh ` (with a space), drag `install.sh` from the `Island-main` folder onto the Terminal window, and press Return.
+
+Island isn't signed by Apple (that needs a paid Apple Developer account), so double-clicking `Island.app` itself would get macOS's "can't be checked" warning. Installing with `install.sh` avoids that: it clears the download mark on the copy it installs.
+
+When you first play music, macOS asks to let Island read Spotify or Music and the sound for the bars. **Settings → Permissions** shows each permission, with a **Fix** button for anything that's off.
+
+To turn Island off or on again, or remove it completely:
+
+```bash
+~/Library/Application\ Support/Island.noindex/island off
+```
+
+```bash
+~/Library/Application\ Support/Island.noindex/island on
+```
+
+```bash
+zsh ~/Library/Application\ Support/Island.noindex/uninstall.sh
+```
+
+## Build it yourself
+
+### Requirements
 
 - A Mac with **macOS 26 Tahoe or later**: Apple chip (M1 and newer) or Intel. One universal app runs on both.
 - Apple's free **Command Line Tools**, to build it (no full Xcode needed). Check with `xcode-select -p`; if that prints an error, install them with `xcode-select --install` and click Install.
 - Nothing else: no Homebrew, no third-party code. Everything is built from the source in this repository on your own Mac.
 
-## Install, step by step
+### Build and install, step by step
 
 1. Open **Terminal** (Applications → Utilities → Terminal).
 2. Make sure the Command Line Tools are there (see Requirements):
@@ -163,7 +199,7 @@ Know these before you install.
 
 A right-click on the island does nothing: Clear History is 🗑 beside 📋 on the clipboard page; settings are the ⚙︎ button beside Siri. (A right-click Clear History menu was dropped for the 🗑 button.) Turning Live Music Bars off in the settings window stops listening to the music (bars loop a lively idle animation instead); the video check below still works.
 
-**Settings** (the ⚙︎ button beside Siri in the open island, or `island settings` in Terminal) opens Island's own settings window, in five pages chosen from its toolbar; each page fits the screen without scrolling. Every change is used at once. **Music** — Show music, Live music bars, Song ring (the progress ring round the closed island's artwork; off: the plain artwork, in the same place), Peek after (0.5 / 1 / 1.5 / 2 s), Pause when headphones go, Pause for other sound. **Activities** — Downloads, Copies and backups, Device batteries (the ring beside Siri; off also stops reading the batteries). **Alerts** — All alerts (off: none of them show; the single switches fade and keep their own choice), Alert time (Normal / 2 s / 4 s longer, for alerts of 3 s or more), then one switch each, with a ▶ that shows that alert on the island now (sample values, your own where Island knows them; it works even when that alert is off): Charging (charger in/out, Charged, Full In, Charging Paused, Low Power Mode), Low battery (warns at 20, 10, 5% / 30, 15, 5% / 15, 5% / 10, 5%), Headphones, Screens, Drives, Storage (warns under 10 / 20 / 50 / 5 GB, red under 3 / 5 / 10 / 1 GB; a drive under 100 GB still by share, 10% / 3%), Network, Mac running hot, New apps, Claude Code (and `island alert`). **Clipboard** — Keep (4 / 6 / 8 / 10 copies; 8 unless changed; pinned ones are extra), Shortcut (⌥V / ⌃⌥V / ⌥⇧V / ⌃⌘V / Off), Forget copies after (15 min / 1 h / 8 h), Clear History (asks first); then four switches, all on unless turned off: Type to filter (off: the list ⌥V opens takes no keys, it just shows), Screenshots (off: saved screenshots stay where macOS put them and don't join the list or the clipboard), Clean links (off: links are kept exactly as copied), Pasted alert (off: ⌘V in other apps isn't watched at all, so no "Pasted"; clicking a row still pastes and says so). **General** — Close the open island (after the pointer leaves it: 0.5 / 1 / 2 / 3 s, Only on a click outside, or Custom… — type any time from 0.2 to 3 s; 0.5 s unless changed; a click outside always closes it), Keyboard light keys (off: ⌥ + ☀ opens Displays settings again, as macOS does), Hide from screen sharing (the window itself too), Reset… (asks first; every setting back to how Island started, copies kept), Turn Off… (asks first). In each menu the choice Island starts with is marked (Default). Every switch is on unless you turn it off, so Island behaves as before until you do; an alert turned off is simply not shown (what it keeps track of, like a drive's free space, carries on, so turning it back on doesn't bring a burst of old alerts). The open window follows a change made another way (Terminal, Reset) at once. **Follow Focus** (holding alerts back during Do Not Disturb) was looked at and left out: macOS lets only apps with an Apple-granted permission see whether a Focus is on (the Focus service refused Island's question, its files are locked, and the menu bar's Focus icon isn't readable). Close it with its close button (Island never becomes the front app, so Esc and ⌘W go to the app you're in); Island keeps running. (An add-on page in System Settings was tried first and dropped: macOS 27 shows such pages only on the first visit after Settings opens and blank on every return.)
+**Settings** (the ⚙︎ button beside Siri in the open island, or `island settings` in Terminal) opens Island's own settings window, in six pages chosen from its toolbar; each page fits the screen without scrolling. Every change is used at once. **Music** — Show music, Live music bars, Song ring (the progress ring round the closed island's artwork; off: the plain artwork, in the same place), Peek after (0.5 / 1 / 1.5 / 2 s), Pause when headphones go, Pause for other sound. **Activities** — Downloads, Copies and backups, Device batteries (the ring beside Siri; off also stops reading the batteries). **Alerts** — All alerts (off: none of them show; the single switches fade and keep their own choice), Alert time (Normal / 2 s / 4 s longer, for alerts of 3 s or more), then one switch each, with a ▶ that shows that alert on the island now (sample values, your own where Island knows them; it works even when that alert is off): Charging (charger in/out, Charged, Full In, Charging Paused, Low Power Mode), Low battery (warns at 20, 10, 5% / 30, 15, 5% / 15, 5% / 10, 5%), Headphones, Screens, Drives, Storage (warns under 10 / 20 / 50 / 5 GB, red under 3 / 5 / 10 / 1 GB; a drive under 100 GB still by share, 10% / 3%), Network, Mac running hot, New apps, Claude Code (and `island alert`). **Clipboard** — Keep (4 / 6 / 8 / 10 copies; 8 unless changed; pinned ones are extra), Shortcut (⌥V / ⌃⌥V / ⌥⇧V / ⌃⌘V / Off), Forget copies after (15 min / 1 h / 8 h), Clear History (asks first); then four switches, all on unless turned off: Type to filter (off: the list ⌥V opens takes no keys, it just shows), Screenshots (off: saved screenshots stay where macOS put them and don't join the list or the clipboard), Clean links (off: links are kept exactly as copied), Pasted alert (off: ⌘V in other apps isn't watched at all, so no "Pasted"; clicking a row still pastes and says so). **General** — Close the open island (after the pointer leaves it: 0.5 / 1 / 2 / 3 s, Only on a click outside, or Custom… — type any time from 0.2 to 3 s; 0.5 s unless changed; a click outside always closes it), Keyboard light keys (off: ⌥ + ☀ opens Displays settings again, as macOS does), Hide from screen sharing (the window itself too), Reset… (asks first; every setting back to how Island started, copies kept), Turn Off… (asks first). **Permissions** — Accessibility, Location, System audio, and Automation for Spotify and Music: what each is for, whether it's on, and a Fix button that opens the right place in System Settings when one is off. In each menu the choice Island starts with is marked (Default). Every switch is on unless you turn it off, so Island behaves as before until you do; an alert turned off is simply not shown (what it keeps track of, like a drive's free space, carries on, so turning it back on doesn't bring a burst of old alerts). The open window follows a change made another way (Terminal, Reset) at once. **Follow Focus** (holding alerts back during Do Not Disturb) was looked at and left out: macOS lets only apps with an Apple-granted permission see whether a Focus is on (the Focus service refused Island's question, its files are locked, and the menu bar's Focus icon isn't readable). Close it with its close button (Island never becomes the front app, so Esc and ⌘W go to the app you're in); Island keeps running. (An add-on page in System Settings was tried first and dropped: macOS 27 shows such pages only on the first visit after Settings opens and blank on every return.)
 
 ### Turned it off? Turn it back on
 
@@ -257,7 +293,7 @@ Open it from ⚙ in the open island, or type `island settings` in Terminal. Ever
 | Measure costs | While Settings is open: Island's CPU and memory in the window's title (e.g. "3.0% of one core · 57 MB"), and what each feature costs; Measure costs shows its own cost too (about 0.3%). CPU is a share of one core, as in Activity Monitor. Off: nothing is measured. |
 | Report a problem | Opens a filled-in report on Island's GitHub page. You read it and send it. |
 | Reset settings | Every setting back to how Island started. Copies are kept. |
-| Turn off Island | Stops it now and at every login. To turn it on again, type `island on` in Terminal. |
+| Turn off Island | Stops it now and at every login. To turn it on again: `~/Library/Application\ Support/Island.noindex/island on` in Terminal (or `island on` with the alias from Install). |
 
 The window is built for being left open: its switches and page buttons are drawn by Island itself (cheaper than macOS's own, which animate on every page change), all pages stay loaded so changing page costs only a few milliseconds, and measuring stops the moment you close it. Full Keyboard Access works too: Tab reaches every switch, page button and alert tab, and Space flips it.
 
@@ -358,6 +394,7 @@ You need a GitHub account to send it.
 
 ```bash
 ./build.sh      # rebuild + restart after editing main.swift
+./release.sh    # rebuild app/, the ready-made copy that Download ZIP and get.sh install (after committing code)
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely

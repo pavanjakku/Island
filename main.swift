@@ -1125,7 +1125,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         section(general, nil, [
             row("Report a problem", "Opens a filled-in report on Island's GitHub page. You read it and send it.", [report]),
             row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
-            row("Turn off Island", "Stops it now and at every login. To turn it on, type island on in Terminal.", [off]),
+            row("Turn off Island", "Stops it now and at every login. It says how to turn it on again.", [off]),
         ])
 
         for c in [showMusic, liveBars, songRing, keyboardKeys, hideSharing, hideMirrored, lockAlerts] as [NSControl] {
@@ -1594,7 +1594,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         guard let w = window else { return }
         let ask = NSAlert()
         ask.messageText = "Turn off Island?"
-        ask.informativeText = "It stops now and stays off at every login until you turn it on again: island on in Terminal, or enable.sh in the Island project. Nothing is deleted."
+        ask.informativeText = "It stops now and stays off at every login. Nothing is deleted. To turn it on again, type this in Terminal:\n\n~/Library/Application\\ Support/Island.noindex/island on"
         ask.addButton(withTitle: "Turn Off")
         ask.addButton(withTitle: "Cancel")
         ask.beginSheetModal(for: w) { [weak self] r in
@@ -7384,7 +7384,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if code != 404 && code != 422 { d.set(Date().timeIntervalSince1970 - 23 * 3600, forKey: "updateCheckedAt") }
                 return
             }
-            guard ahead > 0 else { return }
+            // A newer Island to install: the code changed and the ready-made app in app/ was rebuilt from it
+            // (the app's own commit, right after the code it was built from, isn't an update by itself).
+            let names = (json["files"] as? [[String: Any]] ?? []).compactMap { $0["filename"] as? String }
+            let codeFiles: Set<String> = ["main.swift", "nowplaying-helper.swift", "brave-host.swift", "Info.plist"]
+            guard ahead > 0, names.contains(where: codeFiles.contains), names.contains(where: { $0.hasPrefix("app/") }) else { return }
             DispatchQueue.main.async {
                 guard let self, self.allows("alertUpdate") else { return }
                 self.showWhenFree(Notice(symbol: "arrow.down.circle.fill", tint: .blue, title: "Island", subtitle: "",
