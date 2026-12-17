@@ -16,6 +16,7 @@ LABEL=local.island.notch
 DOMAIN="gui/$(id -u)"
 case $1 in
   on)
+    [[ -f "$HOME/Library/LaunchAgents/$LABEL.plist" ]] || { echo "Island isn't installed: run ./build.sh in the Island folder."; exit 1; }
     launchctl enable "$DOMAIN/$LABEL"
     launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/$LABEL.plist" 2>/dev/null || true
     launchctl kickstart "$DOMAIN/$LABEL" && echo "Island is on." ; exit ;;

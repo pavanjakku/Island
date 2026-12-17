@@ -2043,6 +2043,7 @@ struct IslandView: View {
         // A drawn notch would cover the top of a full-screen app: nothing shows until there's news.
         .opacity(m.drawnHidden ? 0 : 1)
         .animation(springy, value: state)
+        .animation(springy, value: m.primary)      // download → music: both "compact", different widths
         .animation(springy, value: m.notice)
         .animation(springy, value: m.noticeClosing)
         .animation(springy, value: m.lifted)
