@@ -16,6 +16,9 @@ cp Info.plist build/Island.app/Contents/Info.plist
 if BUILD=$(git rev-parse --short HEAD 2>/dev/null); then
   git diff --quiet HEAD -- main.swift nowplaying-helper.swift 2>/dev/null || BUILD="$BUILD-changes"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" build/Island.app/Contents/Info.plist
+elif [[ $(head -1 VERSION 2>/dev/null) =~ '^[0-9a-f]{7,40}$' ]]; then
+  # Downloaded as a ZIP from GitHub: GitHub writes the commit into VERSION (see .gitattributes).
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(head -1 VERSION)" build/Island.app/Contents/Info.plist
 fi
 # Where this project is, for Settings → Run tests (it runs tests/check.sh from here).
 /usr/libexec/PlistBuddy -c "Add :IslandProjectFolder string $PWD" build/Island.app/Contents/Info.plist || true

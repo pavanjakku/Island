@@ -826,7 +826,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ("chargerWatts", "Charger power", "Charging also says how strong the charger is: 62% · 96 W."),
         ("alertAccessibility", "Accessibility off", "When Island loses its Accessibility permission (⌥V typing, paste, keyboard light stop). Click to fix it."),
         ("alertUpdate", "Island updates", "Once a day, asks GitHub whether a newer Island is out. Click to open its page."),
-        ("autoUpdate", "Auto update", "When a newer Island is out, gets it from GitHub and builds it in the background, then restarts. Only if the Island folder has no changes of your own."),
+        ("autoUpdate", "Auto update", "When a newer Island is out, gets it from GitHub (git or ZIP) and builds it in the background, then restarts. Only if the Island folder has no changes of your own."),
         ("clipCopyText", "Copy text from pictures", "Pictures in the list get a Copy Text button. macOS reads the text on your Mac."),
         ("selfCheck", "Self-check", "Every 6 hours and after waking, Island restarts its shortcut, key watchers and background work if any stopped."),
         ("alertPower", "Charging", "Charger in or out, Charged, Full In, Paused, Low Power Mode."),
@@ -7590,40 +7590,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }.resume()
     }
 
-    /// Settings: Auto update. In the folder Island was built from: get GitHub's newer code and build it
-    /// (build.sh installs it and restarts Island). Only on main with no changes of your own, and only as a
-    /// fast-forward, so nothing of yours is touched. It runs as its own short launchd job, because build.sh
-    /// stops Island, which would stop anything Island itself started. False: it can't, so the alert shows.
+    /// Settings: Auto update. update.sh from the folder Island was built from (a git clone or a ZIP from
+    /// GitHub) gets the newer code and runs build.sh, which installs it and restarts Island. It runs as its
+    /// own short launchd job, because build.sh stops Island, which would stop anything Island started.
+    /// False: it can't start, so the alert shows instead.
     private var updateStartedAt = Date.distantPast
     private func startUpdate() -> Bool {
         // One at a time: starting again would stop a build that's under way (and could leave it half installed).
         if Date().timeIntervalSince(updateStartedAt) < 600 { return true }
         let folder = Bundle.main.infoDictionary?["IslandProjectFolder"] as? String ?? ""
+        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "").replacingOccurrences(of: "-changes", with: "")
         let fm = FileManager.default
-        guard !folder.isEmpty, fm.isExecutableFile(atPath: folder + "/build.sh"), fm.fileExists(atPath: folder + "/.git") else { return false }
-        let base = NSHomeDirectory() + "/Library/Application Support/Island.noindex"
-        let log = base + "/update.log"
+        guard !folder.isEmpty, fm.isExecutableFile(atPath: folder + "/build.sh"), fm.fileExists(atPath: folder + "/update.sh") else { return false }
+        let log = NSHomeDirectory() + "/Library/Application Support/Island.noindex/update.log"
         try? fm.removeItem(atPath: log)
-        let q = { (p: String) in "'" + p.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let label = "local.island.update"
-        let script = """
-        #!/bin/zsh
-        cd \(q(folder)) || { echo "status=fail no folder" >> \(q(log)); exit 0; }
-        {
-          date
-          if [[ $(git branch --show-current) != main ]]; then echo "status=fail not on main"
-          elif [[ -n $(git status --porcelain --untracked-files=no) ]]; then echo "status=fail changes of your own"
-          elif git fetch -q https://github.com/\(ProblemReport.repo).git main && git merge -q --ff-only FETCH_HEAD && ./build.sh; then echo "status=ok"
-          else echo "status=fail build"; fi
-        } >> \(q(log)) 2>&1
-        launchctl bootout gui/$(id -u)/\(label) 2>/dev/null
-        """
+        // A copy outside the folder: a ZIP update replaces the folder while the script runs.
         let tmp = fm.temporaryDirectory
         let scriptURL = tmp.appendingPathComponent("island-update.sh"), plistURL = tmp.appendingPathComponent("\(label).plist")
-        let plist: [String: Any] = ["Label": label, "ProgramArguments": ["/bin/zsh", scriptURL.path], "RunAtLoad": true]
+        let plist: [String: Any] = ["Label": label, "RunAtLoad": true,
+                                    "ProgramArguments": ["/bin/zsh", scriptURL.path, folder, ProblemReport.repo, build, log, label]]
         do {
-            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+            try? fm.removeItem(at: scriptURL)
+            try fm.copyItem(atPath: folder + "/update.sh", toPath: scriptURL.path)
             try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: plistURL)
         } catch { return false }
         func launchctl(_ args: [String]) -> Int32 {
