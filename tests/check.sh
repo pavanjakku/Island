@@ -36,7 +36,7 @@ remember() {   # remember <key>: its value now ("" = never set, so the default)
   SAVED+=("$k=$v")
 }
 # Switches that start off when never set (every other switch starts on).
-OFF_BY_DEFAULT=(hideWhenMirrored alertsOnLockScreen chargerWatts lighterBars alertUpdate clipCopyText selfCheck)
+OFF_BY_DEFAULT=(hideWhenMirrored alertsOnLockScreen chargerWatts lighterBars alertUpdate autoUpdate clipCopyText selfCheck)
 restore() {
   local unset=()
   for kv in "${SAVED[@]}"; do

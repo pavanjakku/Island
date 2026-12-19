@@ -244,17 +244,27 @@ Open it from ⚙ in the open island, or type `island settings` in Terminal. Ever
 | Pasted alert | ⌘V in any app shows Pasted and where it went. |
 | Clipboard history | Clear: removes every copy, pinned ones too. |
 
-**General**
+**General** (in tabs, like Alerts)
+| Tab | Setting | What it does |
+|---|---|---|
+| Behaviour | Close the open island | How long after the pointer leaves. A click outside always closes it. |
+| Behaviour | Keyboard light keys | ⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings. |
+| Upkeep | Measure costs | While Settings is open: Island's CPU and memory in the window's title (e.g. "3.0% of one core · 57 MB"), and what each feature costs; Measure costs shows its own cost too (about 0.3%). CPU is a share of one core, as in Activity Monitor. Off: nothing is measured. |
+| Upkeep | Self-check | Every 6 hours and after waking, Island restarts its shortcut, key watchers and background work if any stopped. |
+| Testing | Run tests | Opens Terminal and runs `tests/check.sh` from the folder Island was built in (see Testing). |
+| Testing | Quick tests | Run tests does the quick run (no screen recording check, about 1 minute). Off unless turned on. |
+| Updates | Check for update | Asks GitHub now whether a newer Island is out; the island says Up to Date, Update (click for its page) or Can't Check. |
+| Updates | Auto update | Off unless turned on. When a newer Island is out (checked once a day), it gets GitHub's code into the folder Island was built from and runs `./build.sh` in the background, which restarts Island. Only on `main`, with no changes of your own and nothing to merge; otherwise the island says Update Failed and nothing is touched. Progress in `~/Library/Application Support/Island.noindex/update.log`. |
+| Help | Report a problem | Opens a filled-in report on Island's GitHub page. You read it and send it. |
+| Help | Reset settings | Every setting back to how Island started. Copies are kept. |
+| Help | Turn off Island | Stops it now and at every login. To turn it on again: `~/Library/Application\ Support/Island.noindex/island on` in Terminal (or `island on` with the alias from Install). |
+
+**Privacy**
 | Setting | What it does |
 |---|---|
-| Close the open island | How long after the pointer leaves. A click outside always closes it. |
-| Keyboard light keys | ⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings. |
 | Hide from screen sharing | Others in a call, and your screenshots, see the plain notch. |
 | Hide while mirrored | Gone while your screen is mirrored to an iPad, TV or monitor, on the Mac too. |
-| Measure costs | While Settings is open: Island's CPU and memory in the window's title (e.g. "3.0% of one core · 57 MB"), and what each feature costs; Measure costs shows its own cost too (about 0.3%). CPU is a share of one core, as in Activity Monitor. Off: nothing is measured. |
-| Report a problem | Opens a filled-in report on Island's GitHub page. You read it and send it. |
-| Reset settings | Every setting back to how Island started. Copies are kept. |
-| Turn off Island | Stops it now and at every login. To turn it on again: `~/Library/Application\ Support/Island.noindex/island on` in Terminal (or `island on` with the alias from Install). |
+| Alerts on the lock screen | Network and battery alerts show over the lock screen; nothing there can be clicked. Off unless turned on. |
 
 The window is built for being left open: its switches and page buttons are drawn by Island itself (cheaper than macOS's own, which animate on every page change), all pages stay loaded so changing page costs only a few milliseconds, and measuring stops the moment you close it. Full Keyboard Access works too: Tab reaches every switch, page button and alert tab, and Space flips it.
 

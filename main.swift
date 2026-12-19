@@ -781,6 +781,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     ]
     private var alertGroups: [NSView] = []
     private var alertTabs: SegmentBar?
+    private var generalGroups: [NSView] = []
+    private var generalTabs: SegmentBar?
+    func showGeneral(_ i: Int) {
+        guard i >= 0, i < generalGroups.count else { return }
+        generalTabs?.selected = i
+        for (j, g) in generalGroups.enumerated() where (j == i) == g.isHidden { g.isHidden = j != i }
+        refreshUsage()
+    }
     /// Shows the Alerts page's tab i (test hook "settings:alerts:<0-3>").
     func showAlerts(_ i: Int) {
         guard i >= 0, i < alertGroups.count else { return }
@@ -800,6 +808,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let reset = NSButton(title: "Reset…", target: nil, action: nil)
     private let report = NSButton(title: "Report…", target: nil, action: nil)
     private let runTests = NSButton(title: "Run…", target: nil, action: nil)
+    private let checkUpdate = NSButton(title: "Check Now", target: nil, action: nil)
     private let quickTests = LightSwitch()      // Run tests: the quick run (no screen recording check)
     private let off = NSButton(title: "Turn Off…", target: nil, action: nil)
 
@@ -817,6 +826,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ("chargerWatts", "Charger power", "Charging also says how strong the charger is: 62% · 96 W."),
         ("alertAccessibility", "Accessibility off", "When Island loses its Accessibility permission (⌥V typing, paste, keyboard light stop). Click to fix it."),
         ("alertUpdate", "Island updates", "Once a day, asks GitHub whether a newer Island is out. Click to open its page."),
+        ("autoUpdate", "Auto update", "When a newer Island is out, gets it from GitHub and builds it in the background, then restarts. Only if the Island folder has no changes of your own."),
         ("clipCopyText", "Copy text from pictures", "Pictures in the list get a Copy Text button. macOS reads the text on your Mac."),
         ("selfCheck", "Self-check", "Every 6 hours and after waking, Island restarts its shortcut, key watchers and background work if any stopped."),
         ("alertPower", "Charging", "Charger in or out, Charged, Full In, Paused, Low Power Mode."),
@@ -1118,20 +1128,38 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         section(clipboard, nil, ["clipTypeToFilter", "clipScreenshots", "clipCleanLinks", "clipPastedAlert", "clipCopyText"].map { flagRow($0) })
 
         let general = Page(title: "General", symbol: "gearshape")
-        section(general, nil, [
-            choiceRow("closeDelay", "Close the open island", "After the pointer leaves. A click outside always closes it."),
-        ])
-        section(general, nil, [
-            row("Keyboard light keys", "⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings.", [keyboardKeys], usageKey: "keyboardLightKeys"),
-        ])
-        section(general, nil, [flagRow("measureCosts"), flagRow("selfCheck")])
-        section(general, nil, [
-            row("Report a problem", "Opens a filled-in report on Island's GitHub page. You read it and send it.", [report]),
-            row("Run tests", "Checks Island in Terminal, about 2 minutes. Your settings are put back.", [runTests]),
-            row("Quick tests", "Run tests skips the screen recording check: about 1 minute.", [quickTests]),
-            row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
-            row("Turn off Island", "Stops it now and at every login. It says how to turn it on again.", [off]),
-        ])
+        // Like Alerts: one tab showing at a time.
+        let generalSets: [(String, [NSView])] = [
+            ("Behaviour", [
+                choiceRow("closeDelay", "Close the open island", "After the pointer leaves. A click outside always closes it."),
+                row("Keyboard light keys", "⌥ + ☀ keys set the keyboard backlight. Off: they open Displays settings.", [keyboardKeys], usageKey: "keyboardLightKeys"),
+            ]),
+            ("Upkeep", [flagRow("measureCosts"), flagRow("selfCheck")]),
+            ("Testing", [
+                row("Run tests", "Checks Island in Terminal, about 2 minutes. Your settings are put back.", [runTests]),
+                row("Quick tests", "Run tests skips the screen recording check: about 1 minute.", [quickTests]),
+            ]),
+            ("Updates", [
+                row("Check for update", "Asks GitHub now whether a newer Island is out. The island shows the answer.", [checkUpdate]),
+                flagRow("autoUpdate"),
+            ]),
+            ("Help", [
+                row("Report a problem", "Opens a filled-in report on Island's GitHub page. You read it and send it.", [report]),
+                row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
+                row("Turn off Island", "Stops it now and at every login. It says how to turn it on again.", [off]),
+            ]),
+        ]
+        let gTabs = SegmentBar(titles: generalSets.map(\.0))
+        general.stack.addArrangedSubview(gTabs)
+        gTabs.widthAnchor.constraint(equalToConstant: Self.width - 40).isActive = true
+        generalGroups = generalSets.map { set in
+            section(general, nil, set.1)
+            if let last = general.stack.arrangedSubviews.dropLast().last { general.stack.setCustomSpacing(12, after: last) }
+            return general.stack.arrangedSubviews.last!
+        }
+        for (j, g) in generalGroups.enumerated() { g.isHidden = j != 0 }
+        gTabs.onPick = { [weak self] i in self?.showGeneral(i) }
+        generalTabs = gTabs
 
         for c in [showMusic, liveBars, songRing, keyboardKeys, hideSharing, hideMirrored, lockAlerts, quickTests] as [NSControl] {
             c.target = self; c.action = #selector(changed(_:))
@@ -1140,6 +1168,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         reset.target = self; reset.action = #selector(askReset)
         report.target = self; report.action = #selector(openReport)
         runTests.target = self; runTests.action = #selector(openTests)
+        checkUpdate.target = self; checkUpdate.action = #selector(checkUpdateNow)
         off.target = self; off.action = #selector(askTurnOff)
 
         // Who else can see the island: calls and screenshots, a mirrored screen, the lock screen.
@@ -1616,6 +1645,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             NSWorkspace.shared.open(url)
         } catch { NSSound.beep() }
     }
+
+    @objc private func checkUpdateNow() { apply("checkUpdate=1") }
 
     @objc private func askReset() {
         guard let w = window else { return }
@@ -7406,7 +7437,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "alertAccessibility":
             n = Notice(symbol: "hand.raised.fill", tint: .orange, title: "Accessibility", subtitle: "", trailing: "Off", trailingTint: .orange, scrollsLong: true)
         case "alertUpdate":
-            n = Notice(symbol: "arrow.down.circle.fill", tint: .blue, title: "Island", subtitle: "", trailing: "Update", trailingTint: .blue)
+            n = Notice(symbol: "arrow.down.circle.fill", tint: .blue, title: "Island", subtitle: "", trailing: "Update", trailingTint: .blue,
+                       opensApp: "https://github.com/\(ProblemReport.repo)")      // a click opens Island's page, like the real one
         case "alertClaude":
             let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop").map { appIcon(atPath: $0.path) }
             n = Notice(symbol: "asterisk", tint: islandWhite, title: "Claude", subtitle: "", trailing: "Done", leadingIcon: icon, isAppAlert: true)
@@ -7505,16 +7537,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateAudioTap()
     }
 
-    /// Settings: Island updates. Once a day GitHub is asked how many commits Island's page has
-    /// beyond the one this copy was built from (only that commit's id is sent). A copy built from
-    /// code GitHub doesn't have (not pushed yet) says nothing.
-    private func checkForUpdate() {
-        guard allows("alertUpdate") else { return }
+    /// Settings: Island updates, Auto update, and General > Updates > Check Now. Once a day (or at once for
+    /// Check Now) GitHub is asked how many commits Island's page has beyond the one this copy was built
+    /// from (only that commit's id is sent). Only a change to the app's own code counts as an update.
+    private func checkForUpdate(manual: Bool = false) {
         let d = UserDefaults.standard
-        guard Date().timeIntervalSince1970 - d.double(forKey: "updateCheckedAt") > 24 * 3600 else { return }
+        let auto = d.bool(forKey: "autoUpdate")
+        guard manual || auto || allows("alertUpdate") else { return }
+        if !manual { guard Date().timeIntervalSince1970 - d.double(forKey: "updateCheckedAt") > 24 * 3600 else { return } }
+        func say(_ word: String, _ symbol: String, _ tint: Color, opens: String? = nil) {
+            DispatchQueue.main.async { [weak self] in
+                self?.show(Notice(symbol: symbol, tint: tint, title: "Island", subtitle: "", trailing: word, trailingTint: tint,
+                                  opensApp: opens), for: 3)
+            }
+        }
         let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "").replacingOccurrences(of: "-changes", with: "")
         guard build.count >= 7, build.allSatisfy(\.isHexDigit),
-              let url = URL(string: "https://api.github.com/repos/\(ProblemReport.repo)/compare/\(build)...main") else { return }
+              let url = URL(string: "https://api.github.com/repos/\(ProblemReport.repo)/compare/\(build)...main") else {
+            if manual { say("Can't Check", "exclamationmark.circle.fill", .gray) }
+            return
+        }
         d.set(Date().timeIntervalSince1970, forKey: "updateCheckedAt")
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
@@ -7523,22 +7565,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard let json = data.flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any],
                   let ahead = json["ahead_by"] as? Int else {
-                // Offline, or GitHub busy / limiting: asked again in an hour, not a day later. A build GitHub
-                // doesn't have (404: built from code not pushed) is an answer: the next day, as before.
-                if code != 404 && code != 422 { d.set(Date().timeIntervalSince1970 - 23 * 3600, forKey: "updateCheckedAt") }
+                // A build GitHub doesn't have (404: built from code not pushed yet) is newer than GitHub's.
+                if code == 404 || code == 422 { if manual { say("Up to Date", "checkmark.circle.fill", .green) }; return }
+                // Offline, or GitHub busy / limiting: asked again in an hour, not a day later.
+                d.set(Date().timeIntervalSince1970 - 23 * 3600, forKey: "updateCheckedAt")
+                if manual { say("Can't Check", "exclamationmark.circle.fill", .gray) }
                 return
             }
             // Only a change to the app's own code is an update: a README or test-script commit isn't.
             let changed = (json["files"] as? [[String: Any]] ?? []).compactMap { $0["filename"] as? String }
             let appFiles: Set<String> = ["main.swift", "nowplaying-helper.swift", "brave-host.swift", "Info.plist"]
-            guard ahead > 0, changed.contains(where: appFiles.contains) else { return }
+            guard ahead > 0, changed.contains(where: appFiles.contains) else {
+                if manual { say("Up to Date", "checkmark.circle.fill", .green) }
+                return
+            }
             DispatchQueue.main.async {
-                guard let self, self.allows("alertUpdate") else { return }
-                self.showWhenFree(Notice(symbol: "arrow.down.circle.fill", tint: .blue, title: "Island", subtitle: "",
-                                         trailing: "Update", trailingTint: .blue,
-                                         opensApp: "https://github.com/\(ProblemReport.repo)"), for: 5)
+                guard let self else { return }
+                if d.bool(forKey: "autoUpdate"), self.startUpdate() { return }
+                guard manual || self.allows("alertUpdate") else { return }
+                let n = Notice(symbol: "arrow.down.circle.fill", tint: .blue, title: "Island", subtitle: "",
+                               trailing: "Update", trailingTint: .blue, opensApp: "https://github.com/\(ProblemReport.repo)")
+                if manual { self.show(n, for: 5) } else { self.showWhenFree(n, for: 5) }
             }
         }.resume()
+    }
+
+    /// Settings: Auto update. In the folder Island was built from: get GitHub's newer code and build it
+    /// (build.sh installs it and restarts Island). Only on main with no changes of your own, and only as a
+    /// fast-forward, so nothing of yours is touched. It runs as its own short launchd job, because build.sh
+    /// stops Island, which would stop anything Island itself started. False: it can't, so the alert shows.
+    private var updateStartedAt = Date.distantPast
+    private func startUpdate() -> Bool {
+        // One at a time: starting again would stop a build that's under way (and could leave it half installed).
+        if Date().timeIntervalSince(updateStartedAt) < 600 { return true }
+        let folder = Bundle.main.infoDictionary?["IslandProjectFolder"] as? String ?? ""
+        let fm = FileManager.default
+        guard !folder.isEmpty, fm.isExecutableFile(atPath: folder + "/build.sh"), fm.fileExists(atPath: folder + "/.git") else { return false }
+        let base = NSHomeDirectory() + "/Library/Application Support/Island.noindex"
+        let log = base + "/update.log"
+        try? fm.removeItem(atPath: log)
+        let q = { (p: String) in "'" + p.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let label = "local.island.update"
+        let script = """
+        #!/bin/zsh
+        cd \(q(folder)) || { echo "status=fail no folder" >> \(q(log)); exit 0; }
+        {
+          date
+          if [[ $(git branch --show-current) != main ]]; then echo "status=fail not on main"
+          elif [[ -n $(git status --porcelain --untracked-files=no) ]]; then echo "status=fail changes of your own"
+          elif git fetch -q https://github.com/\(ProblemReport.repo).git main && git merge -q --ff-only FETCH_HEAD && ./build.sh; then echo "status=ok"
+          else echo "status=fail build"; fi
+        } >> \(q(log)) 2>&1
+        launchctl bootout gui/$(id -u)/\(label) 2>/dev/null
+        """
+        let tmp = fm.temporaryDirectory
+        let scriptURL = tmp.appendingPathComponent("island-update.sh"), plistURL = tmp.appendingPathComponent("\(label).plist")
+        let plist: [String: Any] = ["Label": label, "ProgramArguments": ["/bin/zsh", scriptURL.path], "RunAtLoad": true]
+        do {
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: plistURL)
+        } catch { return false }
+        func launchctl(_ args: [String]) -> Int32 {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/launchctl"); p.arguments = args
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            do { try p.run() } catch { return -1 }
+            p.waitUntilExit(); return p.terminationStatus
+        }
+        let domain = "gui/\(getuid())"
+        _ = launchctl(["bootout", "\(domain)/\(label)"])
+        guard launchctl(["bootstrap", domain, plistURL.path]) == 0 else { return false }
+        updateStartedAt = Date()
+        show(Notice(symbol: "arrow.triangle.2.circlepath", tint: .blue, title: "Island", subtitle: "", trailing: "Updating", trailingTint: .blue), for: 3)
+        watchUpdate(log: log, tries: 0)
+        return true
+    }
+
+    /// While an update runs: if it fails, say so (click opens Island's page). If it works, build.sh
+    /// restarts Island and this stops with it.
+    private func watchUpdate(log: String, tries: Int) {
+        guard tries < 120 else { return }                                    // 10 minutes
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self else { return }
+            let text = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
+            if text.contains("status=fail") {
+                self.updateStartedAt = .distantPast
+                self.show(Notice(symbol: "exclamationmark.circle.fill", tint: .orange, title: "Island", subtitle: "", trailing: "Update Failed",
+                                 trailingTint: .orange, opensApp: "https://github.com/\(ProblemReport.repo)"), for: 5)
+            } else if !text.contains("status=ok") { self.watchUpdate(log: log, tries: tries + 1) }
+        }
     }
 
     /// Settings: Copy text from pictures. macOS's own text recognition (Vision), on this Mac;
@@ -7641,7 +7756,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Extras added later start off; turned on in Settings. (Every other switch starts on.)
-        UserDefaults.standard.register(defaults: ["lighterBars": false, "chargerWatts": false, "alertUpdate": false,
+        UserDefaults.standard.register(defaults: ["lighterBars": false, "chargerWatts": false, "alertUpdate": false, "autoUpdate": false,
                                                   "clipCopyText": false, "selfCheck": false])
         Motion.follow()
         clipsWatch = model.$clips.map(\.isEmpty).removeDuplicates().sink { [weak self] empty in
@@ -8940,12 +9055,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             previewAlert(k)
         case ("reset", "1"):
             resetSettings()
+        case ("checkUpdate", "1"):
+            checkForUpdate(manual: true)
         // (A `where` covers only the pattern just before it: both need one, or every "…=1" stops here.)
         case (let k, "1") where SettingsWindow.flagKeys.contains(k), (let k, "0") where SettingsWindow.flagKeys.contains(k):
             d.set(value == "1", forKey: k)
             updateBackgroundWork()
             if value == "1", k == "selfCheck" { selfCheck(force: true) }
-            if value == "1", k == "alertUpdate" { UserDefaults.standard.removeObject(forKey: "updateCheckedAt"); checkForUpdate() }
+            if value == "1", k == "alertUpdate" || k == "autoUpdate" { UserDefaults.standard.removeObject(forKey: "updateCheckedAt"); checkForUpdate() }
             switch k {
             case "showDevices":
                 model.showDevices = value == "1"
@@ -10784,6 +10901,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "settings:mid": settingsWindow.show(); settingsWindow.scrollTo(0.6)
         case _ where what.hasPrefix("settings:page:"): settingsWindow.show(page: Int(what.dropFirst(14)) ?? 0)   // 0 Music … 4 General, 5 Privacy, 6 Permissions
         case _ where what.hasPrefix("settings:alerts:"): settingsWindow.show(page: 2); settingsWindow.showAlerts(Int(what.dropFirst(16)) ?? 0)
+        case _ where what.hasPrefix("settings:general:"): settingsWindow.show(page: 4); settingsWindow.showGeneral(Int(what.dropFirst(17)) ?? 0)
         case _ where what.hasPrefix("setting:"): applySetting(String(what.dropFirst(8)))   // setting:<key>=<value>, as the settings window sends it
         case "freeze": Thread.sleep(forTimeInterval: 25)    // tests the watchdog: Island restarts itself
         case "reporturl":    // writes Island.noindex/report.txt: the Report a problem page's address
