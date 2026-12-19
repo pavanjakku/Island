@@ -27,14 +27,15 @@
   // read a COPY of the player's sound (captureStream): the music itself plays exactly as YouTube
   // Music plays it and never passes through anything of Island's. (1.2 routed the music through
   // Brave's audio engine to measure it; when Brave blocked that route the song played in silence.)
-  // An analyser reads each band's loudness, the same five bands Island measures. If the copy stays
+  // An analyser reads each band's loudness: the six ranges macOS's Now Playing bars use, as Island
+  // measures them (2048 samples, each range's magnitudes added up). If the copy stays
   // silent while the song plays (the browser can withhold it), the readings stop and Island listens
   // to all of Brave instead. Started only once you've clicked in the page (Brave needs that first).
-  const EDGES = [40, 160, 500, 1500, 4500, 12000];
+  const EDGES = [16, 63, 170, 530, 1600, 4800, 10000];
   let ctx = null, analyser = null, meter = null, batch = [];
   let stream = null, streamOf = null, source = null;
   let quiet = 0, gaveUp = false;           // readings of silence in a row while the song is audible
-  const freq = new Float32Array(512), wave = new Float32Array(1024);
+  const freq = new Float32Array(1024), wave = new Float32Array(2048);
 
   const connect = () => {
     const tracks = stream ? stream.getAudioTracks() : [];
@@ -54,7 +55,7 @@
       if (!ctx) {
         ctx = new AudioContext();
         analyser = ctx.createAnalyser();
-        analyser.fftSize = 1024;
+        analyser.fftSize = 2048;
         analyser.smoothingTimeConstant = 0;
       }
       if (ctx.state !== 'running') ctx.resume().catch(() => {});
@@ -92,13 +93,13 @@
     if (quiet === 45 || quiet === 180) join(v, true);
     if (quiet > 360) { gaveUp = true; stopMeter(); return; }
     const row = [rms < 0.003 ? 1 : 0];
-    const binHz = ctx.sampleRate / 1024;
-    for (let b = 0; b < 5; b++) {
-      const lo = Math.max(1, Math.floor(EDGES[b] / binHz));
-      const hi = Math.min(511, Math.max(lo + 1, Math.floor(EDGES[b + 1] / binHz)));
+    const binHz = ctx.sampleRate / 2048;
+    for (let b = 0; b < 6; b++) {
+      const lo = Math.max(1, Math.round(EDGES[b] / binHz));
+      const hi = Math.min(1024, Math.max(lo + 1, Math.round(EDGES[b + 1] / binHz)));
       let sum = 0;
-      for (let i = lo; i < hi; i++) if (isFinite(freq[i])) sum += Math.pow(10, freq[i] / 10);
-      row.push(Math.round(20 * Math.log10(Math.sqrt(sum / (hi - lo)) + 1e-9) * 10) / 10);
+      for (let i = lo; i < hi; i++) if (isFinite(freq[i])) sum += Math.pow(10, freq[i] / 20);   // magnitudes
+      row.push(Math.round(20 * Math.log10(sum + 1e-12) * 10) / 10);
     }
     batch.push(row);
     if (batch.length >= 3) {          // ~30 messages a second, ~90 readings (like Island's own)

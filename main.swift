@@ -179,7 +179,8 @@ final class IslandModel: ObservableObject {
     /// While the progress bar is dragged: the second under the pointer (the elapsed time shows it).
     @Published var scrubSeconds: Int?
     @Published var artwork: NSImage?
-    @Published var artColor: NSColor = .white   // tint for the waveform, taken from the artwork
+    @Published var artColor: NSColor = .white   // tint for the song ring and controls, taken from the artwork
+    @Published var barColors: [NSColor] = Array(repeating: .white, count: MusicBars.count)   // each bar: its slice of the artwork, like Now Playing
     @Published var outputName = ""              // current sound output (for the output button icon)
     @Published var outputKind: UInt32 = 0
     @Published var notice: Notice? {
@@ -799,6 +800,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let reset = NSButton(title: "Reset…", target: nil, action: nil)
     private let report = NSButton(title: "Report…", target: nil, action: nil)
     private let runTests = NSButton(title: "Run…", target: nil, action: nil)
+    private let quickTests = LightSwitch()      // Run tests: the quick run (no screen recording check)
     private let off = NSButton(title: "Turn Off…", target: nil, action: nil)
 
     /// On/off switches that are simply saved under their key (on unless turned off), read where each
@@ -1126,11 +1128,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         section(general, nil, [
             row("Report a problem", "Opens a filled-in report on Island's GitHub page. You read it and send it.", [report]),
             row("Run tests", "Checks Island in Terminal, about 2 minutes. Your settings are put back.", [runTests]),
+            row("Quick tests", "Run tests skips the screen recording check: about 1 minute.", [quickTests]),
             row("Reset settings", "Every setting back to how Island started. Copies are kept.", [reset]),
             row("Turn off Island", "Stops it now and at every login. It says how to turn it on again.", [off]),
         ])
 
-        for c in [showMusic, liveBars, songRing, keyboardKeys, hideSharing, hideMirrored, lockAlerts] as [NSControl] {
+        for c in [showMusic, liveBars, songRing, keyboardKeys, hideSharing, hideMirrored, lockAlerts, quickTests] as [NSControl] {
             c.target = self; c.action = #selector(changed(_:))
         }
         clear.target = self; clear.action = #selector(clearHistory)
@@ -1472,6 +1475,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         hideSharing.state = bool("hideFromSharing") ? .on : .off
         hideMirrored.state = d.bool(forKey: "hideWhenMirrored") ? .on : .off      // off unless turned on
         lockAlerts.state = d.bool(forKey: "alertsOnLockScreen") ? .on : .off      // off unless turned on
+        quickTests.state = d.bool(forKey: "quickTests") ? .on : .off              // off: the full run
         // Show music off: the switches that only change the music fade (their own choice is kept).
         for (v, c) in musicRows { c.isEnabled = bool("showMusic"); v.alphaValue = bool("showMusic") ? 1 : 0.4 }
         for (k, sw) in flagSwitches {
@@ -1530,6 +1534,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         case hideSharing: apply("hideFromSharing=\(flag(hideSharing))")
         case hideMirrored: apply("hideWhenMirrored=\(flag(hideMirrored))")
         case lockAlerts: apply("alertsOnLockScreen=\(flag(lockAlerts))")
+        case quickTests: UserDefaults.standard.set(quickTests.state == .on, forKey: "quickTests")   // only Run tests reads it
         default:
             if let k = flagSwitches.first(where: { $0.value === sender })?.key, let sw = sender as? LightSwitch {
                 apply("\(k)=\(flag(sw))")
@@ -1603,7 +1608,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         }
         let quoted = "'" + folder.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Island Tests.command")
-        let script = "#!/bin/zsh\ncd \(quoted) && tests/check.sh\n"
+        let quick = UserDefaults.standard.bool(forKey: "quickTests") ? " quick" : ""
+        let script = "#!/bin/zsh\ncd \(quoted) && tests/check.sh\(quick)\n"
         do {
             try script.write(to: url, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
@@ -2122,7 +2128,7 @@ struct IslandView: View {
             HStack(spacing: 7) {
                 Marquee(text: p.artist, font: wingNSFont, color: .gray,
                         width: m.hoverWing - 10 - 20 - 7, alignRight: true, alwaysScroll: true, speed: 20)
-                MusicBars(color: m.artColor)
+                MusicBars(colors: m.barColors)
             }
             .frame(width: m.hoverWing - 10, alignment: .trailing)
             .padding(.trailing, 10)
@@ -2170,7 +2176,7 @@ struct IslandView: View {
 
     @ViewBuilder func compactRight(_ a: Activity?) -> some View {
         switch a {
-        case .music: MusicBars(color: m.artColor)
+        case .music: MusicBars(colors: m.barColors)
         case .download:
             // The ring already shows the %, so beside the notch show how much has downloaded.
             if let d = m.download { compactValue(sizeText(d.bytes),
@@ -2400,7 +2406,7 @@ struct IslandView: View {
                         Text(p.artist).font(.system(size: 11)).foregroundColor(.gray).lineLimit(1)
                     }
                     Spacer(minLength: 0)
-                    if p.isPlaying { MusicBars(color: m.artColor) }   // live waveform, like iPhone
+                    if p.isPlaying { MusicBars(colors: m.barColors) }   // live waveform, like iPhone
                 }
                 // elapsed · bar · total length on one line, bar shorter than the panel.
                 HStack(spacing: 10) {
@@ -3655,11 +3661,14 @@ final class SongRingView: NSView, CAAnimationDelegate {
         glow.strokeColor = g.cgColor; glow.shadowColor = g.cgColor
         glow.shadowRadius = 4 + 3 * light            // set once per song, never per beat (that cost CPU)
         glowLevel = -1                               // the next reading applies the new swing
-        // The conic gradient runs anticlockwise here (layers count y upwards): white first, so going
-        // clockwise from 6 o'clock it's the artwork's colour flowing into white by the song's end.
+        // The conic gradient runs anticlockwise here (layers count y upwards): the lighter shade first, so
+        // going clockwise from 6 o'clock it's the artwork's colour flowing into a lighter shade of it (35%
+        // white) by the song's end. Into plain white, the ring looked white most of the song.
         // Light colours rest a little dimmer, so the beat's flash to white shows on them too.
-        gradient.colors = [NSColor(white: 1, alpha: 0.95 - 0.3 * light).cgColor,
-                           tint.withAlphaComponent(0.85 - 0.25 * light).cgColor]
+        let t = tint.usingColorSpace(.sRGB) ?? tint
+        let lighter = NSColor(srgbRed: t.redComponent + (1 - t.redComponent) * 0.35, green: t.greenComponent + (1 - t.greenComponent) * 0.35,
+                              blue: t.blueComponent + (1 - t.blueComponent) * 0.35, alpha: 0.95 - 0.3 * light)
+        gradient.colors = [lighter.cgColor, tint.withAlphaComponent(0.85 - 0.25 * light).cgColor]
     }
 
     override func layout() {
@@ -3797,14 +3806,14 @@ struct ProgressBar: View {
 /// artwork's colour. When Island may hear system audio they follow the music (WaveformDriver);
 /// otherwise they loop an uneven idle rhythm in Core Animation.
 struct MusicBars: NSViewRepresentable {
-    var color: NSColor
+    var colors: [NSColor]
 
-    // Same proportions as Apple's own Now Playing bars (measured): 5 bars, 1.5 pt wide,
-    // 1.5 pt apart, up to 12 pt tall, single light-grey colour, bass on the left.
-    static let count = 5
-    private static let barWidth: CGFloat = 1.5
-    private static let gap: CGFloat = 1.5
-    private static let height: CGFloat = 12
+    // Six bars as wide and as far apart as macOS's Now Playing bars (measured on screen): 1.75 pt
+    // wide, 1.1 pt apart (16 pt across), up to 16 pt tall like theirs, bass on the left.
+    static let count = 6
+    private static let barWidth: CGFloat = 1.75
+    private static let gap: CGFloat = 1.1
+    static let height: CGFloat = 16
     private static var width: CGFloat { CGFloat(count) * barWidth + CGFloat(count - 1) * gap }
 
     // Idle motion (Live Music Bars off): a recording of the real live bars from a song (about
@@ -3825,7 +3834,7 @@ struct MusicBars: NSViewRepresentable {
         v.wantsLayer = true
         for i in 0..<Self.count {
             let bar = CALayer()
-            bar.backgroundColor = color.cgColor          // the artwork's colour, like iPhone
+            bar.backgroundColor = colors[i % colors.count].cgColor   // its slice of the artwork, like Now Playing
             bar.cornerRadius = Self.barWidth / 2
             bar.frame = CGRect(x: CGFloat(i) * (Self.barWidth + Self.gap), y: 0,
                                width: Self.barWidth, height: Self.height)
@@ -3840,9 +3849,11 @@ struct MusicBars: NSViewRepresentable {
 
     /// Looping idle rhythm for one bar (used when live audio levels aren't available).
     static func idleAnimation(_ i: Int) -> CAAnimation {
-        let a = CAKeyframeAnimation(keyPath: "transform.scale.y")
-        a.values = patterns[i]
-        a.duration = durations[i]
+        // The bar's height itself (not a stretch, which squashed its round ends flat).
+        let a = CAKeyframeAnimation(keyPath: "bounds.size.height")
+        a.values = patterns[i % patterns.count].map { $0 * Double(height) }
+        a.duration = durations[i % patterns.count]
+        if i >= patterns.count { a.timeOffset = loopSeconds / 2 }     // the sixth bar: the first recording, half a loop on
         a.repeatCount = .infinity
         // Each move eases in and out, like a bar bouncing to the beat (not a slow drift).
         a.calculationMode = .linear                                  // recorded readings, played as they came
@@ -3856,7 +3867,7 @@ struct MusicBars: NSViewRepresentable {
     func updateNSView(_ v: NSView, context: Context) {
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.4)          // fade to the new song's colour
-        v.layer?.sublayers?.forEach { $0.backgroundColor = color.cgColor }   // fades to the new song's colour
+        for (i, bar) in (v.layer?.sublayers ?? []).enumerated() { bar.backgroundColor = colors[i % colors.count].cgColor }
         CATransaction.commit()
     }
 
@@ -4005,8 +4016,9 @@ final class WaveformDriver {
     /// The Mac is muted or at volume 0: nothing can be heard, so the bars rest as still dots —
     /// also in the moment between pressing play and the listener starting (no idle bounce).
     private(set) var silent = false
-    /// How long a bar glides to a new reading: a little longer than the 33 ms between readings.
-    static let glideTime = 0.07
+    /// How long a bar glides to a new reading: a little longer than the 33 ms between readings, and as
+    /// fast as Now Playing's bars rise (~50 ms; 70 ms rose ~20 ms behind them, measured with test tones).
+    static let glideTime = 0.05
     var light = false            // Settings: Lighter bars on battery (half the readings)
     /// Each bar's last glide (start height, end height, when it began), to know where it is on screen.
     private var glides: [ObjectIdentifier: (from: CGFloat, to: CGFloat, start: CFTimeInterval)] = [:]
@@ -4014,7 +4026,7 @@ final class WaveformDriver {
     /// The bar's height on screen now: along its ease-out glide, or where it was set if something
     /// else moved it since (resting, the idle loop).
     private func onScreenScale(_ bar: CALayer, at now: CFTimeInterval) -> CGFloat {
-        let model = bar.transform.m22
+        let model = bar.bounds.height / MusicBars.height
         guard let g = glides[ObjectIdentifier(bar)], abs(g.to - model) < 0.0001,
               bar.animation(forKey: "glide") != nil else { return model }
         let t = min(max((now - g.start) / Self.glideTime, 0), 1)
@@ -4029,9 +4041,10 @@ final class WaveformDriver {
         var diffs: [CGFloat] = [], moving = 0
         for bars in visibleBars {
             for bar in bars {
-                guard let shown = bar.presentation()?.transform.m22 else { continue }
+                guard let drawn = bar.presentation()?.bounds.height else { continue }
+                let shown = drawn / MusicBars.height
                 diffs.append(abs(onScreenScale(bar, at: now) - shown))
-                if abs(shown - bar.transform.m22) > 0.01 { moving += 1 }
+                if abs(shown - bar.bounds.height / MusicBars.height) > 0.01 { moving += 1 }
             }
         }
         guard !diffs.isEmpty else { return "no bars" }
@@ -4061,10 +4074,10 @@ final class WaveformDriver {
             } else if resting || silent || loading {
                 bar.removeAnimation(forKey: "wave")
                 CATransaction.begin(); CATransaction.setAnimationDuration(0.5)
-                bar.transform = CATransform3DMakeScale(1, 0.2, 1)        // settle to a dot
+                bar.bounds.size.height = MusicBars.height * 0.125        // settle to a round dot
                 CATransaction.commit()
             } else if bar.animation(forKey: "wave") == nil {
-                bar.transform = CATransform3DIdentity
+                bar.bounds.size.height = MusicBars.height
                 bar.add(MusicBars.idleAnimation(i), forKey: "wave")
             }
         }
@@ -4073,7 +4086,7 @@ final class WaveformDriver {
     /// Levels 0…1 for each bar, ~30 times a second.
     func show(_ levels: [Float]) {
         guard live, !loading else { return }     // loading: the bars rest (see apply)
-        if let bass = levels.first { SongRingView.beat(bass) }
+        if levels.count > 1 { SongRingView.beat(max(levels[0], levels[1])) }     // the two bass bars
         let sets = visibleBars
         guard !sets.isEmpty else { return }
         // Glide smoothly from where each bar is now to the new reading, at up to 60 fps. (Without it,
@@ -4089,18 +4102,19 @@ final class WaveformDriver {
         CATransaction.setDisableActions(true)
         for bars in sets {
             for (i, bar) in bars.enumerated() where i < levels.count {
-                let scale = CGFloat(0.2 + 0.72 * min(max(levels[i], 0), 1))    // like Apple: ~20–92% of full height
+                // Like Now Playing: a round dot (the bar's width, 12.5% of its height) up to full height.
+                let scale = CGFloat(0.125 + 0.875 * min(max(levels[i], 0), 1))
                 // Where the bar is on screen right now, worked out from the glide Island last gave it
                 // (asking Core Animation, presentation(), for 5 bars each reading was most of the
-                // bars' cost). Under half a pixel of change (12 pt bar): not worth a redraw.
+                // bars' cost). Under half a pixel of change (16 pt bar): not worth a redraw.
                 let from = onScreenScale(bar, at: now)
                 if abs(from - scale) < 0.025 { continue }
-                let to = CATransform3DMakeScale(1, scale, 1)
-                bar.transform = to
+                // The height itself changes (a stretch squashed the round ends flat).
+                bar.bounds.size.height = MusicBars.height * scale
                 glides[ObjectIdentifier(bar)] = (from, scale, now)
-                let glide = CABasicAnimation(keyPath: "transform")
-                glide.fromValue = NSValue(caTransform3D: CATransform3DMakeScale(1, from, 1))
-                glide.toValue = NSValue(caTransform3D: to)
+                let glide = CABasicAnimation(keyPath: "bounds.size.height")
+                glide.fromValue = MusicBars.height * from
+                glide.toValue = MusicBars.height * scale
                 glide.duration = light ? Self.glideTime * 2 : Self.glideTime
                 glide.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 glide.preferredFrameRateRange = light ? CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
@@ -4127,8 +4141,10 @@ final class AudioLevelTap {
     private(set) var bundleID: String?
 
     // Analysis state (touched only on `queue`)
-    private let n = 1024
-    private let log2n: vDSP_Length = 10
+    /// 2048 samples (~43 ms): what Now Playing's bars use, by their bass (1024 let the two bass bars bleed
+    /// into each other) and their ~50 ms rise.
+    private let n = 2048
+    private let log2n: vDSP_Length = 11
     private lazy var fft = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
     private lazy var window: [Float] = {
         var w = [Float](repeating: 0, count: n)
@@ -4140,6 +4156,8 @@ final class AudioLevelTap {
     private var ceilingDB = [Float](repeating: -40, count: 5)   // recent loudest, per band
     private var averageDB = [Float](repeating: -60, count: 5)   // slower running average (for beats)
     private var smoothed = [Float](repeating: 0, count: 5)
+    private var quietRun = 1_000                // silent readings in a row (a fresh start counts as long silence)
+
     /// When the next reading may go to the bars. Sound arrives in chunks every ~21 ms, each giving two
     /// readings at once; a plain "33 ms since the last" let only every other chunk through (~23 a second).
     /// Going by a schedule sends the newest reading of a chunk when it's due: ~30 a second, evenly.
@@ -4160,6 +4178,9 @@ final class AudioLevelTap {
     /// Tuned by ear on AirPods Pro: no wait was early, 171 ms and 104 ms late, 51 ms nearly right
     /// but later "delayed more". 140 ms → waits ~31 ms.
     static let ownLag = 0.14
+    /// macOS's own Now Playing bars, recorded beside Island's (AirPods Pro), showed each sound a little
+    /// after Island did: the bars wait that much more, so they move with Apple's.
+    static let nowPlayingLag = 0.04
     /// What the bars wait now (for `./test.sh status`), and a fake output delay for `./test.sh latency:<ms>`.
     private(set) var waitNow: TimeInterval = 0
     private(set) var analyses = 0, sent = 0, delivered = 0, dropped = 0   // for `./test.sh status`
@@ -4169,7 +4190,7 @@ final class AudioLevelTap {
     /// while running: AirPods switching to call mode (an app using their microphone) keep the same
     /// output but change their delay, which no output-change event reports. A few property reads, no sound.
     func updateDelay(force: Bool = false) {
-        let wait = max(0, (latencyOverride ?? outputLatency(defaultOutputID())) - Self.ownLag)
+        let wait = max(0, (latencyOverride ?? outputLatency(defaultOutputID())) - Self.ownLag) + Self.nowPlayingLag
         guard force || abs(wait - waitNow) > 0.005 else { return }
         waitNow = wait
         if force { queue.sync { self.delay = wait } } else { queue.async { self.delay = wait } }
@@ -4292,6 +4313,7 @@ final class AudioLevelTap {
             self.pendingDisplay = nil                  // a reading from before the stop never goes out
             self.smoothed = [Float](repeating: 0, count: 5)
             self.averageDB = [Float](repeating: -60, count: 5)
+            self.quietRun = 1_000
         }
     }
 
@@ -4323,7 +4345,7 @@ final class AudioLevelTap {
         samples.append(contentsOf: mix)
         while samples.count >= n {
             analyze(Array(samples.prefix(n)))
-            samples.removeFirst(n / 2)        // 50% overlap → ~90 analyses/s at 48 kHz
+            samples.removeFirst(n / 4)        // 75% overlap → ~94 analyses/s at 48 kHz
         }
         sendIfDue()
     }
@@ -4381,10 +4403,13 @@ final class AudioLevelTap {
         vDSP_rmsqv(block, 1, &rms, vDSP_Length(n))
         let silent = rms < 0.003
 
-        // Six bands, low → high, spaced like hearing (bass, low-mid, mid, upper-mid, presence, air).
-        let edges: [Double] = [40, 160, 500, 1_500, 4_500, 12_000]   // 5 bands: bass → treble
+        // Six bands exactly as macOS's Now Playing bars take them (measured with test tones, played and
+        // recorded): FFT slices (23 Hz each at 48 kHz) with hard edges, each bar adding up its slices'
+        // magnitudes. Bar 1 ≈ up to 63 Hz, 2 ≈ 63–170, 3 ≈ 170–530, 4 ≈ 530–1600, 5 ≈ 1.6–4.8 kHz,
+        // 6 ≈ 4.8–10 kHz; nothing above 10 kHz counts. Calibrated so each bar is as tall as Now
+        // Playing's for the same tone (its higher bars sit a little lower).
         let binHz = sampleRate / Double(n)
-        var dbs = [Float](repeating: 0, count: 5)
+        var dbs = [Float](repeating: 0, count: 6)
         defer {
             if raw != nil {
                 raw!.append((silent ? "1," : "0,") + dbs.map { String(format: "%.2f", $0) }.joined(separator: ","))
@@ -4395,40 +4420,63 @@ final class AudioLevelTap {
                 }
             }
         }
-        for b in 0..<5 {
-            let lo = max(1, Int(edges[b] / binHz)), hi = min(n / 2 - 1, max(lo + 1, Int(edges[b + 1] / binHz)))
+        var amps = [Float](repeating: 0, count: n / 2)
+        var count = Int32(n / 2)
+        vvsqrtf(&amps, mags, &count)                         // magnitudes, not powers
+        for b in 0..<6 {
+            let lo = max(1, Int((Self.npEdges[b] / binHz).rounded())), hi = min(n / 2, max(lo + 1, Int((Self.npEdges[b + 1] / binHz).rounded())))
             var sum: Float = 0
-            vDSP_sve(Array(mags[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
-            let energy = sqrt(sum / Float(hi - lo))
-            dbs[b] = 20 * log10(energy + 1e-9)
+            vDSP_sve(Array(amps[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
+            dbs[b] = 20 * log10(sum + 1e-9) - Self.npCalibration[b]   // dB of a sine at full scale = 0
         }
         process(dbs, silent: silent)
     }
 
-    /// One reading's band loudness (dB) → the bars: the same for the tap and for the Brave tab's readings.
-    private func process(_ dbs: [Float], silent: Bool) {
-        if rescale, !silent { rescale = false; ceilingDB = dbs; averageDB = dbs }
+    /// macOS's Now Playing bars, measured by playing test tones and recording them: slice edges (Hz) of
+    /// the six bars, and dB per bar so a −12 dB tone stands as tall as on Now Playing.
+    static let npEdges: [Double] = [16, 63, 170, 530, 1_600, 4_800, 10_000]
+    static let npCalibration: [Float] = [65.8, 68.4, 70.5, 71.2, 72.8, 74.9]
+    /// The Brave tab's readings (the browser's analyser: Blackman window, |X|/N) for the same tone read
+    /// this many dB from Island's own, per range (worked out with test tones through both).
+    static let tabCalibration: [Float] = [-11.8, -8.7, -6.3, -5.7, -4.1, -1.9]
+    /// Height on Now Playing's scale: full at 0 dB, on a square curve from −46 dB, so quiet sounds still
+    /// lift the bars as they do on Now Playing (from −40 they stayed at the dot; measured against it).
+    /// Its bars rise in ~50 ms and fall in ~60 ms with no other smoothing.
+    static func npLevel(_ db: Float) -> Float { let x = min(max((db + 46) / 46, 0), 1); return x * x }
+
+    /// One reading's band loudness (dB) → the bars.
+    private func process(_ dbs: [Float], silent: Bool, nowPlaying: Bool = true) {
+        if nowPlaying {
+            // Listening to the app: Now Playing's way (above), on the bars' full height.
+            let levels = (0..<6).map { silent ? 0 : Self.npLevel(dbs[$0]) }
+            // The highest of the ~3 readings between two frames, so a quiet sound that dips for one
+            // reading doesn't drop its bar to the dot (Now Playing's bars stay lit through those).
+            if let held = pendingDisplay, held.count == 6 { pendingDisplay = zip(held, levels).map { max($0, $1) } }
+            else { pendingDisplay = levels }
+            return
+        }
+        // An older extension's readings (five ranges, a different scale): each bar inside a moving 28 dB
+        // window under its recent peak, as before; its bass shows on both bass bars.
         var levels = [Float](repeating: 0, count: 5)
+        if rescale, !silent { rescale = false; ceilingDB = dbs; averageDB = dbs }
+        // Music starting (first sound, or back after half a second of silence): start each bar's average
+        // here and its peak a little above, so the bars build up instead of all jumping to the top.
+        if silent { quietRun += 1 } else {
+            if quietRun > 45 { for b in 0..<5 { averageDB[b] = dbs[b]; ceilingDB[b] = max(ceilingDB[b], dbs[b] + 6) } }
+            quietRun = 0
+        }
         for b in 0..<5 {
             let db = dbs[b]
             var level: Float = 0
             if !silent {
-                // Loudness on a decibel scale inside a moving 28 dB window under the band's recent
-                // peak. (Plain ratios bunched most readings near the bottom, so bars looked lazy.)
                 ceilingDB[b] = max(db, ceilingDB[b] - 0.03)          // peak falls ~2.7 dB/s
                 averageDB[b] += (db - averageDB[b]) * 0.05           // ~0.2 s average
-                level = (db - (ceilingDB[b] - 28)) / 28
-                level = min(max(level, 0), 1)
+                level = min(max((db - (ceilingDB[b] - 28)) / 28, 0), 1)
                 level = pow(level, 2.0)                             // quiet parts low, hits high
                 // Beat kick: a sudden jump above the running average pushes the bar up extra.
                 let jump = db - averageDB[b]
-                if jump > 5 { level = min(1, level + (jump - 5) / 20) }   // gentler, like Apple's
+                if jump > 5 { level = min(1, level + (jump - 5) / 20) }
             }
-            // Snappy rise, quick but visible fall. The treble bar (cymbals, hi-hats: very short, very
-            // frequent sounds) moved twice as much per reading as the others and looked flickery, so it
-            // rises and falls more gently.
-            // The bass bar (long, sustained notes) fell slowly between kicks and moved least of all
-            // (2.8 vs ~4 a second), so it falls faster and bounces with the beat.
             let rise: Float = b == 4 ? 0.55 : 0.8, fall: Float = b == 4 ? 0.24 : (b == 0 ? 0.5 : 0.38)
             smoothed[b] = level > smoothed[b] ? smoothed[b] + (level - smoothed[b]) * rise
                                               : smoothed[b] + (level - smoothed[b]) * fall
@@ -4436,8 +4484,9 @@ final class AudioLevelTap {
         }
 
         // Bar order on screen.
-        let order = [0, 1, 2, 3, 4]           // like Apple's: bass on the left, treble on the right
-        pendingDisplay = order.map { levels[$0] }      // the newest; sent by sendIfDue() at ~30 a second
+        let order = [0, 0, 1, 2, 3, 4]        // like Apple's: bass on the left, treble on the right
+        // On the bars' Now Playing scale (a dot at 12.5%), the same heights as before (20–92%).
+        pendingDisplay = order.map { (0.075 + 0.72 * levels[$0]) / 0.875 }      // the newest; sent at ~30 a second
     }
 
     /// Bars from the Brave tab's own readings (BraveLink), no tap: nothing else Brave plays counts.
@@ -4453,9 +4502,15 @@ final class AudioLevelTap {
         BraveLink.shared.levelSink = { [weak self] readings in
             self?.queue.async {
                 guard let self, self.queueGeneration == gen else { return }
-                for r in readings where r.count == 6 {
-                    self.analyses += 1
-                    self.process(Array(r[1...]), silent: r[0] != 0)
+                for r in readings {
+                    if r.count == 7 {                      // extension 1.8+: Now Playing's six ranges
+                        self.analyses += 1
+                        let dbs = (0..<6).map { r[$0 + 1] - Self.tabCalibration[$0] }
+                        self.process(dbs, silent: r[0] != 0, nowPlaying: true)
+                    } else if r.count == 6 {               // an older extension: five ranges, the old way
+                        self.analyses += 1
+                        self.process(Array(r[1...]), silent: r[0] != 0, nowPlaying: false)
+                    }
                 }
                 self.sendIfDue()
             }
@@ -4530,6 +4585,59 @@ final class AudioLevelTap {
         addr.mSelector = kAudioDevicePropertyDeviceUID
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &uid) == noErr, let u = uid else { return nil }
         return u.takeRetainedValue() as String
+    }
+}
+
+/// The music bars' colours, as macOS's Now Playing bars take them (learned from 36 different artworks,
+/// Now Playing's bars measured on screen). In OKLab (lightness + colour): each bar's colour is 80% the
+/// whole artwork's average and 20% its own slice of it, left to right, at full strength; its lightness
+/// is the artwork's own, a touch lighter, kept between 0.69 and 0.80 so dark art still shows, and dark
+/// art gets more colour.
+/// Island's bars show on screen lighter and paler than the colour they're given (measured on tall bars:
+/// L 0.114 + 0.902×, a ×0.705, b ×0.812), so each colour is set to land on Now Playing's once drawn.
+func barsColors(for image: NSImage?) -> [NSColor] {
+    let white = Array(repeating: NSColor.white, count: MusicBars.count)
+    guard let image, let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return white }
+    let n = MusicBars.count
+    var px = [UInt8](repeating: 0, count: 4 * n)
+    guard let ctx = CGContext(data: &px, width: n, height: 1, bitsPerComponent: 8, bytesPerRow: 4 * n,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return white }
+    ctx.interpolationQuality = .medium
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: n, height: 1))   // each pixel averages one slice
+    let slices = (0..<n).map { k in (0..<3).map { Double(px[4 * k + $0]) / 255 } }
+    let whole = (0..<3).map { c in slices.map { $0[c] }.reduce(0, +) / Double(n) }
+    let w = OKLab.from(srgb: whole)
+    let lightness = min(max(w.0 + 0.03, 0.69), 0.80)
+    let boost = 1 + 0.8 * max(0, 0.70 - w.0)     // darker art: more colour, as Now Playing does
+    return slices.map { sl in
+        let s = OKLab.from(srgb: sl)
+        let a = boost * (0.8 * w.1 + 0.2 * s.1), b = boost * (0.8 * w.2 + 0.2 * s.2)
+        let c = OKLab.toSRGB(((lightness - 0.114) / 0.902, a / 0.705, b / 0.812))
+        return NSColor(srgbRed: c[0], green: c[1], blue: c[2], alpha: 1)
+    }
+}
+
+/// OKLab, a colour space where lightness and colour are separate and evenly spaced to the eye.
+enum OKLab {
+    private static func lin(_ x: Double) -> Double { x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4) }
+    private static func gam(_ x: Double) -> Double { let v = x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055; return min(max(v, 0), 1) }
+    static func from(srgb c: [Double]) -> (Double, Double, Double) {
+        let r = lin(c[0]), g = lin(c[1]), b = lin(c[2])
+        let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+        let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+        let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+        return (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+                1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+                0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+    }
+    static func toSRGB(_ o: (Double, Double, Double)) -> [CGFloat] {
+        let l = pow(o.0 + 0.3963377774 * o.1 + 0.2158037573 * o.2, 3)
+        let m = pow(o.0 - 0.1055613458 * o.1 - 0.0638541728 * o.2, 3)
+        let s = pow(o.0 - 0.0894841775 * o.1 - 1.2914855480 * o.2, 3)
+        return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+                -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+                -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s].map { CGFloat(gam($0)) }
     }
 }
 
@@ -4685,7 +4793,7 @@ final class BraveLink {
 
     private var goneClear: DispatchWorkItem?
 
-    /// The tab's sound, measured by the extension: readings of [silent 0/1, 5 band dB], ~90 a second
+    /// The tab's sound, measured by the extension: readings of [silent 0/1, 6 range dB] (older: 5), ~90 a second
     /// in batches. Goes to the bars while they use the tab (main queue).
     var levelSink: (([[Float]]) -> Void)?
     private var levelsAt = Date.distantPast
@@ -9097,6 +9205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.model.artwork = art
                 self.model.artColor = waveformColor(for: art)
+                self.model.barColors = barsColors(for: art)
             }
         }
         media.poll { [weak self] np, art in
@@ -9108,6 +9217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let art {
                 self.model.artwork = art
                 self.model.artColor = waveformColor(for: art)
+                self.model.barColors = barsColors(for: art)
             }
         }
     }
@@ -9285,6 +9395,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !n.urgent, let cur = model.liveNotice, cur.urgent, cur.id != n.id {
             let left = noticeUntil.timeIntervalSinceNow
             if left > 0.5 { queueBehind(cur, for: max(left, 2)) }
+        }
+        // The same alert again while it shows (Charging, then Charging with the watts): its value changes
+        // in place and it stays up longer, instead of the island emptying and the alert sliding in again.
+        // Only plain news over plain news: a warning (Claude · Waiting) turning into news (Done) still
+        // shows as a new alert, for its own time.
+        if let cur = model.liveNotice, model.noticeShown, !cur.urgent, !n.urgent, !cur.isAppAlert,
+           cur.title == n.title, cur.symbol == n.symbol {
+            var same = n; same.id = cur.id
+            model.notice = same
+            noticeUntil = Date().addingTimeInterval(seconds)
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.hideNotice(cur.id) }
+            showOnLockScreen(same, for: seconds)
+            return
         }
         model.noticeShownAt = .distantFuture      // its name rests on its start until it has slid in
         model.noticeShown = false
@@ -10714,6 +10837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case "headphonesgone": pauseForDisconnect(previous: "Pavan's AirPods Pro")   // runs the real pause
         case "play": mediaCommand("play")
         case "liveoff": UserDefaults.standard.set(false, forKey: "liveBars"); updateAudioTap()
+            audioTap.stop(); updateAudioTap()
         case "liveon": UserDefaults.standard.set(true, forKey: "liveBars"); updateAudioTap()
         case "download": model.download = DownloadInfo(name: "macOS-Wallpapers.zip", fraction: 0.42, bytes: 42_000_000, count: 1)
         case "downloadunknown": model.download = DownloadInfo(name: "video.mp4", fraction: nil, bytes: 128_400_000, count: 2)
@@ -10953,7 +11077,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case _ where what.hasPrefix("artcolor:"):    // artcolor:<r>,<g>,<b> (0–1): the song's colour, as if taken from its artwork
             let c = what.dropFirst(9).split(separator: ",").compactMap { Double($0) }
-            if c.count == 3 { model.artColor = NSColor(srgbRed: c[0], green: c[1], blue: c[2], alpha: 1) }
+            if c.count == 3 { model.artColor = NSColor(srgbRed: c[0], green: c[1], blue: c[2], alpha: 1); model.barColors = Array(repeating: model.artColor, count: MusicBars.count) }
         case _ where what.hasPrefix("ringbeat:"):    // ringbeat:<0–1>: the song ring as at that bass level (use with liveoff, or live readings replace it)
             if let v = Float(what.dropFirst(9)) { SongRingView.beat(v) }
         case "recordlevels": recording = []
