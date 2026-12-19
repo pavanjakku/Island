@@ -57,7 +57,7 @@ for k in showMusic pauseOnDisconnect pauseForOtherAudio hideWhenMirrored alertsO
 print "Island check — $(date '+%Y-%m-%d %H:%M')"
 
 # 1. The code builds without warnings (type check only: nothing installed by this step).
-if out=$(swiftc -swift-version 5 -target arm64-apple-macos26.0 -typecheck main.swift 2>&1); then
+if out=$(swiftc -swift-version 5 -target arm64-apple-macos26.0 -typecheck Sources/*.swift 2>&1); then
   n=$(print -r -- "$out" | grep -c "warning:" || true)
   [[ $n == 0 ]] && ok "compiles with no warnings" || bad "compiles with no warnings" "$n warnings"
 else bad "compiles" "errors"; fi

@@ -14,7 +14,7 @@ mkdir -p build/Island.app/Contents/MacOS
 cp Info.plist build/Island.app/Contents/Info.plist
 # The build's commit, so a problem report names the exact code ("a1b2c3d", "-changes" if not committed).
 if BUILD=$(git rev-parse --short HEAD 2>/dev/null); then
-  git diff --quiet HEAD -- main.swift nowplaying-helper.swift 2>/dev/null || BUILD="$BUILD-changes"
+  git diff --quiet HEAD -- Sources nowplaying-helper.swift 2>/dev/null || BUILD="$BUILD-changes"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" build/Island.app/Contents/Info.plist
 elif [[ $(head -1 VERSION 2>/dev/null) =~ '^[0-9a-f]{7,40}$' ]]; then
   # Downloaded as a ZIP from GitHub: GitHub writes the commit into VERSION (see .gitattributes).
@@ -27,8 +27,9 @@ cp AppIcon.icns build/Island.app/Contents/Resources/AppIcon.icns
 # One app for every Mac: built for Apple chips and Intel, joined into a universal binary.
 # MIN must match LSMinimumSystemVersion in Info.plist.
 MIN=26.0
-swiftc -O -swift-version 5 -target arm64-apple-macos$MIN main.swift -o build/Island-arm64
-swiftc -O -swift-version 5 -target x86_64-apple-macos$MIN main.swift -o build/Island-x86_64
+# -wmo: the files in Sources optimised as one, as the single main.swift was (and builds as fast).
+swiftc -O -wmo -swift-version 5 -target arm64-apple-macos$MIN Sources/*.swift -o build/Island-arm64
+swiftc -O -wmo -swift-version 5 -target x86_64-apple-macos$MIN Sources/*.swift -o build/Island-x86_64
 lipo -create build/Island-arm64 build/Island-x86_64 -output build/Island.app/Contents/MacOS/Island
 rm -f build/Island-arm64 build/Island-x86_64
 # The link Brave starts for the "Island for YouTube Music" extension (see brave-extension/).

@@ -805,8 +805,16 @@ struct ScrollingStrip<Picture: View>: NSViewRepresentable {
     final class Coordinator { var key = "" }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    /// Draws again once it has its real size: an alert that comes in while the island is still
+    /// changing shape gets its first update before it's sized, and nothing else would redraw it.
+    final class StripView: NSView {
+        var onLayout: (() -> Void)?
+        override func layout() { super.layout(); onLayout?() }
+        override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); onLayout?() }
+    }
+
     func makeNSView(context: Context) -> NSView {
-        let v = NSView()
+        let v = StripView()
         v.wantsLayer = true
         v.layer?.masksToBounds = true
         let strip = CALayer()
@@ -824,7 +832,9 @@ struct ScrollingStrip<Picture: View>: NSViewRepresentable {
     }
 
     func updateNSView(_ v: NSView, context: Context) {
-        DispatchQueue.main.async { configure(v, context.coordinator) }   // after SwiftUI has sized the view
+        let c = context.coordinator
+        (v as? StripView)?.onLayout = { [weak v] in if let v { configure(v, c) } }
+        DispatchQueue.main.async { configure(v, c) }   // after SwiftUI has sized the view
     }
 
     private func configure(_ v: NSView, _ c: Coordinator) {

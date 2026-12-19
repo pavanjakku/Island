@@ -32,7 +32,65 @@ A Dynamic Island for the MacBook notch, modelled on Apple's own Mac Dynamic Isla
 - **Settings window:** seven pages (Music, Activities, Alerts, Clipboard, General, Privacy, Permissions), none of which scrolls. **Permissions** shows what macOS lets Island do, with a Fix button for anything that's off. Alerts are sorted into tabs (Power, Connections, System, Apps), each with a preview button. With **Measure costs** on, the window shows what Island and each feature costs your Mac while it's open (see [Settings](#settings)).
 - **Private by design:** hidden from screen sharing and screenshots, the clipboard kept in memory only, nothing recorded, stores nothing on disk except your settings (see [Security and privacy](#security-and-privacy)); follows Reduce Motion, light/dark and icon style.
 - **Looks after itself:** restarts itself if it ever freezes, says so once after a crash, and **Report a problem** opens a filled-in GitHub issue for you to read and send.
-- **Light:** about 0.4% CPU idle and ~2.5% while music plays (of one core, as Activity Monitor shows it), ~55 MB of memory. Built only with Apple's frameworks (SwiftUI, AppKit, Core Animation, Core Audio), one source file.
+- **Light:** about 0.4% CPU idle and ~2.5% while music plays (of one core, as Activity Monitor shows it), about 30 MB of memory (about 55 MB once the Settings window has been opened). Built only with Apple's frameworks (SwiftUI, AppKit, Core Animation, Core Audio), one source file.
+
+## Every feature in pictures
+
+### Music
+
+<p align="center">
+  <img src="docs/closed-music.png" width="312" alt="Closed island: artwork with its progress ring and the live music bars"><br>
+  <em>Closed: the artwork with the song's progress ring (it glows with the bass), six live bars matched to macOS's Now Playing, coloured from the artwork</em>
+</p>
+<p align="center">
+  <img src="docs/open.png" width="320" alt="Open island with the music player"><br>
+  <em>Open: Siri, Settings, device batteries, the clipboard button, and the player: seek bar, controls, the player app and where the sound plays</em>
+</p>
+
+### Alerts
+
+Each alert drops down for a few seconds and goes back to your music. Every one has its own switch and a ▶ preview in Settings → Alerts.
+
+<p align="center">
+  <img src="docs/alerts-power.png" width="392" alt="Charging 59%, Charging 59% · 96 W, Battery 20%"><br>
+  <em>Power: charging (with the charger's watts, if you like) and low battery at the levels you pick</em>
+</p>
+<p align="center">
+  <img src="docs/alerts-connections.png" width="392" alt="Headphones connected 80%, iPad Extended, T7 drive 412 GB free"><br>
+  <em>Connections: headphones with their battery, iPads and screens, drives and SD cards. Wi-Fi and going offline too</em>
+</p>
+<p align="center">
+  <img src="docs/alerts-system.png" width="392" alt="Storage 8.4 GB free, Throttling Overheating, Accessibility Off, Island Update"><br>
+  <em>System: low storage, the Mac slowing down from heat (with the busy app), a missing permission, and a new version of Island</em>
+</p>
+<p align="center">
+  <img src="docs/alerts-apps.png" width="392" alt="Installed Safari, Claude Done"><br>
+  <em>Apps: a new app installed, and Claude Code saying it's done or needs you</em>
+</p>
+
+### Live activities
+
+<p align="center">
+  <img src="docs/activities.png" width="292" alt="A download ring at 42 MB and a Time Machine backup ring at 37%"><br>
+  <em>A ring beside the notch while something runs: browser downloads, Finder copies, Time Machine backups. Then Saved or Done</em>
+</p>
+
+### Settings
+
+Seven pages, none of which scrolls. With **Measure costs** on (as here), every switch shows what it costs on your Mac.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/settings-music.png" width="270" alt="Settings: Music page"><br><em>Music</em></td>
+    <td align="center"><img src="docs/settings-alerts.png" width="270" alt="Settings: Alerts page"><br><em>Alerts, in four tabs</em></td>
+    <td align="center"><img src="docs/settings-clipboard.png" width="270" alt="Settings: Clipboard page"><br><em>Clipboard history</em></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/settings-general.png" width="270" alt="Settings: General page"><br><em>General: behaviour, upkeep, tests, updates, help</em></td>
+    <td align="center"><img src="docs/settings-privacy.png" width="270" alt="Settings: Privacy page"><br><em>Privacy: screen sharing, mirroring, lock screen</em></td>
+    <td align="center"><img src="docs/settings-permissions.png" width="270" alt="Settings: Permissions page"><br><em>Permissions, each with a Fix button</em></td>
+  </tr>
+</table>
 
 ## Requirements
 
@@ -71,7 +129,7 @@ It downloads this project into `~/Island` and builds Island on your Mac (about a
    ```
    **The first time** you build any of Island, NetSpeed or MacHealth on a Mac, it makes a signing certificate for your Mac ("Claude Projects Code Signing", in your login keychain; the three share it). macOS then shows a box saying *codesign wants to sign using key "Claude Projects Code Signing"*: **type your Mac's login password and click Always Allow.** You won't be asked again, and with it macOS keeps the permissions you give the app across updates. (Clicking Deny is fine too: the app is then signed without it and works the same, but macOS may ask for its permissions again after each update.)
 
-   This compiles `main.swift` for Apple chips and Intel, copies the app to `~/Library/Application Support/Island.noindex/`, and installs a background service (`~/Library/LaunchAgents/local.island.notch.plist`) that starts it now and at every login, and restarts it if it ever quits. It ends with `Installed and started local.island.notch`.
+   This compiles the Swift files in `Sources` for Apple chips and Intel, copies the app to `~/Library/Application Support/Island.noindex/`, and installs a background service (`~/Library/LaunchAgents/local.island.notch.plist`) that starts it now and at every login, and restarts it if it ever quits. It ends with `Installed and started local.island.notch`.
 5. Look at the top centre of your screen. On a MacBook with a notch, the island lives in the notch; on any other Mac (or a MacBook with its lid closed) it draws its own black notch there.
 6. Play a song in **Spotify** or **Music**. macOS asks, once each:
    - **Automation** (to read the song and use the buttons) → **Allow**
@@ -317,7 +375,7 @@ Claude Code runs two hooks from `~/.claude/settings.json` (user settings, so eve
 
 Island is built to be safe to leave running all day. Every point below was checked in the code.
 
-- **Open source, nothing hidden.** The whole app is one Swift file (`main.swift`) you can read, and you build it yourself on your own Mac. It uses only Apple's own frameworks: no third-party code, no analytics, no tracking, no ads, no account.
+- **Open source, nothing hidden.** The whole app is in `Sources` (one Swift file per part: the island's views, music, bars, alerts, clipboard, settings…) for you to read, and you build it yourself on your own Mac. It uses only Apple's own frameworks: no third-party code, no analytics, no tracking, no ads, no account.
 - **Signed on your own Mac.** The first build makes a code-signing certificate on your Mac ("Claude Projects Code Signing", self-signed, made with the Mac's own `openssl`). Its private key lives only in your login keychain, can be used only by `codesign`, and never leaves the Mac. Nobody else holds it, so nobody else can sign an app as yours. It isn't Apple-issued, which is why Island has no ready-made download: you build it from this source yourself. It's what lets macOS keep Island's permissions across updates. Remove it any time in Keychain Access (see [Signing](#signing)).
 - **No admin password, no installer.** It runs as your own user, never as root; nothing it does uses `sudo`. Turning it off, or removing it, is one command (see Install).
 - **Almost nothing goes online.** Only two things ever do:
@@ -374,7 +432,7 @@ You need a GitHub account to send it.
 ## Commands
 
 ```bash
-./build.sh      # rebuild + restart after editing main.swift
+./build.sh      # rebuild + restart after editing anything in Sources
 ./enable.sh     # turn on (now and at login)
 ./disable.sh    # turn off (now and at login); nothing deleted
 ./uninstall.sh  # remove completely

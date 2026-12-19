@@ -1,6 +1,6 @@
 // Tests for Island's small fixed rules: time and size text, battery symbols, storage limits, short
 // names, app names, makers' names, link cleaning and the secrets the clipboard hides. Each line is
-// one example with the answer it must give. Built with Island's main.swift (all but the lines that start the app):
+// one example with the answer it must give. Built with Island's Sources (all but main.swift, which starts the app):
 //
 //   tests/rules.sh
 //

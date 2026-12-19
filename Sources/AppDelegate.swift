@@ -69,7 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             n = Notice(symbol: "checkmark.circle.fill", tint: .green, title: "Installed", subtitle: "", trailing: "Safari",
                        trailingTint: Color(nsColor: appColor(for: icon)), trailingIcon: icon)
         case "alertAccessibility":
-            n = Notice(symbol: "hand.raised.fill", tint: .orange, title: "Accessibility", subtitle: "", trailing: "Off", trailingTint: .orange, scrollsLong: true)
+            n = Notice(symbol: "hand.raised.fill", tint: .blue, title: "Accessibility", subtitle: "", trailing: "Off", trailingTint: .blue, scrollsLong: true)
         case "alertUpdate":
             n = Notice(symbol: "arrow.down.circle.fill", tint: .blue, title: "Island", subtitle: "", trailing: "Update", trailingTint: .blue,
                        opensApp: "https://github.com/\(ProblemReport.repo)")      // a click opens Island's page, like the real one
@@ -143,8 +143,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else { restartKeyWatchers() }
     }
     private func showAccessibilityOff() {
-        showWhenFree(Notice(symbol: "hand.raised.fill", tint: .orange, title: "Accessibility", subtitle: "",
-                            trailing: "Off", trailingTint: .orange, opensApp: Self.accessibilitySettings, urgent: true,
+        showWhenFree(Notice(symbol: "hand.raised.fill", tint: .blue, title: "Accessibility", subtitle: "",
+                            trailing: "Off", trailingTint: .blue, opensApp: Self.accessibilitySettings, urgent: true,
                             scrollsLong: true), for: 6)
     }
 

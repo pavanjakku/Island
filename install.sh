@@ -26,7 +26,7 @@ fi
 
 # Already there: Island's own updates take it from here.
 if [[ -e $dest ]]; then
-  if [[ -x $dest/build.sh && -f $dest/main.swift ]]; then
+  if [[ -x $dest/build.sh && ( -f $dest/Sources/main.swift || -f $dest/main.swift ) ]]; then
     say "Island is already in $dest."
     print -r -- "To build it again: cd ${(q)dest} && ./build.sh"
     print -r -- "To get the newest version: Island Settings → General → Updates."
