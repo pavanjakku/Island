@@ -220,6 +220,9 @@ final class IslandModel: ObservableObject {
     /// @Published value goes through Combine (a type check each time), which was most of that check's cost.
     private(set) var isOpen = false, isLifted = false
     @Published var noticeShown = false     // drives the notice's slide-in
+    /// The alert being replaced by another, on its own layer while it fades out (a crossfade).
+    @Published var noticeOut: Notice? = nil
+    @Published var noticeOutFading = false
     /// The notice is going: the island closes to what comes next while its text fades with it.
     @Published var noticeClosing = false
     var noticeShownAt = Date.distantFuture // when it slid in: a long name scrolls from then
@@ -2093,8 +2096,12 @@ struct IslandView: View {
                 // The alert's words in their own layer, kept while the alert closes: the island already
                 // shows what comes next (state isn't .notice then), and drawn inside `content` they were
                 // removed in one frame instead of fading. Here their 0.12 s fade runs as the island shrinks.
-                if let n = m.notice, !m.expanded {
-                    noticeView(n).id(n.id).transition(.swapNotice)
+                // Keyed by the alert, so one being replaced keeps its view (still drawn) while it fades
+                // out, and the new one fades in over it.
+                if !m.expanded {
+                    ForEach([m.noticeOut, m.notice].compactMap { $0 }, id: \.id) { x in
+                        noticeView(x).opacity(x.id == m.noticeOut?.id && m.noticeOutFading ? 0 : 1).transition(.swapNotice)
+                    }
                 }
             }
             // Pinned to the top: content taller than the island (for a moment while it springs smaller)
@@ -2949,8 +2956,10 @@ extension AnyTransition {
                     removal: .opacity.animation(.easeOut(duration: 0.08)))
     }
     /// The same for notices in the wings, whose label and value slide in by themselves.
+    /// One alert taking another's place fades in over it (the old one fades out on its own layer,
+    /// noticeOut). A first alert slides in by itself, its words starting hidden.
     static var swapNotice: AnyTransition {
-        .asymmetric(insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.08)))
+        .asymmetric(insertion: .opacity.animation(.easeInOut(duration: 0.22)), removal: .opacity.animation(.easeOut(duration: 0.08)))
     }
 }
 
@@ -3163,7 +3172,7 @@ struct PressFade: ButtonStyle {
     }
 }
 
-/// Song progress: slim bar with a gradient in the artwork's colour flowing into white. While the
+/// Song progress: slim bar with a gradient in the artwork's colour flowing into a lighter shade of it. While the
 /// song plays a soft light sweeps along the filled part and the handle gently breathes.
 /// Core Animation layers (like the music bars): the sweep and breathing run on the graphics
 /// hardware, so the open island isn't redrawn 30 times a second (that cost ~15% CPU).
@@ -3259,6 +3268,13 @@ final class SongProgressView: NSView, CAAnimationDelegate {
     private let track = CALayer(), glow = CALayer(), fill = CALayer(), gradient = CAGradientLayer()
     private let sweep = CAGradientLayer(), knob = CALayer()
     private var fraction = 0.0, playing = false, tint = NSColor.white, shown = false
+    /// The bar's far end: the artwork's colour with 35% white, like the ring round the artwork (into
+    /// plain white, the bar looked white for most of the song).
+    static func lighter(_ c: NSColor) -> NSColor {
+        let t = c.usingColorSpace(.sRGB) ?? c
+        return NSColor(srgbRed: t.redComponent + (1 - t.redComponent) * 0.35, green: t.greenComponent + (1 - t.greenComponent) * 0.35,
+                       blue: t.blueComponent + (1 - t.blueComponent) * 0.35, alpha: 0.95)
+    }
     /// Constant-speed playback: where the bar was aimed from (fraction + time) and the song length.
     private var anchorFraction = 0.0, anchorDate = Date.distantPast, songLength = 0.0, running = false
     var onSeek: (Double) -> Void = { _ in }
@@ -3383,7 +3399,7 @@ final class SongProgressView: NSView, CAAnimationDelegate {
 
     private func recolour() {
         glow.shadowColor = tint.cgColor
-        gradient.colors = [tint.withAlphaComponent(0.85).cgColor, NSColor(white: 1, alpha: 0.95).cgColor]
+        gradient.colors = [tint.withAlphaComponent(0.85).cgColor, Self.lighter(tint).cgColor]
         knob.shadowColor = tint.cgColor
     }
 
@@ -3409,7 +3425,7 @@ final class SongProgressView: NSView, CAAnimationDelegate {
         glow.backgroundColor = tint.withAlphaComponent(0.01).cgColor
         glow.shadowColor = tint.cgColor
         gradient.frame = CGRect(x: 0, y: 0, width: w, height: h)
-        gradient.colors = [tint.withAlphaComponent(0.85).cgColor, NSColor(white: 1, alpha: 0.95).cgColor]
+        gradient.colors = [tint.withAlphaComponent(0.85).cgColor, Self.lighter(tint).cgColor]
         sweep.frame = CGRect(x: -36, y: 0, width: 36, height: h)
         knob.bounds = CGRect(x: 0, y: 0, width: 8, height: 8); knob.cornerRadius = 4
         knob.position = CGPoint(x: w, y: b.midY)
@@ -9513,6 +9529,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             noticeUntil = Date().addingTimeInterval(seconds)
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.hideNotice(cur.id) }
             showOnLockScreen(same, for: seconds)
+            return
+        }
+        // Another alert is showing: the new one fades in over it while the old fades out (swapNotice), in
+        // place, instead of the island emptying and the new one sliding in from the edges.
+        if let cur = model.liveNotice, model.noticeShown, cur.id != n.id {
+            model.noticeShownAt = Date()
+            model.noticeOut = cur; model.noticeOutFading = false
+            model.notice = n
+            DispatchQueue.main.async { [weak self] in
+                withAnimation(.easeInOut(duration: 0.22)) { self?.model.noticeOutFading = true }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                if self?.model.noticeOut?.id == cur.id { self?.model.noticeOut = nil }
+            }
+            noticeUntil = Date().addingTimeInterval(seconds)
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.hideNotice(n.id) }
+            showOnLockScreen(n, for: seconds)
             return
         }
         model.noticeShownAt = .distantFuture      // its name rests on its start until it has slid in

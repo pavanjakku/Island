@@ -121,15 +121,24 @@
     else if (v !== streamOf || !(stream && stream.getAudioTracks().some(t => t.readyState === 'live'))) join(v);
   }, true);
 
-  const click = (sel) => { const b = document.querySelector(sel); if (b) b.click(); return !!b; };
+  // YouTube Music's buttons: its newer player first, then the older one's names.
+  const BUTTONS = {
+    playpause: ['.ytmusicPlayerControlsPlayPauseButton button', '#play-pause-button'],
+    next: ['.ytmusicPlayerControlsNextButton button', '.next-button'],
+    previous: ['.ytmusicPlayerControlsPreviousButton button', '.previous-button'],
+  };
+  const click = (name) => {
+    for (const sel of BUTTONS[name]) { const b = document.querySelector(sel); if (b) { b.click(); return true; } }
+    return false;
+  };
   chrome.runtime.onMessage.addListener((msg) => {
     const v = document.querySelector('video');
     switch (msg.cmd) {
-      case 'playpause': if (!click('#play-pause-button') && v) { v.paused ? v.play() : v.pause(); } break;
-      case 'play': if (v && v.paused && !click('#play-pause-button')) v.play(); break;
-      case 'pause': if (v && !v.paused && !click('#play-pause-button')) v.pause(); break;
-      case 'next': click('.next-button'); break;
-      case 'previous': click('.previous-button'); break;
+      case 'playpause': if (!click('playpause') && v) { v.paused ? v.play() : v.pause(); } break;
+      case 'play': if (v && v.paused && !click('playpause')) v.play(); break;
+      case 'pause': if (v && !v.paused && !click('playpause')) v.pause(); break;
+      case 'next': click('next'); break;
+      case 'previous': click('previous'); break;
       case 'seek': if (v && isFinite(msg.value)) v.currentTime = Math.max(0, msg.value); break;
     }
     setTimeout(report, 150);
